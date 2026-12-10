@@ -11,3 +11,6 @@ dependencies = []
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = ["e2e: live GitHub Releases proof (opt-in, self-cleaning, needs a token)"]
