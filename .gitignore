@@ -5,3 +5,7 @@ dist/
 .pytest_cache/
 .coverage
 coverage.xml
+
+# Generated AI harness view (canonical source: ai-tools/) — do not edit
+AGENTS.md
+.opencode/skills/
