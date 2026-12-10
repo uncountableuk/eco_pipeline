@@ -62,17 +62,6 @@ def test_default_cadence_is_seven_days(tmp_path):
     assert _make(tmp_path).min_days_between_releases == 7
 
 
-def test_connect_is_phase_two(tmp_path):
-    with pytest.raises(NotImplementedError):
-        SQLiteReleaseAdapter.connect(
-            tmp_path / "master.sqlite",
-            "connectedblue/eco_pipeline",
-            "master",
-            github_token="dummy",
-            code_repo_path=tmp_path,
-        )
-
-
 def test_types_round_trip():
     from eco_pipeline.sqlite_release.types import ReleaseMetadata
 

@@ -8,14 +8,39 @@ testable in isolation.
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
+from .exceptions import (
+    ChecksumMismatchError,
+    DatabaseNotFoundError,
+    DevModeError,
+    DirtyGitRepoError,
+    RemoteConflictError,
+    StaleCodeError,
+)
 from .file_archive import _FileArchiveManager
 from .git_inspector import _GitInspector
+from .github_client import _GitHubReleaseClient
 from .state_tracker import _StateTracker
+from .types import ReleaseMetadata
 
 _DB_ID_RE = re.compile(r"^[a-z0-9-]+$")
+_SNAPSHOT_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _utc_now_iso() -> str:
+    """Current UTC time as ISO-8601 with ``+00:00`` offset (spec §2)."""
+    return datetime.now(UTC).isoformat()
+
+
+def _parse_released_on(value: str) -> datetime:
+    """Parse a manifest timestamp (tolerates a trailing ``Z``)."""
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 class SQLiteReleaseAdapter:
@@ -31,8 +56,13 @@ class SQLiteReleaseAdapter:
         github_token: str,
         code_repo_path: Path | str,
         dev_mode: bool = False,
+        api_base: str | None = None,
     ) -> None:
-        """Wire attributes and collaborators; performs no I/O."""
+        """Wire attributes and collaborators; performs no I/O.
+
+        ``api_base`` is a test-only seam (points the client at a fake
+        server); production leaves it None (``https://api.github.com``).
+        """
         if not _DB_ID_RE.match(db_id):
             raise ValueError(f"invalid db_id {db_id!r}: use lowercase letters, digits, dashes")
         if min_days_between_releases < 0:
@@ -44,6 +74,7 @@ class SQLiteReleaseAdapter:
         self.github_token = github_token
         self.code_repo_path = Path(code_repo_path)
         self.dev_mode = dev_mode
+        self.api_base = api_base or "https://api.github.com"
         self.git = _GitInspector(self.code_repo_path)
         self.files = _FileArchiveManager()
         self.state = _StateTracker()
@@ -52,6 +83,16 @@ class SQLiteReleaseAdapter:
     def rolling_tag(self) -> str:
         """Rolling release tag holding the newest state (``{db_id}-latest``)."""
         return f"{self.db_id}-latest"
+
+    @property
+    def gz_asset_name(self) -> str:
+        """Compressed database asset name (``{db_id}.sqlite.gz``)."""
+        return f"{self.db_id}.sqlite.gz"
+
+    @property
+    def metadata_asset_name(self) -> str:
+        """Manifest asset name (``{db_id}.metadata.json``)."""
+        return f"{self.db_id}.metadata.json"
 
     @property
     def sidecar_path(self) -> Path:
@@ -70,9 +111,167 @@ class SQLiteReleaseAdapter:
 
     def snapshot_tag(self, date_str: str) -> str:
         """Immutable snapshot tag for a ``YYYY-MM-DD`` date (``{db_id}-{date}``)."""
-        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+        if not _SNAPSHOT_DATE_RE.match(date_str):
             raise ValueError(f"invalid snapshot date {date_str!r}: want YYYY-MM-DD")
         return f"{self.db_id}-{date_str}"
+
+    def _client(self) -> _GitHubReleaseClient:
+        """Build the transport for one operation (stateless, no pooling)."""
+        return _GitHubReleaseClient(self.github_repo, self.github_token, self.api_base)
+
+    @staticmethod
+    def _asset_download_url(release: dict[str, object], name: str) -> str | None:
+        """Download URL for a named asset (prefers ``browser_download_url``)."""
+        assets = release.get("assets")
+        if not isinstance(assets, list):
+            return None
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("name") == name:
+                url = asset.get("browser_download_url") or asset.get("url")
+                return str(url) if url is not None else None
+        return None
+
+    def _fetch_metadata(
+        self, client: _GitHubReleaseClient, release: dict[str, object]
+    ) -> ReleaseMetadata:
+        """Download and parse a release's manifest (``RemoteConflictError`` if absent)."""
+        url = self._asset_download_url(release, self.metadata_asset_name)
+        tag = release.get("tag_name", "?")
+        if url is None:
+            raise RemoteConflictError(f"remote release {tag} has no metadata manifest")
+        with tempfile.TemporaryDirectory(prefix="eco-meta-") as tmpdir:
+            dest = Path(tmpdir) / self.metadata_asset_name
+            client.download_to(url, dest)
+            return ReleaseMetadata.from_dict(json.loads(dest.read_text(encoding="utf-8")))
+
+    def _download_release_db(
+        self,
+        client: _GitHubReleaseClient,
+        release: dict[str, object],
+        metadata: ReleaseMetadata,
+    ) -> None:
+        """Fetch, verify, and atomically install a release's database + sidecar."""
+        url = self._asset_download_url(release, self.gz_asset_name)
+        if url is None:
+            raise RemoteConflictError(
+                f"remote release {release.get('tag_name', '?')} has no database"
+            )
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="eco-dl-") as tmpdir:
+            gz_tmp = Path(tmpdir) / self.gz_asset_name
+            db_tmp = Path(tmpdir) / self.db_path.name
+            client.download_to(url, gz_tmp)
+            if self.files.sha256_file(gz_tmp) != metadata.sha256_compressed:
+                raise ChecksumMismatchError(
+                    f"compressed payload for {self.db_id} failed verification"
+                )
+            self.files.gunzip_file(gz_tmp, db_tmp)
+            self.files.atomic_replace_with_verify(
+                db_tmp, self.db_path, metadata.sha256_uncompressed
+            )
+        self._write_sidecar(metadata)
+
+    def _write_sidecar(self, metadata: ReleaseMetadata) -> None:
+        """Record the synced/published baseline for conflict detection."""
+        self.state.write(
+            self.sidecar_path,
+            {
+                "base_released_on": metadata.released_on,
+                "base_git_commit": metadata.git_commit,
+                "base_sha256_uncompressed": metadata.sha256_uncompressed,
+            },
+        )
+
+    def _publish_rolling(
+        self,
+        client: _GitHubReleaseClient,
+        release: dict[str, object] | None,
+        gz_path: Path | str,
+        metadata: ReleaseMetadata,
+    ) -> dict[str, object]:
+        """Create-or-clobber the rolling release with a database + manifest."""
+        if release is None:
+            release = client.create_release(
+                self.rolling_tag,
+                f"{self.db_id} latest snapshot",
+                f"Rolling snapshot. SHA-256: {metadata.sha256_uncompressed}",
+            )
+        else:
+            assets = release.get("assets")
+            if isinstance(assets, list):
+                for asset in assets:
+                    if (
+                        isinstance(asset, dict)
+                        and asset.get("name") in (self.gz_asset_name, self.metadata_asset_name)
+                        and isinstance(asset.get("id"), int)
+                    ):
+                        client.delete_asset(asset["id"])
+        with tempfile.TemporaryDirectory(prefix="eco-meta-") as tmpdir:
+            meta_tmp = Path(tmpdir) / self.metadata_asset_name
+            meta_tmp.write_text(json.dumps(metadata.to_dict(), indent=2) + "\n", encoding="utf-8")
+            upload_url = str(release["upload_url"])
+            client.upload_asset(upload_url, self.gz_asset_name, gz_path, "application/gzip")
+            client.upload_asset(upload_url, self.metadata_asset_name, meta_tmp, "application/json")
+        updated = client.get_release_by_tag(self.rolling_tag)
+        return updated if updated is not None else release
+
+    def _maybe_snapshot(
+        self,
+        client: _GitHubReleaseClient,
+        gz_path: Path | str,
+        metadata: ReleaseMetadata,
+    ) -> str | None:
+        """Cut an immutable ``{db_id}-YYYY-MM-DD`` release when due; else None.
+
+        Skips when the cadence has not elapsed AND when the current bytes
+        are identical to the last snapshot (no change ⇒ no snapshot).
+        Never clobbers an existing tag.
+        """
+        formals: list[tuple[str, ReleaseMetadata]] = []
+        for release in client.list_releases():
+            tag = release.get("tag_name")
+            if not isinstance(tag, str) or not tag.startswith(f"{self.db_id}-"):
+                continue
+            if not _SNAPSHOT_DATE_RE.match(tag[len(self.db_id) + 1 :]):
+                continue
+            try:
+                formals.append((tag, self._fetch_metadata(client, release)))
+            except RemoteConflictError:
+                continue
+        now = _parse_released_on(metadata.released_on)
+        if formals:
+            last_meta = max(formals, key=lambda item: item[1].released_on)[1]
+            last_date = _parse_released_on(last_meta.released_on)
+            if (now - last_date).days < self.min_days_between_releases:
+                return None
+            if last_meta.sha256_uncompressed == metadata.sha256_uncompressed:
+                return None
+        tag = self.snapshot_tag(now.date().isoformat())
+        if client.get_release_by_tag(tag) is not None:
+            return None
+        snapshot = client.create_release(
+            tag,
+            f"{self.db_id} snapshot {now.date().isoformat()}",
+            f"SHA-256: {metadata.sha256_uncompressed}",
+        )
+        with tempfile.TemporaryDirectory(prefix="eco-meta-") as tmpdir:
+            meta_tmp = Path(tmpdir) / self.metadata_asset_name
+            meta_tmp.write_text(json.dumps(metadata.to_dict(), indent=2) + "\n", encoding="utf-8")
+            upload_url = str(snapshot["upload_url"])
+            client.upload_asset(upload_url, self.gz_asset_name, gz_path, "application/gzip")
+            client.upload_asset(upload_url, self.metadata_asset_name, meta_tmp, "application/json")
+        return tag
+
+    def _check_ancestry(self, remote_commit: str, tag: str) -> None:
+        """Enforce the production integrity gate (no download on failure)."""
+        if not self.git.is_ancestor(remote_commit):
+            raise StaleCodeError(
+                f"Local analysis repository at `{self.code_repo_path}` is behind "
+                f"remote release `{tag}` (commit `{remote_commit}`). "
+                "Run `git pull` before accessing production data."
+            )
+
+    # -- entry point -----------------------------------------------------
 
     @classmethod
     def connect(
@@ -85,6 +284,181 @@ class SQLiteReleaseAdapter:
         code_repo_path: Path | str = ".",
         dev_mode: bool = False,
         create_if_missing: bool = False,
+        api_base: str | None = None,
     ) -> SQLiteReleaseAdapter:
-        """Create an adapter (full lifecycle lands in Phase 2)."""
-        raise NotImplementedError("connect() lands in Phase 2")
+        """Connect to a database, bootstrapping or syncing as needed.
+
+        Production with a local database returns immediately (sync is
+        deferred to ``read_path``/``read``/``write_path``/``write`` or an
+        explicit ``sync()``). Production without one downloads
+        ``{db_id}-latest`` (after the ancestry gate) or — with
+        ``create_if_missing=True`` — publishes a fresh empty database.
+        Dev mode resolves a semi-permanent sandbox copy and never touches
+        the network for Git checks or publishing.
+        """
+        adapter = cls(
+            db_path=db_path,
+            github_repo=github_repo,
+            db_id=db_id,
+            min_days_between_releases=min_days_between_releases,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            dev_mode=dev_mode,
+            api_base=api_base,
+        )
+        if dev_mode:
+            adapter._connect_dev(create_if_missing)
+            return adapter
+        if adapter.db_path.exists():
+            return adapter
+        client = adapter._client()
+        release = client.get_release_by_tag(adapter.rolling_tag)
+        if release is None:
+            if not create_if_missing:
+                raise DatabaseNotFoundError(
+                    f"no local database at {adapter.db_path} and no remote "
+                    f"release `{adapter.rolling_tag}` in {github_repo}"
+                )
+            if not adapter.git.is_clean():
+                raise DirtyGitRepoError(f"refusing to bootstrap from {code_repo_path}: dirty tree")
+            adapter.files.create_empty_db(adapter.db_path)
+            adapter._publish_new_database(client)
+            return adapter
+        metadata = adapter._fetch_metadata(client, release)
+        adapter._check_ancestry(metadata.git_commit, adapter.rolling_tag)
+        adapter._download_release_db(client, release, metadata)
+        return adapter
+
+    def _connect_dev(self, create_if_missing: bool) -> None:
+        """Resolve the sandbox copy (no Git checks, no network for ancestry)."""
+        if self.sandbox_path.exists():
+            return
+        self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.db_path.exists():
+            shutil.copy2(self.db_path, self.sandbox_path)
+            return
+        client = self._client()
+        release = client.get_release_by_tag(self.rolling_tag)
+        if release is not None:
+            metadata = self._fetch_metadata(client, release)
+            url = self._asset_download_url(release, self.gz_asset_name)
+            if url is None:
+                raise DatabaseNotFoundError(f"remote release `{self.rolling_tag}` has no database")
+            with tempfile.TemporaryDirectory(prefix="eco-dev-") as tmpdir:
+                gz_tmp = Path(tmpdir) / self.gz_asset_name
+                db_tmp = Path(tmpdir) / self.sandbox_path.name
+                client.download_to(url, gz_tmp)
+                if self.files.sha256_file(gz_tmp) != metadata.sha256_compressed:
+                    raise ChecksumMismatchError(
+                        f"compressed payload for {self.db_id} failed verification"
+                    )
+                self.files.gunzip_file(gz_tmp, db_tmp)
+                self.files.atomic_replace_with_verify(
+                    db_tmp, self.sandbox_path, metadata.sha256_uncompressed
+                )
+            return
+        if not create_if_missing:
+            raise DatabaseNotFoundError(
+                f"no sandbox at {self.sandbox_path}, no local database at "
+                f"{self.db_path}, and no remote release `{self.rolling_tag}`"
+            )
+        self.files.create_empty_db(self.sandbox_path)
+
+    def _publish_new_database(self, client: _GitHubReleaseClient) -> None:
+        """Hash, describe, and publish a freshly bootstrapped database."""
+        self.files.wal_checkpoint(self.db_path)
+        sha = self.files.sha256_file(self.db_path)
+        with tempfile.TemporaryDirectory(prefix="eco-new-") as tmpdir:
+            gz_tmp = Path(tmpdir) / self.gz_asset_name
+            self.files.gzip_file(self.db_path, gz_tmp)
+            metadata = ReleaseMetadata(
+                db_id=self.db_id,
+                released_on=_utc_now_iso(),
+                git_commit=self.git.head_commit(),
+                sha256_uncompressed=sha,
+                sha256_compressed=self.files.sha256_file(gz_tmp),
+            )
+            self._publish_rolling(client, None, gz_tmp, metadata)
+        self._write_sidecar(metadata)
+
+    # -- explicit sync & save (production only) ----------------------------
+
+    def sync(self) -> bool:
+        """Pull the rolling release when the remote is newer; else False.
+
+        Never destroys unpublished local work: when the remote is not
+        newer than the sync baseline, the local file is left untouched.
+        """
+        if self.dev_mode:
+            raise DevModeError("sync() is production-only; the sandbox never syncs")
+        client = self._client()
+        release = client.get_release_by_tag(self.rolling_tag)
+        if release is None:
+            return False
+        metadata = self._fetch_metadata(client, release)
+        self._check_ancestry(metadata.git_commit, self.rolling_tag)
+        if not self.db_path.exists():
+            self._download_release_db(client, release, metadata)
+            return True
+        if self.files.sha256_file(self.db_path) == metadata.sha256_uncompressed:
+            self._write_sidecar(metadata)
+            return False
+        sidecar = self.state.read(self.sidecar_path)
+        if sidecar is not None:
+            base_on = sidecar.get("base_released_on", "")
+            if base_on and metadata.released_on <= base_on:
+                return False
+        else:
+            local_mtime = datetime.fromtimestamp(self.db_path.stat().st_mtime, tz=UTC)
+            if metadata.released_on and _parse_released_on(metadata.released_on) <= local_mtime:
+                return False
+        backup = self.db_path.with_name(self.db_path.name + ".bak")
+        shutil.copy2(self.db_path, backup)
+        self._download_release_db(client, release, metadata)
+        return True
+
+    def save(self) -> ReleaseMetadata:
+        """Checkpoint, publish the rolling release, and snapshot when due."""
+        if self.dev_mode:
+            raise DevModeError("save() is production-only; the sandbox never publishes")
+        if not self.git.is_clean():
+            raise DirtyGitRepoError(f"refusing to publish from {self.code_repo_path}: dirty tree")
+        if not self.db_path.exists():
+            raise DatabaseNotFoundError(f"no local database at {self.db_path}")
+        self.files.wal_checkpoint(self.db_path)
+        sha = self.files.sha256_file(self.db_path)
+        client = self._client()
+        with tempfile.TemporaryDirectory(prefix="eco-save-") as tmpdir:
+            gz_tmp = Path(tmpdir) / self.gz_asset_name
+            self.files.gzip_file(self.db_path, gz_tmp)
+            metadata = ReleaseMetadata(
+                db_id=self.db_id,
+                released_on=_utc_now_iso(),
+                git_commit=self.git.head_commit(),
+                sha256_uncompressed=sha,
+                sha256_compressed=self.files.sha256_file(gz_tmp),
+            )
+            remote = client.get_release_by_tag(self.rolling_tag)
+            if remote is not None:
+                remote_meta = self._fetch_metadata(client, remote)
+                self._check_ancestry(remote_meta.git_commit, self.rolling_tag)
+                if remote_meta.released_on >= metadata.released_on:
+                    raise RemoteConflictError(
+                        f"remote `{self.rolling_tag}` ({remote_meta.released_on}) is not "
+                        f"older than this save ({metadata.released_on}): clock skew or "
+                        "a concurrent publisher"
+                    )
+                sidecar = self.state.read(self.sidecar_path)
+                if (
+                    sidecar is not None
+                    and sidecar.get("base_sha256_uncompressed")
+                    and sidecar["base_sha256_uncompressed"] != remote_meta.sha256_uncompressed
+                ):
+                    raise RemoteConflictError(
+                        f"remote `{self.rolling_tag}` changed since the last sync; "
+                        "run sync() before save()"
+                    )
+            self._publish_rolling(client, remote, gz_tmp, metadata)
+            self._maybe_snapshot(client, gz_tmp, metadata)
+        self._write_sidecar(metadata)
+        return metadata

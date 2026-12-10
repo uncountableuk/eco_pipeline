@@ -67,3 +67,13 @@ class ChecksumMismatchError(SQLiteAdapterError):
     Raised before the payload touches the production path: the suspect
     bytes stay in a ``.tmp`` file, which is removed.
     """
+
+
+class GitHubAPIError(SQLiteAdapterError):
+    """A GitHub REST call failed (status, URL, and message attached)."""
+
+    def __init__(self, status: int, url: str, message: str) -> None:
+        super().__init__(f"GitHub API {status} for {url}: {message}")
+        self.status = status
+        self.url = url
+        self.message = message
