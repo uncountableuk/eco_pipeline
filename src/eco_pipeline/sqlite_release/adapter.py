@@ -125,13 +125,18 @@ class SQLiteReleaseAdapter:
 
     @staticmethod
     def _asset_download_url(release: dict[str, object], name: str) -> str | None:
-        """Download URL for a named asset (prefers ``browser_download_url``)."""
+        """Download URL for a named asset (prefers the API ``url``).
+
+        The API URL with ``Accept: application/octet-stream`` streams the
+        bytes (following the signed redirect); ``browser_download_url``
+        is the fallback. Both need the token on private repos.
+        """
         assets = release.get("assets")
         if not isinstance(assets, list):
             return None
         for asset in assets:
             if isinstance(asset, dict) and asset.get("name") == name:
-                url = asset.get("browser_download_url") or asset.get("url")
+                url = asset.get("url") or asset.get("browser_download_url")
                 return str(url) if url is not None else None
         return None
 

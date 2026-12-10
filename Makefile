@@ -2,7 +2,7 @@
 # interface (lint/test/coverage-gate entrypoints) so CI and habits transfer.
 # Same commands run locally and in CI.
 
-.PHONY: help install lint fix test coverage-gate
+.PHONY: help install lint fix test coverage-gate e2e
 
 .DEFAULT_GOAL := help
 
@@ -11,8 +11,9 @@ help:
 	@echo "  install       Install package editable + dev dependencies (user site)"
 	@echo "  lint          Ruff check + format check (zero errors AND warnings)"
 	@echo "  fix           Ruff auto-fix + format"
-	@echo "  test          Pytest (verbose OK, zero skipped)"
+	@echo "  test          Pytest, offline only (excludes live E2E)"
 	@echo "  coverage-gate Pytest with coverage (fail under 80%)"
+	@echo "  e2e           Live GitHub proof (needs GH_TOKEN, self-cleaning)"
 
 install:
 	pip install --user -e . -r requirements-dev.txt
@@ -26,7 +27,10 @@ fix:
 	ruff format .
 
 test:
-	python3 -m pytest tests/ -v
+	python3 -m pytest tests/ -v -m "not e2e" --ignore=tests/e2e
 
 coverage-gate:
-	python3 -m pytest tests/ -v --cov=eco_pipeline --cov-report=term-missing --cov-fail-under=80
+	python3 -m pytest tests/ -v -m "not e2e" --ignore=tests/e2e --cov=eco_pipeline --cov-report=term-missing --cov-fail-under=80
+
+e2e:
+	python3 -m pytest tests/e2e/ -v

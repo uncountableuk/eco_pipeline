@@ -177,8 +177,20 @@ class _GitHubReleaseClient:
                 raise
 
     def download_to(self, url: str, dest_tmp: Path | str) -> None:
-        """Stream a download URL to ``dest_tmp`` (follows redirects)."""
-        request = Request(url, method="GET")
+        """Stream a download URL to ``dest_tmp`` (follows redirects).
+
+        Sends the token (private repos 404 anonymous asset downloads)
+        and requests bytes; the signed redirect target carries its own
+        authorization, so urllib stripping the header cross-host is fine.
+        """
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.github_token}",
+                "Accept": "application/octet-stream",
+            },
+            method="GET",
+        )
         try:
             with urlopen(request, timeout=_TIMEOUT) as response, open(dest_tmp, "wb") as fh:
                 while True:

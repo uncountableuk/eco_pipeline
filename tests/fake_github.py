@@ -98,8 +98,8 @@ class _Handler(BaseHTTPRequestHandler):
                     "id": asset["id"],
                     "name": asset["name"],
                     "size": len(asset["content"]),
-                    "browser_download_url": f"{base}/dl/{asset['id']}",
-                    "url": f"{base}/raw/{asset['id']}",
+                    "browser_download_url": f"{base}/raw/{asset['id']}",
+                    "url": f"{base}/dl/{asset['id']}",
                 }
                 for asset in release["assets"].values()
             ],
@@ -197,8 +197,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "id": aid,
                 "name": asset["name"],
                 "size": len(content),
-                "browser_download_url": f"{base}/dl/{aid}",
-                "url": f"{base}/raw/{aid}",
+                "browser_download_url": f"{base}/raw/{aid}",
+                "url": f"{base}/dl/{aid}",
             },
         )
 

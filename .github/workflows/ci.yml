@@ -9,6 +9,7 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -40,3 +41,29 @@ jobs:
 
       - name: Coverage gate (80%+)
         run: make coverage-gate
+
+  # Live GitHub proof: opt-in, never on PRs. Dispatch by hand from the
+  # Actions tab after adding the ECO_PIPELINE_TOKEN secret to the repo.
+  # The suite publishes throwaway e2e-probe-* releases with tiny synthetic
+  # DBs, round-trips them, then deletes every release/tag/asset it made.
+  e2e:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --user -r requirements.txt -r requirements-dev.txt
+
+      - name: Live E2E (self-cleaning)
+        run: make e2e
+        env:
+          GH_TOKEN: ${{ secrets.ECO_PIPELINE_TOKEN }}
