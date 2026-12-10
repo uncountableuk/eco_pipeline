@@ -1,0 +1,5 @@
+# Dev/QA toolchain (strict gates — same bar as glorious-grasslands).
+# Install: `make install` (pip install --user).
+ruff>=0.8
+pytest>=8.0
+pytest-cov>=6.0

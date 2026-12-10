@@ -1,0 +1,3 @@
+# Runtime deps for eco_pipeline (consuming containers install the package
+# editable; nothing required at runtime yet — add imports here as the
+# engine grows).
