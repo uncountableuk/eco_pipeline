@@ -1,0 +1,42 @@
+name: CI
+
+# Enforcing lint + tests + coverage on every PR (single Python, no
+# external services). Runner pinned to ubuntu-24.04; re-evaluate yearly.
+# Mirrors the glorious-grasslands PR checks so the two repos share one
+# gate vocabulary.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --user -r requirements.txt -r requirements-dev.txt
+
+      - name: Lint (ruff, zero warnings)
+        run: make lint
+
+      - name: Tests (pytest, zero skipped)
+        run: make test
+
+      - name: Coverage gate (80%+)
+        run: make coverage-gate

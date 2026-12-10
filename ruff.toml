@@ -1,0 +1,10 @@
+# Ruff: same rules as glorious-grasslands so the shared bar holds.
+# doc/ holds prose blueprints (spec, not code) — never formatted.
+line-length = 100
+exclude = ["doc/**"]
+
+[lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[lint.isort]
+combine-as-imports = true
