@@ -1,0 +1,86 @@
+"""Tests for adapter wiring: validation, derived paths, no-I/O construction."""
+
+import pytest
+
+from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+
+def _make(tmp_path, **overrides):
+    kwargs = {
+        "db_path": tmp_path / "data" / "master.sqlite",
+        "github_repo": "connectedblue/eco_pipeline",
+        "db_id": "master",
+        "github_token": "dummy",
+        "code_repo_path": tmp_path,
+    }
+    kwargs.update(overrides)
+    return SQLiteReleaseAdapter(**kwargs)
+
+
+def test_init_performs_no_io(tmp_path):
+    _make(tmp_path)
+    assert not (tmp_path / "data").exists()
+
+
+def test_invalid_db_id_rejected(tmp_path):
+    with pytest.raises(ValueError, match="invalid db_id"):
+        _make(tmp_path, db_id="Master.DB")
+
+
+@pytest.mark.parametrize("bad", ["UPPER", "has space", "under_score", "dot.name"])
+def test_db_id_slug_shapes_rejected(tmp_path, bad):
+    with pytest.raises(ValueError, match="invalid db_id"):
+        _make(tmp_path, db_id=bad)
+
+
+def test_negative_cadence_rejected(tmp_path):
+    with pytest.raises(ValueError, match="min_days_between_releases"):
+        _make(tmp_path, min_days_between_releases=-1)
+
+
+def test_derived_paths(tmp_path):
+    adapter = _make(tmp_path)
+    assert adapter.rolling_tag == "master-latest"
+    assert adapter.sidecar_path == tmp_path / "data" / ".master.state.json"
+    assert adapter.sandbox_path == (tmp_path / "data" / ".dev_sandbox" / "master.dev.sqlite")
+    assert adapter.active_db_path == tmp_path / "data" / "master.sqlite"
+
+
+def test_dev_mode_routes_to_sandbox(tmp_path):
+    adapter = _make(tmp_path, dev_mode=True)
+    assert adapter.active_db_path == adapter.sandbox_path
+
+
+def test_snapshot_tag_format(tmp_path):
+    adapter = _make(tmp_path)
+    assert adapter.snapshot_tag("2026-12-10") == "master-2026-12-10"
+    with pytest.raises(ValueError, match="invalid snapshot date"):
+        adapter.snapshot_tag("2026/12/10")
+
+
+def test_default_cadence_is_seven_days(tmp_path):
+    assert _make(tmp_path).min_days_between_releases == 7
+
+
+def test_connect_is_phase_two(tmp_path):
+    with pytest.raises(NotImplementedError):
+        SQLiteReleaseAdapter.connect(
+            tmp_path / "master.sqlite",
+            "connectedblue/eco_pipeline",
+            "master",
+            github_token="dummy",
+            code_repo_path=tmp_path,
+        )
+
+
+def test_types_round_trip():
+    from eco_pipeline.sqlite_release.types import ReleaseMetadata
+
+    meta = ReleaseMetadata(
+        db_id="m",
+        released_on="2026-12-10T00:00:00+00:00",
+        git_commit="c",
+        sha256_uncompressed="u",
+        sha256_compressed="z",
+    )
+    assert ReleaseMetadata.from_dict(meta.to_dict()) == meta
