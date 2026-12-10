@@ -11,7 +11,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sqlite3
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +22,7 @@ from .exceptions import (
     ChecksumMismatchError,
     DatabaseNotFoundError,
     DevModeError,
+    DevModeRequiredError,
     DirtyGitRepoError,
     RemoteConflictError,
     StaleCodeError,
@@ -27,7 +31,7 @@ from .file_archive import _FileArchiveManager
 from .git_inspector import _GitInspector
 from .github_client import _GitHubReleaseClient
 from .state_tracker import _StateTracker
-from .types import ReleaseMetadata
+from .types import AdapterStatus, ReleaseInfo, ReleaseMetadata
 
 _DB_ID_RE = re.compile(r"^[a-z0-9-]+$")
 _SNAPSHOT_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
@@ -144,6 +148,31 @@ class SQLiteReleaseAdapter:
             client.download_to(url, dest)
             return ReleaseMetadata.from_dict(json.loads(dest.read_text(encoding="utf-8")))
 
+    def _fetch_db_to(
+        self,
+        dest: Path,
+        client: _GitHubReleaseClient,
+        release: dict[str, object],
+        metadata: ReleaseMetadata,
+    ) -> None:
+        """Fetch, verify, and atomically install a release database at ``dest``."""
+        url = self._asset_download_url(release, self.gz_asset_name)
+        if url is None:
+            raise RemoteConflictError(
+                f"remote release {release.get('tag_name', '?')} has no database"
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="eco-dl-") as tmpdir:
+            gz_tmp = Path(tmpdir) / self.gz_asset_name
+            db_tmp = Path(tmpdir) / dest.name
+            client.download_to(url, gz_tmp)
+            if self.files.sha256_file(gz_tmp) != metadata.sha256_compressed:
+                raise ChecksumMismatchError(
+                    f"compressed payload for {self.db_id} failed verification"
+                )
+            self.files.gunzip_file(gz_tmp, db_tmp)
+            self.files.atomic_replace_with_verify(db_tmp, dest, metadata.sha256_uncompressed)
+
     def _download_release_db(
         self,
         client: _GitHubReleaseClient,
@@ -151,24 +180,7 @@ class SQLiteReleaseAdapter:
         metadata: ReleaseMetadata,
     ) -> None:
         """Fetch, verify, and atomically install a release's database + sidecar."""
-        url = self._asset_download_url(release, self.gz_asset_name)
-        if url is None:
-            raise RemoteConflictError(
-                f"remote release {release.get('tag_name', '?')} has no database"
-            )
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="eco-dl-") as tmpdir:
-            gz_tmp = Path(tmpdir) / self.gz_asset_name
-            db_tmp = Path(tmpdir) / self.db_path.name
-            client.download_to(url, gz_tmp)
-            if self.files.sha256_file(gz_tmp) != metadata.sha256_compressed:
-                raise ChecksumMismatchError(
-                    f"compressed payload for {self.db_id} failed verification"
-                )
-            self.files.gunzip_file(gz_tmp, db_tmp)
-            self.files.atomic_replace_with_verify(
-                db_tmp, self.db_path, metadata.sha256_uncompressed
-            )
+        self._fetch_db_to(self.db_path, client, release, metadata)
         self._write_sidecar(metadata)
 
     def _write_sidecar(self, metadata: ReleaseMetadata) -> None:
@@ -341,21 +353,7 @@ class SQLiteReleaseAdapter:
         release = client.get_release_by_tag(self.rolling_tag)
         if release is not None:
             metadata = self._fetch_metadata(client, release)
-            url = self._asset_download_url(release, self.gz_asset_name)
-            if url is None:
-                raise DatabaseNotFoundError(f"remote release `{self.rolling_tag}` has no database")
-            with tempfile.TemporaryDirectory(prefix="eco-dev-") as tmpdir:
-                gz_tmp = Path(tmpdir) / self.gz_asset_name
-                db_tmp = Path(tmpdir) / self.sandbox_path.name
-                client.download_to(url, gz_tmp)
-                if self.files.sha256_file(gz_tmp) != metadata.sha256_compressed:
-                    raise ChecksumMismatchError(
-                        f"compressed payload for {self.db_id} failed verification"
-                    )
-                self.files.gunzip_file(gz_tmp, db_tmp)
-                self.files.atomic_replace_with_verify(
-                    db_tmp, self.sandbox_path, metadata.sha256_uncompressed
-                )
+            self._fetch_db_to(self.sandbox_path, client, release, metadata)
             return
         if not create_if_missing:
             raise DatabaseNotFoundError(
@@ -462,3 +460,185 @@ class SQLiteReleaseAdapter:
             self._maybe_snapshot(client, gz_tmp, metadata)
         self._write_sidecar(metadata)
         return metadata
+
+    # -- path layers (tool-agnostic) --------------------------------------
+
+    @contextmanager
+    def read_path(self, sync: bool = True) -> Iterator[Path]:
+        """Yield the database path for reading (never publishes on exit).
+
+        Production syncs first unless ``sync=False`` (offline reads).
+        Dev mode ignores ``sync`` and yields the sandbox path.
+        """
+        if self.dev_mode:
+            yield self.sandbox_path
+            return
+        if sync:
+            self.sync()
+        yield self.db_path
+
+    @contextmanager
+    def write_path(self) -> Iterator[Path]:
+        """Yield the database path for writing (publishes when bytes changed).
+
+        The caller MUST close every database handle opened on the yielded
+        path (e.g. ``engine.dispose()``) before exiting the block: open
+        handles block the WAL checkpoint and hashing. Production
+        fail-fasts on a dirty tree, syncs (ancestry gate included), then
+        diffs the pre/post SHA-256 and calls ``save()`` only on change.
+        Exceptions propagate with no publish. Dev mode yields the sandbox
+        and never publishes.
+        """
+        if self.dev_mode:
+            self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)
+            yield self.sandbox_path
+            if self.sandbox_path.exists():
+                self.files.wal_checkpoint(self.sandbox_path)
+            return
+        if not self.git.is_clean():
+            raise DirtyGitRepoError(
+                f"refusing to open write path from {self.code_repo_path}: dirty tree"
+            )
+        self.sync()
+        pre_sha = self.files.sha256_file(self.db_path) if self.db_path.exists() else None
+        yield self.db_path
+        self.files.wal_checkpoint(self.db_path)
+        post_sha = self.files.sha256_file(self.db_path)
+        if post_sha != pre_sha:
+            self.save()
+
+    # -- sqlite3 convenience layers -----------------------------------------
+
+    @contextmanager
+    def read(self, sync: bool = True) -> Iterator[sqlite3.Connection]:
+        """Yield a read-only ``sqlite3`` connection (built on ``read_path``)."""
+        with self.read_path(sync=sync) as path:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                yield conn
+            finally:
+                conn.close()
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        """Yield a writable ``sqlite3`` connection (built on ``write_path``).
+
+        Commits on clean exit (publication handled by ``write_path``);
+        rolls back and re-raises on exception so no partial work publishes.
+        """
+        with self.write_path() as path:
+            conn = sqlite3.connect(str(path))
+            try:
+                yield conn
+            except Exception:
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
+            finally:
+                conn.close()
+
+    # -- dev lifecycle --------------------------------------------------------
+
+    def resync(self) -> None:
+        """Reset the sandbox from production (or the remote release)."""
+        if not self.dev_mode:
+            raise DevModeRequiredError("resync() is dev-only; production is never deleted")
+        self._purge_sandbox_files()
+        if self.db_path.exists():
+            shutil.copy2(self.db_path, self.sandbox_path)
+            return
+        client = self._client()
+        release = client.get_release_by_tag(self.rolling_tag)
+        if release is None:
+            raise DatabaseNotFoundError(
+                f"nothing to resync from: no local database and no `{self.rolling_tag}`"
+            )
+        self._fetch_db_to(self.sandbox_path, client, release, self._fetch_metadata(client, release))
+
+    def purge(self) -> None:
+        """Delete the sandbox database (never touches production)."""
+        if not self.dev_mode:
+            raise DevModeRequiredError("purge() is dev-only; production is never deleted")
+        self._purge_sandbox_files()
+
+    def _purge_sandbox_files(self) -> None:
+        """Remove the sandbox ``.sqlite`` plus any ``-wal``/``-shm`` companions."""
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(str(self.sandbox_path) + suffix).unlink(missing_ok=True)
+
+    # -- inspection & recovery --------------------------------------------------
+
+    def status(self) -> AdapterStatus:
+        """Summarize local vs remote state, Git cleanliness, and code freshness."""
+        try:
+            local_commit = self.git.head_commit()
+        except RuntimeError:
+            local_commit = None
+        try:
+            clean = self.git.is_clean()
+        except RuntimeError:
+            clean = None
+        if self.active_db_path.exists():
+            local_sha = self.files.sha256_file(self.active_db_path)
+        else:
+            local_sha = None
+        remote_sha: str | None = None
+        remote_on: str | None = None
+        remote_commit: str | None = None
+        if not self.dev_mode:
+            client = self._client()
+            release = client.get_release_by_tag(self.rolling_tag)
+            if release is not None:
+                try:
+                    meta = self._fetch_metadata(client, release)
+                except RemoteConflictError:
+                    meta = None
+                if meta is not None:
+                    remote_sha = meta.sha256_uncompressed
+                    remote_on = meta.released_on
+                    remote_commit = meta.git_commit
+        up_to_date = (
+            self.git.is_ancestor(remote_commit)
+            if (remote_commit is not None and local_commit is not None)
+            else None
+        )
+        return AdapterStatus(
+            db_id=self.db_id,
+            dev_mode=self.dev_mode,
+            active_db_path=str(self.active_db_path),
+            local_sha256=local_sha,
+            remote_sha256=remote_sha,
+            remote_released_on=remote_on,
+            local_git_commit=local_commit,
+            remote_git_commit=remote_commit,
+            is_git_clean=clean,
+            is_code_up_to_date=up_to_date,
+        )
+
+    def list_releases(self) -> list[ReleaseInfo]:
+        """List rolling plus formal releases (newest tag first)."""
+        client = self._client()
+        infos: list[ReleaseInfo] = []
+        for release in client.list_releases():
+            tag = release.get("tag_name")
+            if not isinstance(tag, str) or not (
+                tag == self.rolling_tag or tag.startswith(f"{self.db_id}-")
+            ):
+                continue
+            released_on: str | None = None
+            with suppress(RemoteConflictError):
+                released_on = self._fetch_metadata(client, release).released_on
+            infos.append(ReleaseInfo(tag=tag, released_on=released_on))
+        return infos
+
+    def restore_snapshot(self, tag: str, dest_path: Path | str) -> Path:
+        """Download a historical release to ``dest_path`` (production untouched)."""
+        client = self._client()
+        release = client.get_release_by_tag(tag)
+        if release is None:
+            raise DatabaseNotFoundError(f"no release `{tag}` in {self.github_repo}")
+        metadata = self._fetch_metadata(client, release)
+        dest = Path(dest_path)
+        self._fetch_db_to(dest, client, release, metadata)
+        return dest
