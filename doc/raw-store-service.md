@@ -1,51 +1,57 @@
 # Raw-store service (engine side)
 
-First draft — for iteration in `eco#7`. Generic, stdlib-only service; GG bindings
-(inner-file maps, Epicollect adapters, version schemes) stay in glorious-grasslands#27.
+Draft 2 — revised per architectural review (connection-injected, package-first, stdlib
+decoders, declarative exclusions). For iteration in `eco#7`. GG bindings: #27
+(`raw-data-table.md`).
 
 ## Responsibility
 
 Own the staged-raw layer for any project: version registry, canonical payloads, frozen
 enforcement, idempotent upserts, batch audit rows — on top of `SQLiteReleaseAdapter`
-storage (its `read_path()`/`write_path()` context managers supply sync, lineage and
-publishing; this service never reimplements them).
+storage. The service takes an **active connection**; the top-level `Pipeline` owns
+`write_path()` (one publish per `run_all()`). `RawStore` never opens its own
+release-adapter scope — owning one would publish `raw`-new/standard-stale mid-pipeline,
+breaking the atomic handoff.
 
 ## Model
 
-- `versions(table_id, version_id, frozen)` — PK `(table_id, version_id)`. Opaque version
-  strings. Audited freeze/unfreeze writes a `batches(kind='migration')` row.
-- `raw(raw_id, table_id, version_id, source_pk, payload, payload_hash, ingested_at)` —
-  `UNIQUE(table_id, version_id, source_pk)`; latest-only; canonical JSON payloads with
-  SHA-256 gating; trigger rejects writes to frozen triples; index on `(table_id, source_pk)`
-  for the known-from-frozen skip.
-- `batches(..., kind ∈ ingest|transform|migration)` — one row per mutating run, same-transaction
-  commit; no-op runs excluded (no hash churn); future `prune()`.
+- `versions(version_id PK, frozen)` — package-level freeze. Opaque strings; audited
+  freeze/unfreeze writes `batches(kind='migration')`.
+- `bindings(table_id, version_id, member, hash_exclude_json)` — PK `(table_id, version_id)`.
+- `raw(raw_id, table_id, version_id, source_pk, payload, payload_hash, ingested_at,
+  last_batch_id REFERENCES batches)` — `UNIQUE(table_id, version_id, source_pk)`,
+  latest-only; index on `(table_id, source_pk)`.
+- `batches(...)` — one row per mutating run, same-transaction commit; no-op runs excluded.
 
 ## Source abstraction (pseudocode — the contract)
 
 ```python
 class SourcePackage(Protocol):   # e.g. a zip, a dated API pull shaped as one
     version: str                 # opaque; client-owned
-    members: list[str]           # inner names (CSVs, sheets, ...)
-    read(member) -> bytes
+    members: list[str]           # inner names
 
-class TableBinding:              # client declares, per version
-    table: str; member: str      # inner-file -> table
-    pk_rule: Callable[[Mapping], str]
-    frozen: bool
+class TableBinding:              # per table, inside the package registration
+    table: str; member: str
+    pk_rule: Callable[[Mapping], str]   # single key, composite (use \x1f-joined parts,
+                                        # never bare concatenation), or content-derived
+    hash_exclude: list[str] = []  # volatile columns ignored by the payload hash
+    corrections: dict = {}       # consumed by the orchestrator, not the store
+    exclusions: list[str] = []   # retired source_pks, declarative
 
-store.ingest(package, bindings: list[TableBinding]) -> BatchReport
+store.ingest(connection, package, bindings: dict[str, TableBinding]) -> BatchReport
 ```
 
-The engine inspects members, decodes rows, canonicalises payloads, and applies the normative
-load rule (ordered versions; frozen reject; known-from-frozen skip + count; hash-gated
-upsert; atomic commit with batch row). `pk_rule` may be key, composite, or content-derived;
-identity consequences (new identity on PK-field correction; stale-row retirement via delete
-API) are documented, not prevented.
+Engine rules: built-in decoders limited to stdlib formats (CSV/TSV via `csv` with
+`encoding="utf-8-sig"`, string-verbatim; JSON/NDJSON) — spreadsheet sheets need a
+client-supplied decoder callable or pre-conversion. Canonical JSON payloads, SHA-256 over
+bytes-minus-`hash_exclude`. Load rule (ordered versions; frozen reject; known-from-any-earlier-version
+skip + count; hash-gated upsert with overwritten-PK + changed-field logging; null/empty
+`source_pk` fails the run; unmapped member fails the run; `exclusions` applied as a final
+declarative filter). Initial hydration: new `versions` rows start `frozen=0`, flip to target
+at end of the package's load transaction — the frozen trigger needs no bypass.
 
 ## Guarantees / non-guarantees
 
-- Every ingest is idempotent and replayable; rebuild-from-retained-packages is byte-exact.
-- History beyond latest is *not* kept (by GG decision; the service simply never needed it —
-  a future consumer wanting chains would extend, not fork).
-- No consumer concepts in this module: no forms, no Drive IDs, no surveys. Ever.
+- Every ingest idempotent and replayable; rebuilds verified by logical state equivalence.
+- No history beyond latest; no per-row `source_ref` (batch-level `last_batch_id` instead).
+- No consumer concepts: no forms, no Drive IDs, no surveys. Ever.

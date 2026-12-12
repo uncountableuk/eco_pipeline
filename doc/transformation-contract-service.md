@@ -1,41 +1,39 @@
 # Transformation-orchestrator service (engine side)
 
-First draft — for iteration in `eco#7`. The generic half of the GG transform contract
-(`transformation-contract.md` on #27 binds tables and mappings).
+Draft 2 — revised per architectural review (unified package registration, swap migration,
+media-name resolution, connection-injected). For iteration in `eco#7`. GG bindings:
+`transformation-contract.md` on #27.
 
-## Registration (pseudocode — the contract)
+## Registration (pseudocode — the contract; package-first, order significant)
 
 ```python
-t = TableSpec(name, schema: list[FieldSpec])     # FieldSpec(name, type, nullable, pk) — plain data
-v = VersionSpec(version, frozen, source, pk_rule, map_fn, bindings, corrections={})
-orch.register_table(t); orch.register_version(table, v)   # order significant
+t = TableSpec(name, schema: list[FieldSpec])  # FieldSpec(name, type, nullable, pk, role);
+                                              # type in {int,float,str,bool,date},
+                                              # role in {value, media}
+p = PackageSpec(version, frozen_target, source, tables: dict[str, TableBinding])
+# TableBinding(member, pk_rule, map_fn, corrections={}, exclusions=[],
+#              hash_exclude=[]) — map_fn: (list[dict]) -> (list[dict]), pure
+orch.register_table(t); orch.register_package(p)
 ```
-
-- `source`: `FrozenPath` or `LiveAdapter` (yields the dated latest package). Engine never
-  names schemes; GG supplies zip paths and Epicollect adapters.
-- `map_fn: (list[dict]) -> list[dict]` — version-scoped latest raw rows in, standard rows
-  out. Pure: no DB handles. May use anything importable internally (pandas is the client's
-  business, invisible here).
-- `corrections: {source_pk: {field: value}}` applied post-mapping, each application logged
-  (`CORRECTION_APPLIED`). Versioned with client code by construction.
 
 ## Run semantics
 
 ```python
-orch.transform(table=None, version=None, pks=None)  # scoped re-run; all-None = everything
-orch.rebuild_all()                                   # ordered full replay
+orch.run(connection, table=None, version=None, pks=None)  # scoped re-run; all-None = all
+orch.rebuild_all(connection)                              # ordered full replay
 ```
 
-- Validation of every returned row against `TableSpec` (columns, types, nullability, PK
-  uniqueness); violation fails the run with `TRANSFORM_VALIDATION_FAILED` (+ version + PK).
-- Schema evolution: column-set change across registered versions → drop + recreate, running
-  every version's mapping with client-supplied defaults for missing raw. Failures raise to
-  the client. (DDL runs log `batches(kind='migration')`.)
-- Transaction: raw upserts + standard writes + batch rows in one transaction per run
-  (atomic handoff; single-file assumption is the client's topology — the orchestrator takes
-  a connection, not a filename).
-- Mapping version = client code commit on every batch row. No per-row history is kept
-  (latest-only is a client-visible behaviour the engine simply implements).
+- The orchestrator takes a **connection** (Pipeline owns `write_path()`); one transaction
+  per run covers raw upserts + standard writes + `batches` rows.
+- Per version, in order: ingest package members → per-table `map_fn` over raw dicts
+  (media columns carry source **filenames**) → `corrections` applied (unknown PK fails the
+  run) → schema validation (columns, types, nullability, PK uniqueness) → media names
+  resolved to pending `media_index` PKs (allocate-or-lookup, local DB op, zero network) →
+  write standard rows. Any violation fails the run with version + PK attached.
+- Schema evolution: build `<table>__new`, validate all rows, atomic `DROP` + `RENAME` swap
+  in-transaction after checking dependent views/FKs; failures raise. DDL runs log
+  `batches(kind='migration')`.
+- Mapping version = client code commit on every batch row. No per-row history is kept.
 
 ## Dependencies (locked posture)
 

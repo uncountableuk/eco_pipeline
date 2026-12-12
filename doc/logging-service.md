@@ -23,9 +23,13 @@ log.path  # the run's JSONL file — the AI reads this, not the DB
 
 ## Code registry (initial; eco publishes, consumers map to actions)
 
-`FROZEN_SKIP, HASH_IDENTICAL_SKIP, CORRECTION_APPLIED, MEDIA_PLACEHOLDER_SUBSTITUTED,
-MEDIA_MISSING, TRANSFORM_MAPPING_MISSING, TRANSFORM_VALIDATION_FAILED, PARITY_MISMATCH,
-FETCH_REUSED_TODAY, FREEZE_COLLAPSE, SCHEMA_MIGRATION, RUN_FAILED`. Codes are stable
+`BALLAST_SKIP (INFO)`, `FROZEN_WRITE_REJECTED (WARN)`, `HASH_IDENTICAL_SKIP (INFO)`,
+`CORRECTION_APPLIED (INFO)`, `MEDIA_PLACEHOLDER_SUBSTITUTED (WARN)`,
+`MEDIA_MISSING (WARN)`, `TRANSFORM_MAPPING_MISSING (ERROR)`,
+`TRANSFORM_VALIDATION_FAILED (ERROR)`, `PARITY_MISMATCH (ERROR)`,
+`FETCH_REUSED_TODAY (INFO)`, `FREEZE_COLLAPSE (INFO)`, `SCHEMA_MIGRATION (WARN)`,
+`RUN_FAILED (ERROR)`. Routine ballast skips log at INFO (never WARN — thousands of normal
+skips must not train anyone to ignore warnings). Codes are stable
 API: renaming one is a breaking change noted in the changelog. Consumers (GG skills) map
 codes → {info, warn-user, raise-issue}; `ERROR` always fails the run.
 
@@ -33,5 +37,6 @@ codes → {info, warn-user, raise-issue}; `ERROR` always fails the run.
 
 No single ever-growing app log (runs would interleave and agents would grep); per-run files
 *are* the rotation story, via age/count pruning. Writes are line-buffered JSON so a killed
-run still leaves a readable partial. Log content never includes secrets (env values are
-redacted by key-name convention at the call site).
+run still leaves a readable partial. Log content never includes secrets: redaction is
+enforced **centrally inside `RunLog`** (key-name patterns plus the process's loaded secret
+values), never left to call-site discipline.
