@@ -3,55 +3,126 @@
 Part of the [ELT set](README.md). Owns the staged-raw tables and the normative load rule.
 Takes an **active connection** (the `Pipeline` owns `write_path()`); never publishes alone.
 
-## Tables
+## Canonical DDL — main database (implementation must match)
 
-- `versions(version_id PK, frozen)` — package-level freeze. `frozen` is the **post-load
-  target state**: new rows start `0` on a blank DB, flip to target at the end of the
-  package's load transaction (audited). The trigger rejects *any* write to a `frozen=1`
-  package's triples — no bypass paths.
-- `bindings(table_id, version_id, member, hash_exclude_json)` — PK `(table_id, version_id)`.
-- `raw(raw_id, table_id, version_id, source_pk, payload, payload_hash, ingested_at,
-  last_batch_id REFERENCES batches)` — `UNIQUE(table_id, version_id, source_pk)`,
-  latest-only; index on `(table_id, source_pk)`. Canonical JSON payloads (stdlib decode:
-  `csv` with `encoding="utf-8-sig"`, string-verbatim; JSON/NDJSON; spreadsheet sheets need a
-  client-supplied decoder). SHA-256 over bytes-minus-`hash_exclude` (volatile columns stored
-  verbatim, omitted from the hash only; unknown `hash_exclude` names fail loudly).
-- `batches(...)` — `kind ∈ ingest|transform|migration`, one row per mutating run in the
-  run's own transaction; `detail` carries overwritten `source_pk`s (+ changed fields) and
-  migration inventories (e.g. freeze-collapse removals). Pure no-ops log to file only.
+```sql
+PRAGMA foreign_keys = ON;
 
-## Source abstraction
+CREATE TABLE IF NOT EXISTS versions (
+    version_id  TEXT PRIMARY KEY,
+    frozen      INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),
+    frozen_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bindings (
+    table_id          TEXT NOT NULL,
+    version_id        TEXT NOT NULL REFERENCES versions(version_id),
+    member            TEXT NOT NULL,
+    hash_exclude_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (table_id, version_id)
+);
+
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL CHECK (kind IN ('ingest','transform','migration')),
+    ok          INTEGER NOT NULL CHECK (ok IN (0, 1)),
+    code_commit TEXT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Per-table receipts: scoped runs are tracked per table (the consumable predicate needs this)
+CREATE TABLE IF NOT EXISTS batch_tables (
+    batch_id  INTEGER NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+    table_id  TEXT NOT NULL,
+    PRIMARY KEY (batch_id, table_id)
+);
+
+CREATE TABLE IF NOT EXISTS raw (
+    raw_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    table_id       TEXT NOT NULL,
+    version_id     TEXT NOT NULL REFERENCES versions(version_id),
+    source_pk      TEXT NOT NULL,
+    payload        TEXT NOT NULL,   -- canonical JSON: sort_keys, compact separators, UTF-8
+    payload_hash   TEXT NOT NULL,   -- SHA-256 hex over payload minus hash_exclude
+    ingested_at    TEXT NOT NULL,   -- UTC ISO-8601 from the injected Clock
+    last_batch_id  INTEGER NOT NULL REFERENCES batches(batch_id),
+    UNIQUE (table_id, version_id, source_pk)
+);
+CREATE INDEX IF NOT EXISTS idx_raw_table_spk ON raw (table_id, source_pk);
+
+-- Freeze enforcement: three triggers, no bypass paths (unfreeze goes through versions + audit)
+CREATE TRIGGER IF NOT EXISTS trg_raw_no_insert_frozen BEFORE INSERT ON raw
+WHEN (SELECT frozen FROM versions WHERE version_id = NEW.version_id) = 1
+BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot insert into frozen version'); END;
+CREATE TRIGGER IF NOT EXISTS trg_raw_no_update_frozen BEFORE UPDATE ON raw
+WHEN (SELECT frozen FROM versions WHERE version_id = OLD.version_id) = 1
+BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot update frozen version'); END;
+CREATE TRIGGER IF NOT EXISTS trg_raw_no_delete_frozen BEFORE DELETE ON raw
+WHEN (SELECT frozen FROM versions WHERE version_id = OLD.version_id) = 1
+BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot delete from frozen version'); END;
+```
+
+## Protocols (canonical)
 
 ```python
 class SourcePackage(Protocol):
-    version: str; members: list[str]
+    @property
+    def version(self) -> str: ...
+    @property
+    def members(self) -> list[str]: ...
+    def open_member(self, name: str) -> BinaryIO: ...   # engine wraps utf-8-sig text
+
+class LiveSourceAdapter(Protocol):
+    def fetch_package(self, version: str, dest_path: Path) -> Path: ...  # today's dated package
+
+@dataclass(frozen=True)
 class TableBinding:
-    member: str; pk_rule: Callable[[Mapping], str]  # single key, \x1f-joined composite, or content-derived
-    hash_exclude: list[str] = []; corrections: dict = {}; exclusions: list[str] = []
-store.ingest(connection, package, bindings: dict[str, TableBinding]) -> BatchReport
+    member: str
+    pk_rule: Callable[[Mapping], str]   # single key; \x1f-joined composite (never bare
+                                        # concatenation); or content-derived
+    map_fn: Callable[[list[dict]], list[dict]]   # owned by the orchestrator contract
+    corrections: dict = field(default_factory=dict)
+    exclusions: list[str] = field(default_factory=list)  # applied at TRANSFORM, not here
+    hash_exclude: list[str] = field(default_factory=list)  # stored verbatim, omitted from hash only;
+                                                           # unknown names fail loudly
+    decoder: Callable[[BinaryIO], list[dict]] | None = None  # optional, non-CSV/JSON members
+
+@dataclass(frozen=True)
+class BatchReport:
+    batch_id: int | None      # None for pure no-ops
+    kind: str                 # ingest | transform | migration
+    tables_affected: list[str]
+    inserted: int = 0; updated: int = 0
+    skipped_ballast: int = 0; skipped_identical: int = 0; rejected_frozen: int = 0
 ```
+
+Built-in decoders: CSV/TSV (`csv`, `encoding="utf-8-sig"`, string-verbatim) and JSON/NDJSON.
+Spreadsheet sheets need a client-supplied `decoder` or pre-conversion.
 
 ## Load rule (normative)
 
 ```text
 for version in registration_order:
-    ensure versions row (new = frozen 0)
+    ensure versions row (new rows start frozen=0)
+    if versions.frozen = 1: SKIP whole package (log HASH_IDENTICAL_SKIP, reason=already_frozen)
     for each bound member (unmapped -> FAIL; missing PK column -> FAIL):
         decode rows (stdlib only)
         for row:
-            spk = pk_rule(row); null/empty/whitespace spk -> FAIL; dup spk in member -> FAIL
-            if versions.frozen = 1: REJECT (trigger; FROZEN_WRITE_REJECTED)
-            elif (table, spk) known from any EARLIER version: SKIP (BALLAST_SKIP)
+            spk = pk_rule(row); null/empty/whitespace -> FAIL; dup spk in member -> FAIL
+            elif (table, spk) known from any EARLIER registered version: SKIP (BALLAST_SKIP)
             elif (table, version, spk) exists:
-                hash(payload minus hash_exclude) == stored? SKIP identical
-                else OVERWRITE (ingested_at/last_batch_id refresh; log spk + fields)
-            else INSERT; apply exclusions as final declarative filter
-    flip versions.frozen to target; write batch row — same txn
+                hash(canonical payload minus hash_exclude) == stored? SKIP identical
+                else OVERWRITE (ingested_at/last_batch_id refresh; log spk + changed fields)
+            else INSERT
+    flip versions.frozen to its target (1) in the same txn; write batch + batch_tables rows
 ```
 
-Rebuild verification is **logical state equivalence** (canonical sorted row hash), never
-byte-exact files. No history beyond latest; no per-row source pointers; no consumer
-concepts (no forms, no Drive IDs — ever).
+Notes: `exclusions` are **not** applied here — `RawStore` stages source rows verbatim and
+frozen `raw` is never mutated; the orchestrator filters pre-mapping (reversible on replay).
+Failed runs record `ok=0` with the error code in `detail`. Rebuild verification is logical
+state equivalence (canonical sorted row hash), never byte-exact files.
 
-See also: `transform-orchestrator.md` · `pipeline.md` (transaction scope) ·
-`logging.md` (codes).
+See also: `transform-orchestrator.md` (exclusions, corrections, `__source_pk__`) ·
+`pipeline.md` (transaction scope, predicate, helpers) · `logging.md` (codes).

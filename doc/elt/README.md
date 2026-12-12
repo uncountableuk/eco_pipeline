@@ -42,6 +42,7 @@ docs show calls, eco docs show implementations.**
 | `transform-orchestrator.md` | Registration, boundaries, validation, swap migration, scoped runs |
 | `media.md` | `media_index`, size-rolling archives, pending/backfill, `serve`, placeholders, retry |
 | `logging.md` | `RunLog`: JSONL, code registry, redaction, retention |
+| `testing.md` | Seams, slice verification matrix, CI gates |
 | `consumer-guide.md` | Distribution, AGENTS.md assembly, skills contract, pinning, slice order |
 
 Companion GG set: `gloriousgrasslands/glorious-grasslands`, `doc/elt/` (client calls only).

@@ -30,6 +30,10 @@ analysis-repo/
 Build in four risk-retiring slices: (1) core tabular loop (`RunLog` + `RawStore` +
 orchestrator, no `rclone`, no media — replay against local files); (2) cutover parity +
 schema-drift guard; (3) decoupled Stage-4 `Media`; (4) `ProjectFolder` (`rclone`) +
-freeze-collapse. Implementation issues are cut along these lines.
+freeze-collapse. Implementation issues are cut along these lines; Slice 1 starts by
+encoding the canonical contracts (`Pipeline` surface, protocols, DDL in `pipeline.md`,
+`raw-store.md`, `transform-orchestrator.md`, `media.md`) as `interfaces.py` + `schema.sql`
+with the Slice 1 harness from `testing.md` (triggers, atomic rollback, rebuild-equivalence,
+redaction) standing first.
 
 See also: `logging.md` (codes) · `pipeline.md` (stages) · GG `ecologist-skills.md`.

@@ -12,10 +12,19 @@ pipe.project_folder.delete_remote(rel_path)  # explicit delete propagation ONLY
 ```
 
 - Root is scoped to the synced tree (`<data_root>/gdrive/`, or the dev tree in dev mode):
-  this object **cannot address `db/`**. Transport is `rclone copy` (non-destructive) on
-  creation and on context exit; `rclone sync` is banned. Deletes never propagate implicitly
+  this object **cannot address `db/`**. Transport is the injected `SyncRunner` protocol:
+
+```python
+class SyncRunner(Protocol):
+    def copy_from_remote(self, remote_id, local_root, excludes=()) -> None: ...  # on enter
+    def copy_to_remote(self, local_root, remote_id, excludes=()) -> None: ...    # on exit
+    def delete_remote(self, remote_id, rel_path) -> None: ...  # explicit deletes ONLY
+```
+
+  Production uses real `rclone copy` (non-destructive); `rclone sync` and `bisync` are
+  banned. `remote_id` is the configured Drive folder id. Deletes never propagate implicitly
   (otherwise the next `open()` would resurrect a file deleted for re-pull, freeze-collapse
-  or log prune) — intentional deletes go through `delete_remote`.
+  or log prune) — intentional deletes go through `delete_remote` only.
 - `output/` (derived artefacts) is excluded from routine exit-syncs; `pipe.publish_outputs()`
   flushes it once, after the DB has published (Drive never shows spreadsheets from an
   unpublished DB). Inputs and logs sync early/exit.
@@ -31,7 +40,10 @@ remote only.
 
 ## Test seams
 
-`SyncRunner` protocol (real `rclone` vs in-process fake); fake trees as fixtures; dev
-routing, delete propagation and output deferral unit-tested without network.
+`SyncRunner` protocol above (real `rclone` in prod, local directory copy in tests —
+no network or credentials). Fake trees as fixtures; dev routing, delete propagation and
+output deferral unit-tested without network. `Clock` (UTC `utcnow()`) and
+`ReleaseAdapter` are likewise injected at `Pipeline` construction — tests never
+monkeypatch internals or subprocess.
 
 See also: `pipeline.md` (ownership, publish rules) · GG `pipeline-guide.md` (GG layout).

@@ -1,0 +1,43 @@
+# Testing strategy (engine)
+
+Part of the [ELT set](README.md). Reliability is engineered in via dependency injection
+and invariant tests from Slice 1 — never by mocking internals or subprocess.
+
+## Seams (all injected at `Pipeline` construction or use sites)
+
+| Seam | Production | Test double |
+|---|---|---|
+| `SyncRunner` | real `rclone copy`/`delete` | local temp-dir copy |
+| `ReleaseAdapter` | `SQLiteReleaseAdapter` (e.g. GitHub Releases) | temp files + publish/abort event log |
+| `Clock` | system UTC | fixed/manual clock |
+| `LiveSourceAdapter` / `MediaSourceAdapter` | HTTP clients | scripted bytes / errors (incl. placeholder bytes, 404s, 500/429s) |
+
+## Slice verification matrix
+
+- **Slice 1 (core tabular loop):** canonical-JSON/hash unit tests (incl. `hash_exclude`
+  verbatim-stored/unhashed, unknown-name fails); `pk_rule` edge cases (composite, null,
+  dup-in-member); `RunLog` schema/line-buffering/retention + adversarial secret-redaction
+  tests; trigger tests executing raw SQL against frozen triples (INSERT/UPDATE/DELETE all
+  blocked); atomic-handoff fault injection (mid-transform exception ⇒ full rollback);
+  normative load/idempotency sequences (frozen→live→update→ballast) with exact skip counts;
+  consumable-predicate truth table; **rebuild-equivalence gold test** (complex lifecycle →
+  canonical hash → wipe → replay → identical hash).
+- **Slice 2 (evolution, parity, drift):** `<table>__new` swap, migration failure intactness,
+  dependent-view/FK behaviour, `migration` batch logging; parity comparator fixtures
+  (null-vs-empty, float precision, missing PK); SQLAlchemy drift assertion.
+- **Slice 3 (media):** `transform()` with a network-forbidding media double (zero-IO proof);
+  tiny `max_archive_bytes` forcing multi-archive rollover (sealed archives immutable;
+  routed `serve`; rebuild re-attach without re-download); placeholder/blank/retry lifecycle.
+- **Slice 4 (folders, dev, freeze):** path-escape attempts fail; dev/prod remote confusion
+  fails before IO; dev seeding never writes prod; dev `delete_remote` targets dev only;
+  `output/` excluded from exit-syncs until `publish_outputs()`; real-`rclone`-against-tempdirs
+  smoke test (no credentials needed).
+
+## CI gates (from commit 1)
+
+1. **Zero-dependency guard:** test suite runs in a stdlib-only venv (plus an AST import
+   check over `src/`); 2. **log-code registry sync test** (every emitted code exists with
+   the documented severity); 3. **canary fixture**: tiny synthetic project driven exclusively
+   through the public `Pipeline` API.
+
+See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (slice order).

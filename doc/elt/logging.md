@@ -18,9 +18,9 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
   contract. The same stream feeds a console renderer (plain bash / rich notebook).
 - `logs_dir` obeys dev-routing like all project paths. Retention: prune beyond 30 days /
   200 runs (configurable). Line-buffered writes — a killed run leaves a readable partial.
-- Secrets are redacted **centrally in `RunLog`** (key-name patterns plus loaded secret
-  values). Call-site discipline is not relied upon — one forgotten `data=cfg` must not
-  survive the Drive sync.
+- Secrets are redacted **centrally in `RunLog`** (key-name patterns plus the values passed
+  via `secrets_to_redact` at `Pipeline` construction). Call-site discipline is not relied
+  upon — one forgotten `data=cfg` must not survive the Drive sync.
 
 ## Code registry (stable API — renaming is a breaking change)
 
