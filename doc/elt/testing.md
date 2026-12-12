@@ -27,11 +27,17 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
   (null-vs-empty, float precision, missing PK); SQLAlchemy drift assertion.
 - **Slice 3 (media):** `transform()` with a network-forbidding media double (zero-IO proof);
   tiny `max_archive_bytes` forcing multi-archive rollover (sealed archives immutable;
-  routed `serve`; rebuild re-attach without re-download); placeholder/blank/retry lifecycle.
+  routed `serve`; rebuild re-attach without re-download); placeholder/blank/retry lifecycle;
+  publish-ordering faults (archive-publish failure ⇒ main never re-published; main-publish
+  failure ⇒ re-run finishes idempotently).
 - **Slice 4 (folders, dev, freeze):** path-escape attempts fail; dev/prod remote confusion
   fails before IO; dev seeding never writes prod; dev `delete_remote` targets dev only;
   `output/` excluded from exit-syncs until `publish_outputs()`; real-`rclone`-against-tempdirs
-  smoke test (no credentials needed).
+  smoke test (no credentials needed); log pruning deletes remote copies (no resurrection).
+- **Cross-slice:** multi-day live replay + `freeze_collapse` abort-on-gap (Day1 A,B → Day2
+  B-updated+C → Day3 A-dropped); code-change-without-ingest transform updates + predicate
+  holds; migration writes both receipts with predicate true immediately; 20k–50k-row
+  full-replace scale benchmark (non-blocking).
 
 ## CI gates (from commit 1)
 

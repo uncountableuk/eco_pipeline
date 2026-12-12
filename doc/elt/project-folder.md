@@ -16,10 +16,13 @@ pipe.project_folder.delete_remote(rel_path)  # explicit delete propagation ONLY
 
 ```python
 class SyncRunner(Protocol):
-    def copy_from_remote(self, remote_id, local_root, excludes=()) -> None: ...  # on enter
-    def copy_to_remote(self, local_root, remote_id, excludes=()) -> None: ...    # on exit
+    def copy_from_remote(self, remote_id, local_root, excludes=(), subdirs=()) -> None: ...
+    def copy_to_remote(self, local_root, remote_id, excludes=(), subdirs=()) -> None: ...
     def delete_remote(self, remote_id, rel_path) -> None: ...  # explicit deletes ONLY
 ```
+(`subdirs` restricts the sync to relative subtrees — empty means the whole tree.
+`publish_outputs()` calls `copy_to_remote` with `subdirs=["output"]`; routine exit-syncs
+pass `excludes=["output"]`.)
 
   Production uses real `rclone copy` (non-destructive); `rclone sync` and `bisync` are
   banned. `remote_id` is the configured Drive folder id. Deletes never propagate implicitly

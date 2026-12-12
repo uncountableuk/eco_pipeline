@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS blobs (
     data       BLOB NOT NULL,
     stored_at  TEXT NOT NULL
 );
+
+-- Name->blob map inside each archive: lets a rebuilt-from-blank main DB re-attach blobs
+-- by name without re-downloading (many names may share one deduplicated blob_hash)
+CREATE TABLE IF NOT EXISTS blob_names (
+    name       TEXT PRIMARY KEY,
+    blob_hash  TEXT NOT NULL REFERENCES blobs(blob_hash)
+);
 ```
 
 ## Model
@@ -57,11 +64,15 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
 ```
 
 - `backfill(name)`: blank → standard `NULL`, no index row. Else check archives (rebuild
-  re-attach) → scratch → download via the client's `MediaSourceAdapter`
-  (`download(name, dest) -> bool`; `False` = 404/missing). SHA-256 against the registered
-  placeholder set: placeholder hit writes a **flag-only** entry (no blob); real bytes go to
-  the current archive + index entry (`present`). Failures record `missing` + attempt
-  timestamp and log `MEDIA_MISSING (WARN)` — they **do not fail the run**.
+  re-attach **by name** via each archive's `blob_names` table — no download needed) →
+  scratch → download via the client's `MediaSourceAdapter`
+  (`download(name, dest) -> bool`; `False` = 404/missing → `missing` + `MEDIA_MISSING`).
+  Transient failures (5xx, timeouts, connection errors — anything that raises) leave the
+  prior status untouched, stamp `last_attempt_at`, and log `MEDIA_FETCH_RETRYABLE (WARN)`;
+  `retry()` picks them up later. Nothing in backfill fails the run.
+  SHA-256 new bytes against the registered placeholder set: placeholder hit writes a
+  **flag-only** entry (no blob); real bytes go to the current archive + `blob_names` +
+  index entry (`present`).
 - **Publish rule:** `backfill_media()` runs **after** the tabular DB publishes. **Ordering
   invariant:** modified/newly sealed archives publish **first**; only then is the main DB
   re-published with the updated index — a crash mid-backfill can never leave the published
@@ -69,15 +80,38 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
   backfill writes its own `kind='media'` receipt row (`tables_affected=[]`, so the tabular
   predicate is untouched). Reports always work against a published DB: `pending` serves the
   registered default (that's the designed fallback).
-- `serve(ref: int | str)` accepts a `media_id` or a `name`, and returns a result object —
-  never return-and-raise. Callers log `MEDIA_PLACEHOLDER_SUBSTITUTED` when
-  `is_placeholder=True`. `retry` covers `missing` and `placeholder` (the uploader may have
-  caught up); cadence is the client's policy.
+- `serve(ref: int | str)` accepts a `media_id` or a `name` and returns `MediaResult`:
+
+```python
+@dataclass(frozen=True)
+class MediaResult:
+    data: bytes | None
+    status: MediaStatus            # pending | present | placeholder | missing
+    is_placeholder: bool
+    name: str
+    media_id: int | None = None
+    blob_hash: str | None = None
+```
+
+  Unknown refs (no index row — a caller bug, since every `media_ref` is allocated at
+  transform) raise `KeyError`. `present` serves the blob; `placeholder` serves the
+  **matched** placeholder bytes (not always the default — the match is what was detected);
+  `missing`/`pending` serve the registered default with `is_placeholder=True`, and callers
+  log `MEDIA_PLACEHOLDER_SUBSTITUTED`. `retry` covers `missing` and `placeholder` (the
+  uploader may have caught up); cadence is the client's policy.
+- **Archive discovery on a fresh machine:** `media_index` names its archive, but a blank
+  main DB knows no archives — so discovery probes `factory("media-0001")`,
+  `factory("media-0002")`, … plus `"media-current"`, stopping at the first handle whose
+  release does not exist (documented sequential probing; no registry needed). Rebuild then
+  re-attaches via each archive's `blob_names` — zero downloads for known blobs.
 
 ## Configuration (via `pipe.configure_media`)
 
 `source_adapter` (client `MediaSourceAdapter`), `placeholders_dir` + `default_placeholder`
 (both relative to `project_folder`; references stored once, hash-keyed), `max_archive_bytes`.
+`configure_media` only records paths — the placeholder set is hashed and loaded into
+`media_placeholders` at the start of `backfill_media()` (after remote sync), never at
+configuration time, so placeholders always reflect the synced tree.
 
 See also: `transform-orchestrator.md` (allocation point) · `pipeline.md` (stage order,
 publish rule) · `logging.md` (codes) · GG `pipeline-guide.md` (GG fields, cadence).

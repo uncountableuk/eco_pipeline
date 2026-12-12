@@ -106,18 +106,30 @@ Spreadsheet sheets need a client-supplied `decoder` or pre-conversion.
 ```text
 for version in registration_order:
     ensure versions row (new rows start frozen=0)
+    if version missing from registration but present in versions table: FAIL the run
+        (append-only history — omitting a registered version is never silent)
     if versions.frozen = 1: SKIP whole package (log HASH_IDENTICAL_SKIP, reason=already_frozen)
+    upsert bindings rows from registration (member, hash_exclude_json):
+        hash_exclude drift on a frozen version -> FAIL (frozen contracts can't change silently)
     for each bound member (unmapped -> FAIL; missing PK column -> FAIL):
         decode rows (stdlib only)
         for row:
             spk = pk_rule(row); null/empty/whitespace -> FAIL; dup spk in member -> FAIL
-            elif (table, spk) known from any EARLIER registered version: SKIP (BALLAST_SKIP)
+            elif (table, spk) known from any EARLIER registered version: SKIP (BALLAST_SKIP, INFO)
             elif (table, version, spk) exists:
                 hash(canonical payload minus hash_exclude) == stored? SKIP identical
                 else OVERWRITE (ingested_at/last_batch_id refresh; log spk + changed fields)
             else INSERT
     flip versions.frozen to its target (1) in the same txn; write batch + batch_tables rows
 ```
+
+Severity triad (when each fires):
+- `BALLAST_SKIP` at INFO: routine, expected — cross-version
+  ballast and already-frozen package skips on every normal run.
+- `FROZEN_WRITE_REJECTED` at WARN: a Python-level guarded attempt (loader hitting a frozen
+  triple) that was caught and counted without killing the run.
+- Trigger `ABORT`: the hard backstop — only reachable by bypassing the loader (raw SQL,
+  a bug). It rolls the transaction back and the run fails with `RUN_FAILED` (ERROR).
 
 Notes: `exclusions` are **not** applied here — `RawStore` stages source rows verbatim and
 frozen `raw` is never mutated; the orchestrator filters pre-mapping (reversible on replay).

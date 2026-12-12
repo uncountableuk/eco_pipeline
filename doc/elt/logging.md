@@ -16,17 +16,23 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 - Every run opens `logs/<timestamp>-<host>-<label>.jsonl`; one JSON object per line
   (`ts, level, code, message, data`). `message` is prose; `code + data` is the machine
   contract. The same stream feeds a console renderer (plain bash / rich notebook).
+  `with log.span(name, **ctx)` emits `span_start` on entry and `span_end` on clean exit
+  (both carrying the context); an exception emits `span_error` with the redacted
+  exception type + message instead of `span_end`.
 - `logs_dir` obeys dev-routing like all project paths. Retention: prune beyond 30 days /
   200 runs (configurable). Line-buffered writes — a killed run leaves a readable partial.
 - Secrets are redacted **centrally in `RunLog`** (key-name patterns plus the values passed
-  via `secrets_to_redact` at `Pipeline` construction). Call-site discipline is not relied
-  upon — one forgotten `data=cfg` must not survive the Drive sync.
+  via `secrets_to_redact` at `Pipeline` construction). Default patterns (case-insensitive):
+  `secret`, `token`, `passwd`/`password`, `api[_-]?key`, `auth`, `bearer`, `session`;
+  replacement token `"[REDACTED]"`; scrubbing is recursive over dicts, lists, and strings —
+  including exception messages and tracebacks. Call-site discipline is not relied upon —
+  one forgotten `data=cfg` must not survive the Drive sync.
 
 ## Code registry (stable API — renaming is a breaking change)
 
 `BALLAST_SKIP (INFO)` · `FROZEN_WRITE_REJECTED (WARN)` · `HASH_IDENTICAL_SKIP (INFO)` ·
 `CORRECTION_APPLIED (INFO)` · `MEDIA_PLACEHOLDER_SUBSTITUTED (WARN)` ·
-`MEDIA_MISSING (WARN)` · `TRANSFORM_MAPPING_MISSING (ERROR)` ·
+`MEDIA_MISSING (WARN)` · `MEDIA_FETCH_RETRYABLE (WARN)` · `TRANSFORM_MAPPING_MISSING (ERROR)` ·
 `TRANSFORM_VALIDATION_FAILED (ERROR)` · `PARITY_MISMATCH (ERROR)` ·
 `FETCH_REUSED_TODAY (INFO)` · `FREEZE_COLLAPSE (INFO)` · `SCHEMA_MIGRATION (WARN)` ·
 `RUN_FAILED (ERROR)`. Routine ballast skips log at INFO (thousands of normal skips must

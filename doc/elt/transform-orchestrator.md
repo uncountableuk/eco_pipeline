@@ -28,14 +28,21 @@ orch.run(connection, table=None, version=None, pks=None)   # scoped; all-None = 
 orch.rebuild_all(connection)                               # ordered full replay
 ```
 
-Per version, in registration order: ingest members → **filter `exclusions`** (pre-mapping,
-so frozen `raw` is never touched and exclusions stay reversible) → per-table `map_fn` over
-raw dicts → `corrections` → media-name resolution → schema validation → write:
+Per version, in registration order: read `raw` rows for the version → **filter
+`exclusions`** (pre-mapping, so frozen `raw` is never touched and exclusions stay
+reversible) → per-table `map_fn` over raw dicts → `corrections` → media-name
+resolution → schema validation → write. (`transform` never ingests members — `load` does;
+it reads staged `raw`.)
 
 - `map_fn` receives each raw payload dict with an injected `"__source_pk__"` key and **must
   preserve it** on every output dict. Output media columns carry source **filenames**.
 - `corrections` match on `"__source_pk__"` (unknown PK fails the run with
   `TRANSFORM_VALIDATION_FAILED`; applied corrections log `CORRECTION_APPLIED`).
+  Cardinality: `map_fn` is 1:1 or 1:0 (filtering allowed); 1-to-many is permitted, in which
+  case a `correction` applies to **every** output row carrying that `__source_pk__`. A
+  `corrections` entry whose `__source_pk__` appears in **no** output row fails the run
+  (filtered-out targets are silent no-ops otherwise). Multiple `FieldSpec(pk=True)` columns
+  produce a table-level `PRIMARY KEY (col1, col2, …)`.
 - Media names resolve to pending `media_index` PKs (allocate-or-lookup by name, local DB op,
   zero network; `None`/blank → `NULL`).
 - **Validation then write:** columns, types, nullability, PK uniqueness; `map_fn` outputs are
@@ -45,7 +52,11 @@ raw dicts → `corrections` → media-name resolution → schema validation → 
   effect with no residue). **Scoped dev/diagnostic runs** (`version=…`/`pks=…`) are
   `INSERT OR REPLACE` upserts by target PK for local inspection only — they never delete
   unmapped rows. Violations fail the run with version + PK attached.
-- Schema evolution: build `<table>__new`, validate all rows, atomic `DROP` + `RENAME` swap
+- Schema evolution trigger: compare the registered `TableSpec` against the live table's
+  normalized signature — `PRAGMA table_info` reduced to `{name: (type, notnull, pk)}` plus
+  the `PRAGMA foreign_key_list` set, **ignoring column ordinal position**. Any other
+  difference (added/removed column, type, nullability, PK or `media_ref` target change)
+  triggers a `<table>__new` build, full validation, and atomic `DROP` + `RENAME` swap
   in-transaction. If dependent views or incoming FKs exist on the table being swapped, fail
   loudly (`TRANSFORM_VALIDATION_FAILED`) instead of rewriting them — fragile view surgery in
   stdlib is out of scope. DDL runs log `kind='migration'`.
