@@ -1,0 +1,49 @@
+# ELT principles (engine)
+
+Part of the [ELT set](README.md). Project-neutral rules every consumer inherits. (GG adopts
+these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills.md`.)
+
+## Principles
+
+1. **Stage raw, transform late.** Ingest writes source-faithful rows; interpretation lives in
+   versioned client functions. Raw is never edited to fix meaning.
+2. **Latest-only raw.** One row per `(table, version, source_pk)`; live updates overwrite in
+   place, hash-gated (identical re-ingest = no-op). No history tables — replays from retained
+   packages could never reconstruct them.
+3. **Frozen means frozen.** Code + DB trigger. Post-freeze arrivals are rejected or skipped +
+   counted, never applied. Unfreeze is explicit and audited.
+4. **Idempotent ordered loads.** Versions process in registration order; a row known from any
+   earlier version is ballast-skipped. Rebuild-from-blank is ordered package replay verified
+   by logical state equivalence (canonical row hash), never byte-exact files.
+5. **Batch-level provenance.** No per-row source pointers. Every mutating run writes a
+   `batches(kind ∈ ingest|transform|migration)` row in its own transaction; overwritten PKs
+   and changed fields go in the row's detail. No-op runs log to file only.
+6. **Atomic handoff.** Raw upserts, standard writes and batch rows share one transaction in
+   one database per run. The pipeline never observes a torn pair.
+7. **Single writer.** One operator, one environment at a time — enforced by skills, not locks.
+8. **Fail loudly.** Violations raise and fail the run with stable machine-readable codes.
+   Silent quarantine is banned; declarative `corrections`/`exclusions` in versioned client
+   code are the correction mechanisms (replays stay deterministic).
+9. **Ballast-only reuse.** Old keys reappearing in later packages are skipped, never merged.
+
+## Non-goals
+
+Multi-writer concurrency; multi-project single-DB tenancy; real-time (non-batch) ingest;
+non-SQLite backends. Live sources are batch-real-time only (dated pulls).
+
+## Terminology
+
+**Table** (standardised entity) · **Version** (client-owned opaque source lineage + frozen
+state) · **Payload** (canonical source-faithful JSON) · **Package** (physical source unit
+per version: one immutable file frozen, dated-pull directory live) · **System tables**
+(`versions`, `batches` — engine-managed) · **Data tables** (`raw`, standard —
+contract-managed).
+
+## Dependency posture
+
+Engine runtime is stdlib-only (no third-party imports in `src/`). The waiver path exists —
+a consumer may prove an ORM/frame dependency earns its keep — but the decision is recorded
+on that consumer's issue, never assumed. External transports (`rclone` binary) are invoked,
+never reimplemented, behind injectable seams for tests.
+
+See also: `pipeline.md` (how the principles are executed) · `raw-store.md` · GG skills doc.
