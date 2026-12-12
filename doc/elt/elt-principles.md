@@ -16,7 +16,7 @@ these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills
    earlier version is ballast-skipped. Rebuild-from-blank is ordered package replay verified
    by logical state equivalence (canonical row hash), never byte-exact files.
 5. **Batch-level provenance.** No per-row source pointers. Every mutating run writes a
-   `batches(kind ∈ ingest|transform|migration)` row in its own transaction; overwritten PKs
+   `batches(kind ∈ ingest|transform|migration|media)` row in its own transaction; overwritten PKs
    and changed fields go in the row's detail. No-op runs log to file only.
 6. **Atomic handoff.** Raw upserts, standard writes and batch rows share one transaction in
    one database per run. The pipeline never observes a torn pair.

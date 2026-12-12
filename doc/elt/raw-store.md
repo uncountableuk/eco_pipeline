@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS bindings (
 
 CREATE TABLE IF NOT EXISTS batches (
     batch_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT NOT NULL CHECK (kind IN ('ingest','transform','migration')),
+    kind        TEXT NOT NULL CHECK (kind IN ('ingest','transform','migration','media')),
     ok          INTEGER NOT NULL CHECK (ok IN (0, 1)),
     code_commit TEXT,
     started_at  TEXT NOT NULL,
@@ -92,8 +92,8 @@ class TableBinding:
 @dataclass(frozen=True)
 class BatchReport:
     batch_id: int | None      # None for pure no-ops
-    kind: str                 # ingest | transform | migration
-    tables_affected: list[str]
+    kind: str                 # ingest | transform | migration | media (standalone backfill)
+    tables_affected: list[str]   # [] for media-only receipts (never satisfies the predicate)
     inserted: int = 0; updated: int = 0
     skipped_ballast: int = 0; skipped_identical: int = 0; rejected_frozen: int = 0
 ```
@@ -121,8 +121,10 @@ for version in registration_order:
 
 Notes: `exclusions` are **not** applied here — `RawStore` stages source rows verbatim and
 frozen `raw` is never mutated; the orchestrator filters pre-mapping (reversible on replay).
-Failed runs record `ok=0` with the error code in `detail`. Rebuild verification is logical
-state equivalence (canonical sorted row hash), never byte-exact files.
+Failed runs write **no** batch row (the transaction rolls back; `ok` stays `1` on every
+written row and exists for forward-compat — the predicate counts `ok=1`). The durable
+failure record is `RUN_FAILED` in the run's JSONL, which is what the AI reads. Rebuild
+verification is logical state equivalence (canonical sorted row hash), never byte-exact files.
 
 See also: `transform-orchestrator.md` (exclusions, corrections, `__source_pk__`) ·
 `pipeline.md` (transaction scope, predicate, helpers) · `logging.md` (codes).

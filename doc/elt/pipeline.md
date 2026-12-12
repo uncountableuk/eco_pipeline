@@ -11,9 +11,11 @@ pipe = Pipeline(data_root, drive_folder_id,
                 dev_mode=False,
                 run_label="pipeline",
                 secrets_to_redact=(),          # values RunLog scrubs centrally
-                release_adapter=None,          # ReleaseAdapter protocol; default = real
+                release_adapter_factory=None,  # ReleaseAdapterFactory; default builds real
+                                               # SQLiteReleaseAdapter(db_id=...) per handle,
+                                               # respecting dev_mode
                 sync_runner=None,              # SyncRunner protocol; default = real rclone
-                clock=None)                    # Clock protocol (UTC); default = system clock
+                clock=None)  # Clock protocol (UTC); default = system clock
 ```
 
 - `data_root` holds `db/` (release-published, never synced) and `gdrive/` (synced tree).
@@ -22,6 +24,21 @@ pipe = Pipeline(data_root, drive_folder_id,
 - `dev_mode=True` publishes DB snapshots to the **dev release target, never prod** — or
   local-only when no dev target is configured (the adapter's never-publish-to-prod guarantee
   always holds).
+- Release handles come from a factory matching the real db_id-bound adapter:
+
+```python
+class ReleaseAdapter(Protocol):   # wraps the real SQLiteReleaseAdapter API verbatim
+    def read_path(self) -> AbstractContextManager[Path]: ...
+    def write_path(self) -> AbstractContextManager[Path]: ...
+
+ReleaseAdapterFactory = Callable[[str], ReleaseAdapter]
+# factory("main"), factory("media-current"), factory("media-0001"), ...
+```
+
+  The default factory constructs real `SQLiteReleaseAdapter(db_id=..., github_repo=...,
+  github_token=..., code_repo_path=..., dev_mode=...)` per handle (db_ids obey
+  `^[a-z0-9-]+$` — dashes, never underscores). Tests inject a 10-line fake mapping each
+  `db_id` to a temp file while recording publish/abort events.
 - `pipe` builds and holds: `project_folder`, `log`, plus internal `RawStore`, orchestrator
   and `Media` instances sharing one connection source. Test doubles inject via the three
   protocol params (plus `MediaSourceAdapter`/`LiveSourceAdapter` supplied at use sites) —
@@ -56,10 +73,12 @@ pipe.publish_outputs() -> None              # flush output/ -> Drive; refuses un
   tabular data). `run_all()` does **not** call `publish_outputs()`: downstream report
   builders run between the two (see GG `pipeline-guide.md`), and the guard flag
   (`_db_published_this_run`) makes out-of-order calls fail loudly.
-- Media backfill updates `media_index` in the main DB; when index rows changed, the main DB
-  is re-published through the same mechanism (archives publish independently). A standalone
-  later backfill writes its own `kind='transform'` receipt row (`tables_affected=[]`,
-  `detail={backfill_only: true}`) so the audit trail stays complete.
+- Media backfill updates `media_index` in the main DB. **Ordering invariant:** modified or
+  newly sealed archives publish **first**; only then is the main DB re-published — a crash
+  mid-backfill can never leave the published index pointing at an unpublished archive or a
+  missing `blob_hash`. A standalone later backfill writes its own `kind='media'` receipt
+  row (`tables_affected=[]`, so the tabular predicate is untouched) and the audit trail
+  stays complete.
 - Standalone stage calls are dev/diagnosis/test entrypoints — local-only, never publishing
   in prod. Manual re-pull (delete today's package + rerun) goes through `run_all()`.
 
@@ -86,8 +105,8 @@ WHERE bt.table_id = :table_id;
 
 `migration` never satisfies it. A transform that reconciled a newer ingest always writes its
 receipt row (even with zero standard-row mutations); pure no-ops (nothing newer) write
-file-log only. Failed runs record `ok=0` rows with the error code in `detail` (the predicate
-only counts `ok=1`).
+file-log only. Failed runs write no batch row (their transaction rolls back; `ok` stays `1`
+on every written row) — the durable failure record is `RUN_FAILED` in the run's JSONL.
 
 See also: `transform-orchestrator.md` · `raw-store.md` · `project-folder.md` ·
 `logging.md` · `media.md` · GG `pipeline-guide.md` (worked usage).

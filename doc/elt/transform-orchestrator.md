@@ -38,10 +38,17 @@ raw dicts → `corrections` → media-name resolution → schema validation → 
   `TRANSFORM_VALIDATION_FAILED`; applied corrections log `CORRECTION_APPLIED`).
 - Media names resolve to pending `media_index` PKs (allocate-or-lookup by name, local DB op,
   zero network; `None`/blank → `NULL`).
-- **Validation then write:** columns, nullability, PK uniqueness; `map_fn` outputs are
-  `__source_pk__`-stripped before writing. Writes are version-scoped full replace
-  (`DELETE` rows of the in-scope `(table, version)` + `INSERT`; `<table>__new` atomic swap
-  on schema drift after checking views/FKs). Violations fail the run with version + PK.
+- **Validation then write:** columns, types, nullability, PK uniqueness; `map_fn` outputs are
+  `__source_pk__`-stripped before writing. **Full-table runs** (no scope, or whole-table
+  scope) do a table-scoped full replace (`DELETE` all rows + `INSERT` every version's rows
+  in registration order — fast and atomic at our scale, and newly added `exclusions` take
+  effect with no residue). **Scoped dev/diagnostic runs** (`version=…`/`pks=…`) are
+  `INSERT OR REPLACE` upserts by target PK for local inspection only — they never delete
+  unmapped rows. Violations fail the run with version + PK attached.
+- Schema evolution: build `<table>__new`, validate all rows, atomic `DROP` + `RENAME` swap
+  in-transaction. If dependent views or incoming FKs exist on the table being swapped, fail
+  loudly (`TRANSFORM_VALIDATION_FAILED`) instead of rewriting them — fragile view surgery in
+  stdlib is out of scope. DDL runs log `kind='migration'`.
 - Mapping version = client code commit on every batch row. No per-row history is kept.
 
 ## FieldSpec → SQLite & Python validation contract

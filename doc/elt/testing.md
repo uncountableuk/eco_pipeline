@@ -8,7 +8,7 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
 | Seam | Production | Test double |
 |---|---|---|
 | `SyncRunner` | real `rclone copy`/`delete` | local temp-dir copy |
-| `ReleaseAdapter` | `SQLiteReleaseAdapter` (e.g. GitHub Releases) | temp files + publish/abort event log |
+| `ReleaseAdapterFactory` | per-`db_id` real adapters | maps each `db_id` to a temp file, records publish/abort events |
 | `Clock` | system UTC | fixed/manual clock |
 | `LiveSourceAdapter` / `MediaSourceAdapter` | HTTP clients | scripted bytes / errors (incl. placeholder bytes, 404s, 500/429s) |
 

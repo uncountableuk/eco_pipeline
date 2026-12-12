@@ -11,8 +11,10 @@ The client ever touches four things, all from one entry point:
 
 ```python
 pipe = Pipeline(data_root, drive_folder_id, dev_drive_folder_id=None, dev_mode=False)
-pipe.register_table(name, schema)          # TableSpec: list[FieldSpec]
-pipe.register_package(version, source, tables={...})   # flat; exact paths, fn refs
+pipe.register_table(name, schema)                  # TableSpec: list[FieldSpec]
+pipe.register_package(version, source, tables={...},
+                      frozen_target=True)          # flat; exact relative paths, fn refs
+pipe.configure_media(source_adapter=..., placeholders_dir=..., default_placeholder=...)
 pipe.fetch/load/transform/backfill_media/publish_outputs/run_all()
 pipe.project_folder   # file IO + sync (context manager)
 pipe.media            # read side: serve(ref), retry(...)
