@@ -6,7 +6,7 @@ Record and syncs it through GitHub Releases. Rolling tag
 tags are immutable snapshots cut every `min_days_between_releases`
 days (default 7) once the bytes actually changed.
 
-Spec: `doc/design_blueprints/sqlite_release_adapter_technical_specification.md`.
+Spec: `doc/elt/` (canonical ELT set; the old design-blueprints folder was removed).
 
 ## Quick start
 
