@@ -7,9 +7,9 @@ media-name resolution, connection-injected). For iteration in `eco#7`. GG bindin
 ## Registration (pseudocode — the contract; package-first, order significant)
 
 ```python
-t = TableSpec(name, schema: list[FieldSpec])  # FieldSpec(name, type, nullable, pk, role);
-                                              # type in {int,float,str,bool,date},
-                                              # role in {value, media}
+t = TableSpec(name, schema: list[FieldSpec])  # FieldSpec(name, type, nullable, pk);
+                                              # type in {int,float,str,bool,date,media_ref}
+                                              # (media_ref: filename pre-resolution, int FK after)
 p = PackageSpec(version, frozen_target, source, tables: dict[str, TableBinding])
 # TableBinding(member, pk_rule, map_fn, corrections={}, exclusions=[],
 #              hash_exclude=[]) — map_fn: (list[dict]) -> (list[dict]), pure
@@ -27,9 +27,9 @@ orch.rebuild_all(connection)                              # ordered full replay
   per run covers raw upserts + standard writes + `batches` rows.
 - Per version, in order: ingest package members → per-table `map_fn` over raw dicts
   (media columns carry source **filenames**) → `corrections` applied (unknown PK fails the
-  run) → schema validation (columns, types, nullability, PK uniqueness) → media names
-  resolved to pending `media_index` PKs (allocate-or-lookup, local DB op, zero network) →
-  write standard rows. Any violation fails the run with version + PK attached.
+  run) → media names resolved to pending `media_index` PKs (allocate-or-lookup, local DB
+  op, zero network; `None`/blank → `NULL`) → schema validation (corrected values
+  validate) → write standard rows. Any violation fails the run with version + PK attached.
 - Schema evolution: build `<table>__new`, validate all rows, atomic `DROP` + `RENAME` swap
   in-transaction after checking dependent views/FKs; failures raise. DDL runs log
   `batches(kind='migration')`.

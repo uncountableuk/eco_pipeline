@@ -8,7 +8,7 @@ First draft — for iteration in `eco#7`. The dual-sink design locked on #27
 ```python
 log = RunLog(logs_dir, run_label, render="auto")  # auto -> notebook if detectable else cli
 log.info("load.complete", stage="load", data={...})
-log.warn("FROZEN_SKIP", stage="load", data={"table":..., "version":..., "skipped": n})
+log.info("BALLAST_SKIP", stage="load", data={"table":..., "version":..., "skipped": n})
 with log.span("transform", version="ec5-package-8"): ...
 log.path  # the run's JSONL file — the AI reads this, not the DB
 ```

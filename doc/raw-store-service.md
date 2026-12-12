@@ -32,9 +32,11 @@ class SourcePackage(Protocol):   # e.g. a zip, a dated API pull shaped as one
 
 class TableBinding:              # per table, inside the package registration
     table: str; member: str
-    pk_rule: Callable[[Mapping], str]   # single key, composite (use \x1f-joined parts,
-                                        # never bare concatenation), or content-derived
-    hash_exclude: list[str] = []  # volatile columns ignored by the payload hash
+    pk_rule: Callable[[Mapping], str]   # single key, composite (normalised strings joined
+                                        # with \x1f, hashed — never bare concatenation),
+                                        # or content-derived
+    hash_exclude: list[str] = []  # volatile columns: stored verbatim, omitted from hash only;
+                                  # unknown names fail loudly
     corrections: dict = {}       # consumed by the orchestrator, not the store
     exclusions: list[str] = []   # retired source_pks, declarative
 
@@ -45,8 +47,9 @@ Engine rules: built-in decoders limited to stdlib formats (CSV/TSV via `csv` wit
 `encoding="utf-8-sig"`, string-verbatim; JSON/NDJSON) — spreadsheet sheets need a
 client-supplied decoder callable or pre-conversion. Canonical JSON payloads, SHA-256 over
 bytes-minus-`hash_exclude`. Load rule (ordered versions; frozen reject; known-from-any-earlier-version
-skip + count; hash-gated upsert with overwritten-PK + changed-field logging; null/empty
-`source_pk` fails the run; unmapped member fails the run; `exclusions` applied as a final
+skip + count; hash-gated upsert with overwritten-PK + changed-field logging; fail the run
+on missing PK column in header, null/empty/whitespace `source_pk`, duplicate `source_pk`
+within one member, or unmapped member; `exclusions` applied as a final
 declarative filter). Initial hydration: new `versions` rows start `frozen=0`, flip to target
 at end of the package's load transaction — the frozen trigger needs no bypass.
 
