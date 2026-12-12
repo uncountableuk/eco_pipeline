@@ -5,7 +5,7 @@ Part of the [ELT set](README.md). How `eco_pipeline` reaches an ecologist's anal
 ## What ships
 
 The repo *is* the distribution — checked out alongside the analysis repo (workspace second
-root), it carries `src/` (runtime), `doc/` (these specs + background blueprints) and
+root), it carries `src/` (runtime), `doc/` (these canonical specs) and
 `ai-tools/` (skills library). No packaging step, no registry: docs and skills version with
 the code they describe.
 
