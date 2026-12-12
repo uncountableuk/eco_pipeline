@@ -1,43 +1,41 @@
 # Media service (engine side)
 
-First draft — for iteration in `eco#7`. Generic blob + index management; GG binds field
-names, placeholder set and shard sizing.
+Draft 2 — revised per architectural review (pending allocation, `MediaResult`, routed reads,
+ephemeral scratch). For iteration in `eco#7`.
 
 ## Model
 
-- **Index (in the main DB):** `(name, shard, key, status, blob_hash?, ...)` —
-  `status` ∈ `present|placeholder|missing`. `present` rows point at a shard + key;
-  `placeholder` rows are flag-only (no blob); `missing` is implicit (no row) unless a fetch
-  was attempted and failed (then a `missing` row records the attempt + timestamp for the
-  retry service).
-- **Shards:** `media_YYYY.sqlite`-style files with a rotation policy hook
-  (size/count/age threshold → new shard; GG uses yearly). Cross-shard reads via `ATTACH` +
-  `UNION ALL` views. Blobs never live in the main DB.
-- **Cache:** a plain directory of downloaded blobs (content-hash names) decoupling fetch
-  from load; cache hits skip re-download.
+- **Index (main DB):** `(name, shard, key, status, blob_hash?, ...)` —
+  `status` ∈ `pending|present|placeholder|missing`. `pending` rows are allocated at
+  transform time (name only, zero I/O); `present` rows point at a shard + key; `placeholder`
+  rows are flag-only (no blob); `missing` rows record a failed fetch + attempt timestamp.
+- **Shards:** `media_YYYY.sqlite`-style files behind a rotation hook, each published through
+  its own `SQLiteReleaseAdapter` handle. Reads route **directly to the shard named in
+  `media_index.shard`** — no blanket `ATTACH` (10-database limit); `ATTACH` + `UNION ALL`
+  views stay available for ad-hoc analysis within the limit.
+- **Scratch:** a local ephemeral directory (outside the synced tree) used during download
+  only. There is no persistent synced blob cache — the shards *are* the durable store, so
+  Drive/Release duplication and the unkeyable-cache problem both disappear.
 
 ## Flows (pseudocode — the contract)
 
 ```python
-media = Media(index_db, shards, cache_dir, placeholders={hash: bytes}, default=hash0)
-ref = media.resolve(name)        # -> index PK for the standard row (never a filename)
-blob, hit = media.serve(ref)     # present -> bytes; else default placeholder bytes
-                                 # + raises MediaMissing (catchable) when not present
-media.retry(names?)              # re-request missing/placeholder via source adapter
+media = Media(index_db, shards, scratch, placeholders={hash: bytes}, default=hash0)
+ref = media.allocate_pending(names)   # transform-time: local DB op, same txn, no network
+media.backfill(names?)                # Stage 4: scratch/download/hash/placeholder/store,
+                                      # own transaction(s); failures -> missing + timestamp
+result: MediaResult = media.serve(ref)  # MediaResult(bytes, status, is_placeholder)
+media.retry(names?)                   # client-paced re-request of missing/placeholder
 ```
 
-- `resolve`: index hit → PK; cache hit → load blob, write index, PK; else download via the
-  client's source adapter → hash-check against registered placeholders → placeholder hit
-  writes flag-only entry, real blob goes to cache + shard with index entry.
-- `serve`: uniform — every request resolves to bytes; absence surfaces as the default
-  placeholder *plus* an exception the pipeline turns into user guidance. Blank source
-  fields (no image captured) never create entries — standard NULL, no exception.
-- `retry`: client-paced re-request of `missing`/`placeholder` entries (the uploader may have
-  caught up). No background hammering; cadence is the client's policy.
+- `serve` returns a result object — never return-and-raise. Callers log
+  `MEDIA_PLACEHOLDER_SUBSTITUTED` when `is_placeholder=True`; that log code (not an
+  exception) drives the "sync media / ask the surveyor" warning.
+- Placeholders are stored **once** (flagged, hash-keyed; additive on change); per-record
+  hits are flag-only. The set + default arrive at init from the client's data folder.
+- Blank source fields never create index rows (standard NULL, no exception, no retry).
 
-## Placeholders
+## GG binding notes
 
-Reference images stored **once** (flagged, hash-keyed) so rotation is additive and serving is
-branch-free; per-record hits are flag-only. The set + default arrive at init from the
-client's data folder; changing the default is logged config. Blank-vs-placeholder stays
-distinct in the index forever.
+Epicollect adapter supplies downloads; GG's `images/placeholders/` supplies the reference
+set; retry cadence is GG policy ("tell the surveyor, then retry" — never hammer the API).
