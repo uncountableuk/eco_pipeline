@@ -15,7 +15,9 @@ these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills
 3. **Frozen means frozen.** Code + DB trigger. Post-freeze arrivals are rejected or skipped +
    counted, never applied. Unfreeze is explicit and audited.
 4. **Idempotent ordered loads.** Versions process in registration order; a row known from any
-   earlier version is ballast-skipped. Rebuild-from-blank is ordered package replay verified
+   earlier version is ballast-skipped under the default `first_version_wins` merge policy
+   (`latest_version_wins` / `append_only` are per-source opt-ins for other domains).
+   Rebuild-from-blank is ordered package replay verified
    by logical state equivalence (canonical row hash), never byte-exact files.
 5. **Batch-level provenance.** No per-row source pointers. Every mutating run writes a
    `batches(kind ∈ ingest|transform|migration|media)` row in its own transaction; overwritten PKs
@@ -23,10 +25,14 @@ these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills
 6. **Atomic handoff.** Raw upserts, standard writes and batch rows share one transaction in
    one database per run. The pipeline never observes a torn pair.
 7. **Single writer.** One operator, one environment at a time — enforced by skills, not locks.
-8. **Fail loudly.** Violations raise and fail the run with stable machine-readable codes.
-   Silent quarantine is banned; filtering, overrides and retirements live in versioned
-   client mapping code (replays stay deterministic).
-9. **Ballast-only reuse.** Old keys reappearing in later packages are skipped, never merged.
+8. **Fail loudly (with one audited escape hatch).** Violations raise and fail the run with
+   stable machine-readable codes. Silent quarantine is banned; filtering, overrides and
+   retirements live in versioned client mapping code (replays stay deterministic). The sole
+   exception is opt-in `on_error="quarantine"` per data source: offending rows go to the
+   audited `raw_quarantine` table with a `QUARANTINE_ROW` count, valid rows proceed —
+   quarantine is a triage queue the AI inspects, never a silent drop.
+9. **Ballast-only reuse (default policy).** Old keys reappearing in later packages are skipped,
+   never merged — unless the source opts into `latest_version_wins` / `append_only`.
 
 ## Non-goals
 

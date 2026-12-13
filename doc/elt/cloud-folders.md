@@ -33,6 +33,8 @@ gdrive = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
 - `local_dir` is resolved under `data_root` and **cannot address `db/`** (path escapes and
   `..` fail loudly). `sync_type`: `twoway` (pull at run start, push at run end),
   `push` / `pull` (one direction only — reserved names, no current requirements).
+  `deferred_subdirs` (e.g. `("output",)`) are excluded from routine syncs and pushed only
+  by `publish_outputs()` — the mechanism behind output deferral.
 - One `rclone` invocation per `sync()` call; crash-safe by idempotent re-run (convergence),
   **not** by transactions — "atomic" here means a single converged command, and callers sync
   again after interruptions. Exit-syncs run in a `finally` (best-effort, logged, never

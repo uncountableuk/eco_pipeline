@@ -7,10 +7,12 @@ and cloud folders, then orchestrates them. Canonical signatures: `interfaces.md`
 ## Construction
 
 ```python
-pipe = Pipeline(data_root, dev_mode=False, dev_drive_folder_id=None,
+pipe = Pipeline(data_root, dev_mode=False,
                 run_label="pipeline", secrets_to_redact=(...),
                 release_adapter_factory=None, sync_runner=None, clock=None)
 ```
+(dev remotes live on each `register_cloud_folder(..., dev_remote_id=...)` — there is
+deliberately no global dev folder on the pipeline.)
 
 `data_root` is only the local base (e.g. `/app/data`) under which registered folders live;
 `dev_mode` reroutes every registered local dir to its dev counterpart (fail-loud if any
@@ -21,25 +23,28 @@ params — never by monkeypatching.
 ## Registration (flat; call order is default execution order)
 
 ```python
-archive = pipe.register_media_archive("survey-media", db=SQLiteReleaseAdapter.connect(...))
-surveys = pipe.register_tableset("survey_data", db=SQLiteReleaseAdapter.connect(...),
-                                  media_archive=archive)
+archive = pipe.register_media_archive("survey-media", publish_to_github=True, ...)
+surveys = pipe.register_tableset("survey_data", db_id="survey-data", publish_to_github=True,
+                                  github_repo=..., github_token=..., media_archive=archive)
 gdrive  = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
-                                     local_dir="gdrive", remote_id="<folder-id>",
+                                     local_dir="gdrive", remote_dir="<folder-id>",
                                      sync_type="twoway", dev_remote_id="<dev-folder-id>")
 pipe.set_tableset_order("survey_data", "observations")   # default: registration order
 ```
 
-`SQLiteReleaseAdapter.connect(..., publish_to_github=False)` — local-first; publishing is
-explicit opt-in (repo/token required iff `True`; dev forces local-only regardless).
-Clean-tree gates publishing, warns locally.
+Registration is declarative — `Pipeline` builds every adapter through its
+`ReleaseAdapterFactory` (real `SQLiteReleaseAdapter(db_id=..., ...)` per handle, dev-aware;
+10-line fake factory in tests). Local-first publishing: nothing publishes unless
+`publish_to_github=True` (repo/token required iff `True`); clean-tree gates publishing,
+warns locally.
 
 ## Running
 
 ```python
 pipe.sync_cloud_folders()          # pull-side at start, push-side at end (per sync_type)
 survey_data.load_all()             # or table.load_all_data_sources() — granular, no auto-sync
-generate_reports(pipe)             # downstream reads published DBs + pipe.media.serve()
+generate_reports(pipe)             # downstream reads published DBs via tableset.open_db()
+                                    # + tableset.media.serve()
 pipe.publish_outputs()             # guard: every tableset consumable, else fail loudly
 pipe.run_all()                     # OPTIONAL bundle: sync → tablesets in order → sync
 ```

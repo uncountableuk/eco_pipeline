@@ -12,8 +12,8 @@ The client touches a small graph, all rooted at one entry point:
 ```python
 pipe = Pipeline(data_root, dev_mode=False, ...)         # no storage opinions
 archive = pipe.register_media_archive("survey-media", db=SQLiteReleaseAdapter.connect(...))
-surveys = pipe.register_tableset("survey_data", db=SQLiteReleaseAdapter.connect(...),
-                                  media_archive=archive)
+surveys = pipe.register_tableset("survey_data", db_id="survey-data", publish_to_github=True,
+                                  github_repo=..., github_token=..., media_archive=archive)
 gdrive  = pipe.register_cloud_folder(GoogleDrive(credentials={...}), local_dir="gdrive",
                                      remote_id="<folder-id>", sync_type="twoway", ...)
 tbl = surveys.register_table("surveys", schema=[...])   # TableSpec: list[FieldSpec]

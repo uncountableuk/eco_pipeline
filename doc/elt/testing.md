@@ -16,14 +16,21 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
 
 - **Slice 1 (core tabular loop):** canonical-JSON/hash unit tests (incl. `hash_exclude`
   verbatim-stored/unhashed, unknown-name fails); `pk_rule` edge cases (composite, null,
-  dup-in-member); `RunLog` schema/line-buffering/retention + adversarial secret-redaction
+  dup-in-member); merge-policy matrix (`first_version_wins` skips ballast, `latest_version_wins`
+  overwrites across versions, `append_only` widens uniqueness + latest=max timestamp);
+  streaming ingest (generator `load_records` + chunked `executemany`, never materialized);
+  `RunLog` schema/line-buffering/retention + adversarial secret-redaction
   tests; trigger tests executing raw SQL against frozen triples (INSERT/UPDATE/DELETE all
   blocked); atomic-handoff fault injection (mid-transform exception ⇒ full rollback);
   normative load/idempotency sequences (frozen→live→update→ballast) with exact skip counts;
+  quarantine-mode runs (bad rows land in `raw_quarantine` + `QUARANTINE_ROW`, valid rows proceed);
   consumable-predicate truth table; **rebuild-equivalence gold test** (complex lifecycle →
   canonical hash → wipe → replay → identical hash).
-- **Slice 2 (evolution, parity, drift):** `<table>__new` swap, migration failure intactness,
-  dependent-view/FK behaviour, `migration` batch logging; parity comparator fixtures
+- **Slice 2 (evolution, parity, drift):** `<table>__new` swap with `defer_foreign_keys`
+  (FKs + registered views survive; `foreign_key_check` empty pre-commit; unregistered
+  dependents fail loudly); migration failure intactness; `FieldSpec` new types
+  (`datetime` normalization, `json` canonicalization, `fk` REFERENCES generation);
+  `migration`+`transform` dual receipts; parity comparator fixtures
   (null-vs-empty, float precision, missing PK); SQLAlchemy drift assertion.
 - **Slice 3 (media):** `transform()` with a network-forbidding media double (zero-IO proof);
   tiny `max_archive_bytes` forcing multi-archive rollover (sealed archives immutable;
@@ -46,7 +53,7 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
    with the documented severity; `<PROJECT>_*` codes are the consumer's business); 3. **canary
    fixture**: tiny synthetic project — two tablesets (input + local-only output), one media
    archive, one fake remote — driven exclusively through the public `Pipeline` API, covering
-   managed `upsert_many` + `record_managed_write` receipts and `__source_pk__`-dropping
-   mappings (errors attributed by ordinal).
+   managed writes via `write_connection` + `record_managed_write` receipts and
+   `__source_pk__`-dropping mappings (errors attributed by ordinal).
 
 See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (slice order).

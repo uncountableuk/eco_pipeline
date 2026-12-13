@@ -1,7 +1,7 @@
 # `Media` — index, archives, placeholders (engine)
 
 Part of the [ELT set](README.md). Generic blob management with size-rolling archives and a
-central index. Read side is reachable as `pipe.media`; backfill runs as a pipeline stage.
+central index. Read side is reachable as `tableset.media`; backfill runs as a pipeline stage.
 
 ## Canonical DDL (implementation must match)
 
@@ -80,18 +80,9 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
   backfill writes its own `kind='media'` receipt row (`tables_affected=[]`, so the tabular
   predicate is untouched). Reports always work against a published DB: `pending` serves the
   registered default (that's the designed fallback).
-- `serve(ref: int | str)` accepts a `media_id` or a `name` and returns `MediaResult`:
-
-```python
-@dataclass(frozen=True)
-class MediaResult:
-    data: bytes | None
-    status: MediaStatus            # pending | present | placeholder | missing
-    is_placeholder: bool
-    name: str
-    media_id: int | None = None
-    blob_hash: str | None = None
-```
+- `serve(ref: int | str)` accepts a `media_id` or a `name` and returns `MediaResult`
+  (canonical fields in `interfaces.md`: `data | status | is_placeholder | name |
+  media_id? | blob_hash?`) — never return-and-raise.
 
   Unknown refs (no index row — a caller bug, since every `media_ref` is allocated at
   transform) raise `KeyError`. `present` serves the blob; `placeholder` serves the
@@ -105,22 +96,24 @@ class MediaResult:
   release does not exist (documented sequential probing; no registry needed). Rebuild then
   re-attaches via each archive's `blob_names` — zero downloads for known blobs.
 
-## Configuration (via `pipe.register_media_archive`)
+## Configuration (via `pipe.register_media_archive` — declarative, factory-built)
 
 ```python
 archive = pipe.register_media_archive(
-    "survey-media",
-    db=SQLiteReleaseAdapter.connect(...),   # publish_to_github opt-in; dashes in db_id
-    source_adapter=...,                     # client MediaSourceAdapter (download fn)
-    placeholders_dir="images/placeholders", # relative to the project tree
+    "survey-media",                            # db_id stem; handles: "survey-media-current", -0001, …
+    publish_to_github=True,                    # archives publish like any release asset
+    github_repo=..., github_token=...,          # (or ECO_* env fallback)
+    source_adapter=...,                        # client MediaSourceAdapter (download fn)
+    placeholders_dir="images/placeholders",    # project-tree-relative
     default_placeholder="image_not_uploaded.jpg",
     max_archive_bytes=1_000_000_000)
 ```
 
 then `pipe.register_tableset(..., media_archive=archive)`; per-table `media_ref` columns
-resolve through it. Path recording only — the placeholder set is hashed and loaded into
-`media_placeholders` at the start of `backfill_media()` (after remote sync), never at
-configuration time, so placeholders always reflect the synced tree.
+resolve through the tableset's `tableset.media` accessor (`serve`/`retry`), which the
+orchestrator uses for allocation and Stage 4 uses for backfill. Path recording only — the
+placeholder set is hashed and loaded into `media_placeholders` at the start of
+`backfill_media()` (after remote sync), never at configuration time.
 
 See also: `transform-orchestrator.md` (allocation point) · `pipeline.md` (stage order,
 publish rule) · `logging.md` (codes) · GG `pipeline-guide.md` (GG fields, cadence).

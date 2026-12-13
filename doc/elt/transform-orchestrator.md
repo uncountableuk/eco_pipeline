@@ -35,8 +35,12 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
 
 - `map_fn` receives a `list[dict]` of raw payloads, optionally a second `emit` callback
   (`map_fn(rows)` or `map_fn(rows, emit)` — the factory chooses). Apart from `emit`, the fn
-  is pure: no DB, no network (pandas allowed inside). `emit(code, level, message, data)`
-  writes to the run's `RunLog`; engine codes are bare, client factories use `<PROJECT>_*`.
+  is pure: no DB, no network (pandas allowed inside). Sources stream (`Iterable`; loaders
+  batch `executemany` ~5k rows), but `map_fn` sees the whole version scope at once —
+  documented assumption, valid to ~1e5 rows; chunked/streaming mapping is the recorded
+  follow-up for million-row domains (acoustics, telemetry), not v1.
+- `emit(code, level, message, data)` writes to the run's `RunLog`; engine codes are bare,
+  client factories use `<PROJECT>_*`.
 - `map_fn` may do **whatever the table needs**: 1:1 rows, filtered subsets, fan-outs,
   aggregations. There is no 1:1 raw→standard enforcement and no engine `corrections` /
   `exclusions` — filtering, overrides and retirements are client factory logic, traceable
@@ -63,9 +67,12 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
   the `PRAGMA foreign_key_list` set, **ignoring column ordinal position**. Any other
   difference (added/removed column, type, nullability, PK or `media_ref` target change)
   triggers a `<table>__new` build, full validation, and atomic `DROP` + `RENAME` swap
-  in-transaction. If dependent views or incoming FKs exist on the table being swapped, fail
-  loudly (`TRANSFORM_VALIDATION_FAILED`) instead of rewriting them — fragile view surgery in
-  stdlib is out of scope. DDL runs log `kind='migration'`.
+  in-transaction with `PRAGMA defer_foreign_keys = ON`, followed by `PRAGMA foreign_key_check`
+  before commit (violations fail loudly). Views are first-class: clients declare SQL views
+  in `TableSet.register_view(name, sql)`; the orchestrator `DROP`s them before any table
+  swap and recreates them afterwards in the same transaction (instead of failing on their
+  existence). Unregistered dependent objects still fail loudly (`TRANSFORM_VALIDATION_FAILED`).
+  DDL runs log `kind='migration'`.
 - Mapping version = client code commit on every batch row. No per-row history is kept.
 
 ## FieldSpec → SQLite & Python validation contract
@@ -77,7 +84,14 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
 | `str` | `TEXT` | `str` | verbatim |
 | `bool` | `INTEGER` | `bool` | stored `0`/`1` |
 | `date` | `TEXT` | `datetime.date` or ISO `YYYY-MM-DD` | normalised to `YYYY-MM-DD` |
+| `datetime` | `TEXT` | tz-aware `datetime` or ISO-8601 | normalised to UTC `YYYY-MM-DDTHH:MM:SS+00:00` |
+| `json` | `TEXT` | `dict`/`list` or canonical JSON `str` | stored canonical; queryable via `json_extract` |
 | `media_ref` | `INTEGER REFERENCES media_index(media_id)` | `str` filename or `None`/blank | blank → `NULL`; else allocated PK |
+
+`FieldSpec.fk = (table, column)` renders as `REFERENCES <table>(<column>)` in DDL
+(`media_ref` implies `("media_index", "media_id")`). Full-table replaces and swaps run with
+`PRAGMA defer_foreign_keys = ON` and verify `PRAGMA foreign_key_check` (empty) before commit.
+(Deferred: `geometry` — WKT/GeoJSON/GeoPackage support is recorded future work, not v1.)
 
 Stdlib-only runtime stands; the waiver path is documented but unspent.
 
