@@ -35,6 +35,9 @@ jobs:
       - name: Lint (ruff, zero warnings)
         run: make lint
 
+      - name: Types (mypy, strict, zero errors)
+        run: make mypy
+
       - name: Tests (pytest, zero skipped)
         run: make test
 

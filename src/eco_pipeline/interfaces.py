@@ -207,14 +207,14 @@ class ZippedCSV(LiveFileSource):
         *,
         zip_dir: str | Path | None = None,
         zip_api_src: LiveSourceAdapter | None = None,
-        fetch_rule: str = "one_per_day",
+        fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day",
         csv_file: str = "",
     ) -> None:
         super().__init__(folder)
         self.zip_file = zip_file
         self.zip_dir = zip_dir
         self.zip_api_src = zip_api_src
-        self.fetch_rule = fetch_rule  # type: ignore[assignment]
+        self.fetch_rule = fetch_rule
         self.csv_file = csv_file
 
     def _local_path(self, dest_dir: Path) -> Path:
