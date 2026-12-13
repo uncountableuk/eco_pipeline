@@ -14,10 +14,11 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from eco_pipeline.interfaces import FileSource, MergePolicy, OnError
+from eco_pipeline.interfaces import BatchReport, FileSource, MergePolicy, OnError
 
 INGEST_BATCH_ROWS = 5000
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -33,6 +34,7 @@ class RawLoad:
     version: str
     source: FileSource
     pk_rule: Callable[[Mapping[str, Any]], str]
+    member: str = ""
     merge_policy: MergePolicy = "first_version_wins"
     on_error: OnError = "fail"
     hash_exclude: Sequence[str] = field(default_factory=tuple)
@@ -82,25 +84,343 @@ def ensure_schema_sql(conn: sqlite3.Connection, sql: str) -> None:
     conn.executescript(sql)
 
 
-def logical_state_hash(conn) -> str:
-    """Canonical sorted-row hash of staged state (rebuild equivalence)."""
-    raise NotImplementedError(_STUB)
+def logical_state_hash(conn: sqlite3.Connection) -> str:
+    """Canonical sorted-row hash of staged state (rebuild equivalence).
+
+    Covers ``(table_id, version_id, source_pk, payload)`` only — ingest
+    metadata (timestamps, batch ids) moves between replays and must not.
+    """
+    rows = conn.execute(
+        "SELECT table_id, version_id, source_pk, payload FROM raw ORDER BY"
+        " table_id, version_id, source_pk, raw_id"
+    ).fetchall()
+    canonical = json.dumps(
+        [[t, v, spk, p] for (t, v, spk, p) in rows],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def consumable(conn, table_id: str) -> bool:
-    """Predicate: newest ok transform batch >= newest ingest batch."""
-    raise NotImplementedError(_STUB)
+def consumable(conn: sqlite3.Connection, table_id: str) -> bool:
+    """Predicate: newest ok ``transform`` batch >= newest ``ingest`` batch.
+
+    Scoped per table through ``batch_tables``; media-only receipts (no
+    ``batch_tables`` rows) never satisfy it.
+    """
+    transform_max = conn.execute(
+        "SELECT MAX(bt.batch_id) FROM batch_tables bt JOIN batches b"
+        " ON b.batch_id = bt.batch_id"
+        " WHERE bt.table_id = ? AND b.kind = 'transform' AND b.ok = 1",
+        (table_id,),
+    ).fetchone()[0]
+    if transform_max is None:
+        return False
+    ingest_max = conn.execute(
+        "SELECT MAX(bt.batch_id) FROM batch_tables bt JOIN batches b"
+        " ON b.batch_id = bt.batch_id"
+        " WHERE bt.table_id = ? AND b.kind = 'ingest' AND b.ok = 1",
+        (table_id,),
+    ).fetchone()[0]
+    return ingest_max is None or transform_max >= ingest_max
+
+
+class _SystemClock:
+    """Production clock: tz-aware UTC, never naive."""
+
+    def utcnow(self) -> datetime:
+        return datetime.now(UTC)
+
+
+def _validate_pk(table: str, version: str, raw: Any, ordinal: int) -> str:
+    text = raw if isinstance(raw, str) else ""
+    if not isinstance(raw, str) or not text.strip():
+        raise ValueError(
+            f"null source_pk in table {table!r} version {version!r} (input row {ordinal})"
+        )
+    return text
 
 
 class RawStore:
-    """Staged-raw loader over an active connection."""
+    """Staged-raw loader over an active connection (normative load rule)."""
 
-    def __init__(self, conn, *, clock=None, log=None) -> None:
-        raise NotImplementedError(_STUB)
+    def __init__(self, conn: sqlite3.Connection, *, clock=None, log=None) -> None:
+        self._conn = conn
+        self._clock = clock or _SystemClock()
+        self._log = log
 
-    def load(self, sources: Sequence[RawLoad], batch_detail: dict | None = None):
-        """Stream + decode rows per the normative load rule."""
-        raise NotImplementedError(_STUB)
+    def load(self, sources: Sequence[RawLoad], batch_detail: dict | None = None) -> BatchReport:
+        """Stream + decode rows per the normative load rule (one txn)."""
+        conn = self._conn
+        ensure_schema(conn)
+        conn.execute("PRAGMA foreign_keys = ON")
+        started = self._clock.utcnow().isoformat()
+        batch_id = conn.execute(
+            "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES ('ingest', 1, ?, ?)",
+            (started, started),
+        ).lastrowid
+
+        inserted = updated = skipped_ballast = skipped_identical = 0
+        rejected_frozen = quarantined = 0
+        flipped = False
+        overwrote: list[dict] = []
+        quarantined_rows: list[dict] = []
+        tables: list[str] = []
+        try:
+            for src in sources:
+                if src.table not in tables:
+                    tables.append(src.table)
+                counts = self._load_source(src, batch_id)
+                flipped = flipped or counts["flipped"]
+                inserted += counts["inserted"]
+                updated += counts["updated"]
+                skipped_ballast += counts["skipped_ballast"]
+                skipped_identical += counts["skipped_identical"]
+                rejected_frozen += counts["rejected_frozen"]
+                quarantined += counts["quarantined"]
+                overwrote.extend(counts["overwrote"])
+                quarantined_rows.extend(counts["quarantined_rows"])
+            mutating = inserted > 0 or updated > 0 or quarantined > 0 or flipped
+            if not mutating:
+                conn.rollback()
+                batch_id = None
+            else:
+                for table in tables:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
+                        (batch_id, table),
+                    )
+                detail = {
+                    "tables": tables,
+                    "overwrote": overwrote,
+                    "quarantined": quarantined,
+                }
+                if batch_detail:
+                    detail.update(batch_detail)
+                conn.execute(
+                    "UPDATE batches SET finished_at = ?, detail_json = ? WHERE batch_id = ?",
+                    (self._clock.utcnow().isoformat(), json.dumps(detail), batch_id),
+                )
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        if self._log is not None and quarantined:
+            self._log.warn(
+                "QUARANTINE_ROW",
+                f"{quarantined} rows quarantined",
+                {"quarantined": quarantined, "batch_id": batch_id},
+            )
+        return BatchReport(
+            batch_id=batch_id,
+            kind="ingest",
+            tables_affected=tables,
+            inserted=inserted,
+            updated=updated,
+            skipped_ballast=skipped_ballast,
+            skipped_identical=skipped_identical,
+            rejected_frozen=rejected_frozen,
+        )
+
+    def _load_source(self, src: RawLoad, batch_id: int) -> dict:
+        conn = self._conn
+        now = self._clock.utcnow().isoformat()
+        frozen_row = conn.execute(
+            "SELECT frozen FROM versions WHERE table_id = ? AND version_id = ?",
+            (src.table, src.version),
+        ).fetchone()
+        if frozen_row is None:
+            conn.execute(
+                "INSERT INTO versions (table_id, version_id, frozen) VALUES (?, ?, 0)",
+                (src.table, src.version),
+            )
+            frozen = 0
+        else:
+            frozen = frozen_row[0]
+
+        binding = conn.execute(
+            "SELECT member, hash_exclude_json, merge_policy, on_error FROM bindings"
+            " WHERE table_id = ? AND version_id = ?",
+            (src.table, src.version),
+        ).fetchone()
+        exclude_json = json.dumps(list(src.hash_exclude))
+        if binding is not None and frozen == 1:
+            _, stored_exclude, stored_policy, stored_on_error = binding
+            if (
+                stored_exclude != exclude_json
+                or stored_policy != src.merge_policy
+                or stored_on_error != src.on_error
+            ):
+                raise ValueError(
+                    f"frozen contract drift on table {src.table!r} version"
+                    f" {src.version!r}: bindings changed after freeze"
+                )
+        conn.execute(
+            "INSERT INTO bindings (table_id, version_id, member, hash_exclude_json,"
+            " merge_policy, on_error) VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (table_id, version_id) DO UPDATE SET member = excluded.member,"
+            " hash_exclude_json = excluded.hash_exclude_json,"
+            " merge_policy = excluded.merge_policy, on_error = excluded.on_error",
+            (src.table, src.version, src.member, exclude_json, src.merge_policy, src.on_error),
+        )
+
+        ballast = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT source_pk FROM raw WHERE table_id = ? AND version_id != ?",
+                (src.table, src.version),
+            )
+        }
+        counts = {
+            "inserted": 0,
+            "updated": 0,
+            "skipped_ballast": 0,
+            "skipped_identical": 0,
+            "rejected_frozen": 0,
+            "quarantined": 0,
+            "flipped": False,
+            "overwrote": [],
+            "quarantined_rows": [],
+        }
+        seen: set[str] = set()
+        pending: list[tuple] = []
+        ordinal = 0
+
+        def _flush() -> None:
+            if pending:
+                conn.executemany(
+                    "INSERT INTO raw (table_id, version_id, source_pk, payload,"
+                    " payload_hash, ingested_at, last_batch_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    pending,
+                )
+                pending.clear()
+
+        for record in src.source.load_records():
+            ordinal += 1
+            try:
+                spk = src.pk_rule(record)
+            except Exception:
+                raise
+            if not isinstance(spk, str) or not spk.strip():
+                if src.on_error == "quarantine":
+                    payload = canonical_json(dict(record))
+                    conn.execute(
+                        "INSERT INTO raw_quarantine (batch_id, table_id, version_id,"
+                        " source_pk, payload, error_code, error_detail, quarantined_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            batch_id,
+                            src.table,
+                            src.version,
+                            None,
+                            payload,
+                            "null source_pk",
+                            f"input row {ordinal}: null, empty or whitespace source_pk",
+                            now,
+                        ),
+                    )
+                    counts["quarantined"] += 1
+                    counts["quarantined_rows"].append({"ordinal": ordinal})
+                    continue
+                _validate_pk(src.table, src.version, spk, ordinal)
+            if spk in seen:
+                _flush()
+                raise ValueError(
+                    f"duplicate source_pk {spk!r} in table {src.table!r}"
+                    f" version {src.version!r} member {src.member!r}"
+                )
+            seen.add(spk)
+            if frozen == 1:
+                counts["rejected_frozen"] += 1
+                continue
+            if src.merge_policy == "first_version_wins" and spk in ballast:
+                counts["skipped_ballast"] += 1
+                if self._log is not None:
+                    self._log.info(
+                        "BALLAST_SKIP",
+                        f"ballast skip {spk!r}",
+                        {"table": src.table, "version": src.version, "source_pk": spk},
+                    )
+                continue
+            digest = payload_hash(record, src.hash_exclude)
+            if src.merge_policy == "append_only":
+                pending.append(
+                    (
+                        src.table,
+                        src.version,
+                        spk,
+                        canonical_json(dict(record)),
+                        digest,
+                        now,
+                        batch_id,
+                    )
+                )
+                counts["inserted"] += 1
+                if len(pending) >= INGEST_BATCH_ROWS:
+                    _flush()
+                continue
+            existing = conn.execute(
+                "SELECT raw_id, payload, payload_hash FROM raw WHERE table_id = ?"
+                " AND version_id = ? AND source_pk = ? ORDER BY ingested_at DESC,"
+                " raw_id DESC LIMIT 1",
+                (src.table, src.version, spk),
+            ).fetchone()
+            if existing is None:
+                pending.append(
+                    (
+                        src.table,
+                        src.version,
+                        spk,
+                        canonical_json(dict(record)),
+                        digest,
+                        now,
+                        batch_id,
+                    )
+                )
+                counts["inserted"] += 1
+                if len(pending) >= INGEST_BATCH_ROWS:
+                    _flush()
+            elif existing[2] == digest:
+                counts["skipped_identical"] += 1
+            else:
+                old = json.loads(existing[1])
+                new = dict(record)
+                changed = sorted(
+                    [k for k in new if old.get(k) != new[k]] + [k for k in old if k not in new]
+                )
+                conn.execute(
+                    "UPDATE raw SET payload = ?, payload_hash = ?, ingested_at = ?,"
+                    " last_batch_id = ? WHERE raw_id = ?",
+                    (canonical_json(new), digest, now, batch_id, existing[0]),
+                )
+                counts["updated"] += 1
+                counts["overwrote"].append(
+                    {
+                        "table": src.table,
+                        "version": src.version,
+                        "source_pk": spk,
+                        "changed_fields": changed,
+                    }
+                )
+        _flush()
+
+        if frozen == 1 and self._log is not None:
+            self._log.info(
+                "HASH_IDENTICAL_SKIP",
+                "already frozen",
+                {"table": src.table, "version": src.version, "reason": "already_frozen"},
+            )
+        if src.frozen and frozen == 0:
+            conn.execute(
+                "UPDATE versions SET frozen = 1, frozen_at = ? WHERE table_id = ?"
+                " AND version_id = ?",
+                (now, src.table, src.version),
+            )
+            counts["flipped"] = True
+        return counts
 
 
 __all__ = [

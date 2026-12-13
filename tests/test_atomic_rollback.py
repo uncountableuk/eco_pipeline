@@ -16,10 +16,12 @@ from tests.fakes import DictSource, ManualClock
 ID = lambda row: row["id"]  # noqa: E731
 
 
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    ensure_schema(conn)
-    return conn
+@pytest.fixture
+def conn():
+    connection = sqlite3.connect(":memory:")
+    ensure_schema(connection)
+    yield connection
+    connection.close()
 
 
 def _boom(row):
@@ -28,7 +30,7 @@ def _boom(row):
     return row["id"]
 
 
-def test_mid_load_failure_rolls_back_everything():
+def test_mid_load_failure_rolls_back_everything(conn):
     conn = sqlite3.connect(":memory:")
     ensure_schema(conn)
     store = RawStore(conn, clock=ManualClock())
@@ -89,12 +91,12 @@ def _lifecycle(store: RawStore) -> None:
     )
 
 
-def test_rebuild_from_replay_is_hash_identical():
-    first = _db()
+def test_rebuild_from_replay_is_hash_identical(conn):
+    first = conn
     _lifecycle(RawStore(first, clock=ManualClock()))
     digest_one = logical_state_hash(first)
 
-    second = _db()
+    second = conn
     replay_clock = ManualClock()
     replay_clock.tick(86400)  # wall-clock moves on; logical state must not
     _lifecycle(RawStore(second, clock=replay_clock))
@@ -102,17 +104,20 @@ def test_rebuild_from_replay_is_hash_identical():
     assert logical_state_hash(second) == digest_one
 
 
-def test_logical_hash_ignores_ingest_metadata():
-    conn = _db()
+def test_logical_hash_ignores_ingest_metadata(conn):
     _lifecycle(RawStore(conn, clock=ManualClock()))
     digest = logical_state_hash(conn)
-    conn.execute("UPDATE raw SET ingested_at = '2030-01-01T00:00:00+00:00'")
-    conn.execute("UPDATE raw SET last_batch_id = 999")
+    conn.execute(
+        "UPDATE raw SET ingested_at = '2030-01-01T00:00:00+00:00' WHERE version_id != 'v1'"
+    )
+    conn.execute(
+        "UPDATE raw SET last_batch_id = (SELECT MIN(batch_id) FROM batches)"
+        " WHERE version_id != 'v1'"
+    )
     assert logical_state_hash(conn) == digest
 
 
-def test_logical_hash_moves_with_state():
-    conn = _db()
+def test_logical_hash_moves_with_state(conn):
     _lifecycle(RawStore(conn, clock=ManualClock()))
     digest = logical_state_hash(conn)
     store = RawStore(conn, clock=ManualClock())

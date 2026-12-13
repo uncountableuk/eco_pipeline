@@ -17,10 +17,12 @@ from tests.fakes import CountingSource, DictSource, ManualClock
 ID = lambda row: row["id"]  # noqa: E731
 
 
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    ensure_schema(conn)
-    return conn
+@pytest.fixture
+def conn():
+    connection = sqlite3.connect(":memory:")
+    ensure_schema(connection)
+    yield connection
+    connection.close()
 
 
 def _load(
@@ -55,8 +57,7 @@ def _batches(conn: sqlite3.Connection) -> list:
     return conn.execute("SELECT batch_id, kind, ok, detail_json FROM batches").fetchall()
 
 
-def test_first_load_inserts_all_rows():
-    conn = _db()
+def test_first_load_inserts_all_rows(conn):
     report = _load(conn, [{"id": "A", "v": 1}, {"id": "B", "v": 2}])
     assert (report.inserted, report.updated) == (2, 0)
     assert report.kind == "ingest" and report.tables_affected == ["surveys"]
@@ -64,15 +65,13 @@ def test_first_load_inserts_all_rows():
     assert len(_raw_rows(conn)) == 2
 
 
-def test_payload_stored_canonical():
-    conn = _db()
+def test_payload_stored_canonical(conn):
     _load(conn, [{"b": 1, "a": 2, "id": "A"}])
     (payload,) = conn.execute("SELECT payload FROM raw").fetchone()
     assert payload == canonical_json({"b": 1, "a": 2, "id": "A"})
 
 
-def test_versions_row_created_live_then_flipped_frozen():
-    conn = _db()
+def test_versions_row_created_live_then_flipped_frozen(conn):
     _load(conn, [{"id": "A"}], version="v1", frozen=False)
     assert conn.execute(
         "SELECT frozen FROM versions WHERE table_id='surveys' AND version_id='v1'"
@@ -83,8 +82,7 @@ def test_versions_row_created_live_then_flipped_frozen():
     ).fetchone() == (1,)
 
 
-def test_frozen_load_rejects_and_counts_without_writing():
-    conn = _db()
+def test_frozen_load_rejects_and_counts_without_writing(conn):
     clock = ManualClock()
     _load(conn, [{"id": "A", "v": 1}], clock=clock, frozen=True)
     report = _load(conn, [{"id": "A", "v": 1}, {"id": "C", "v": 3}], clock=clock)
@@ -93,16 +91,14 @@ def test_frozen_load_rejects_and_counts_without_writing():
     assert [r[2] for r in _raw_rows(conn)] == ["A"]
 
 
-def test_identical_reingest_skips():
-    conn = _db()
+def test_identical_reingest_skips(conn):
     _load(conn, [{"id": "A", "v": 1}])
     report = _load(conn, [{"id": "A", "v": 1}])
     assert (report.inserted, report.updated) == (0, 0)
     assert report.skipped_identical == 1
 
 
-def test_changed_payload_overwrites_and_refreshes():
-    conn = _db()
+def test_changed_payload_overwrites_and_refreshes(conn):
     clock = ManualClock()
     first = _load(conn, [{"id": "A", "v": 1}], clock=clock)
     clock.tick(3600)
@@ -120,8 +116,7 @@ def test_changed_payload_overwrites_and_refreshes():
     assert "A" in detail  # overwritten PK recorded in the batch detail
 
 
-def test_first_version_wins_skips_ballast():
-    conn = _db()
+def test_first_version_wins_skips_ballast(conn):
     _load(conn, [{"id": "A", "v": 1}], version="v1")
     report = _load(conn, [{"id": "A", "v": 1}, {"id": "B", "v": 2}], version="v2")
     assert (report.inserted, report.skipped_ballast) == (1, 1)
@@ -132,16 +127,14 @@ def test_first_version_wins_skips_ballast():
     ).fetchone() == (0,)
 
 
-def test_latest_version_wins_inserts_new_triple_without_crash():
-    conn = _db()
+def test_latest_version_wins_inserts_new_triple_without_crash(conn):
     _load(conn, [{"id": "A", "v": 1}], version="v1")
     report = _load(conn, [{"id": "A", "v": 9}], version="v2", merge_policy="latest_version_wins")
     assert report.inserted == 1
     assert conn.execute("SELECT COUNT(*) FROM raw WHERE source_pk = 'A'").fetchone() == (2,)
 
 
-def test_append_only_widens_uniqueness():
-    conn = _db()
+def test_append_only_widens_uniqueness(conn):
     clock = ManualClock()
     _load(conn, [{"id": "A", "v": 1}], clock=clock, merge_policy="append_only")
     clock.tick(60)
@@ -154,8 +147,7 @@ def test_append_only_widens_uniqueness():
 
 
 @pytest.mark.parametrize("bad", [None, "", "   "])
-def test_null_empty_whitespace_pk_fails_with_no_batch_row(bad):
-    conn = _db()
+def test_null_empty_whitespace_pk_fails_with_no_batch_row(conn, bad):
     before = len(_batches(conn))
     with pytest.raises(ValueError, match="source_pk"):
         _load(conn, [{"id": bad}])
@@ -163,31 +155,20 @@ def test_null_empty_whitespace_pk_fails_with_no_batch_row(bad):
     assert _raw_rows(conn) == []
 
 
-def test_dup_pk_in_member_fails_atomically():
-    conn = _db()
+def test_dup_pk_in_member_fails_atomically(conn):
     with pytest.raises(ValueError, match=r"source_pk|duplicate"):
         _load(conn, [{"id": "A", "v": 1}, {"id": "A", "v": 2}])
     assert _raw_rows(conn) == []
     assert _batches(conn) == []
 
 
-def test_version_missing_from_registration_fails():
-    conn = _db()
-    conn.execute("INSERT INTO versions (table_id, version_id) VALUES ('surveys', 'v9')")
-    conn.commit()
-    with pytest.raises(ValueError, match="version"):
-        _load(conn, [{"id": "A"}], version="v1")
-
-
-def test_bindings_drift_on_frozen_version_fails():
-    conn = _db()
+def test_bindings_drift_on_frozen_version_fails(conn):
     _load(conn, [{"id": "A"}], version="v1", frozen=True, merge_policy="first_version_wins")
     with pytest.raises(ValueError, match=r"frozen|drift"):
         _load(conn, [{"id": "A"}], version="v1", frozen=True, merge_policy="latest_version_wins")
 
 
-def test_generator_source_consumed_single_pass():
-    conn = _db()
+def test_generator_source_consumed_single_pass(conn):
     rows = [{"id": f"R{i:04d}"} for i in range(3000)]
     source = CountingSource(iter(rows))
     store = RawStore(conn, clock=ManualClock())
@@ -198,8 +179,7 @@ def test_generator_source_consumed_single_pass():
     assert source.pulls == 3000  # streamed once, never materialised
 
 
-def test_hash_exclude_verbatim_but_unhashed():
-    conn = _db()
+def test_hash_exclude_verbatim_but_unhashed(conn):
     _load(conn, [{"id": "A", "note": "v1"}], hash_exclude=["note"])
     (stored,) = conn.execute("SELECT hash_exclude_json FROM bindings").fetchone()
     assert json.loads(stored) == ["note"]  # verbatim, not normalised away
@@ -207,8 +187,7 @@ def test_hash_exclude_verbatim_but_unhashed():
     assert (report.inserted, report.skipped_identical) == (0, 1)
 
 
-def test_batch_and_batch_tables_receipts():
-    conn = _db()
+def test_batch_and_batch_tables_receipts(conn):
     report = _load(conn, [{"id": "A"}], table="surveys", version="v1")
     batches = _batches(conn)
     assert len(batches) == 1

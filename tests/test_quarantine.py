@@ -9,20 +9,23 @@ queue the AI inspects — never a silent drop.
 import json
 import sqlite3
 
+import pytest
+
 from eco_pipeline.rawstore import RawLoad, RawStore, ensure_schema
 from tests.fakes import DictSource, FakeLog, ManualClock
 
 ID = lambda row: row["id"]  # noqa: E731
 
 
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    ensure_schema(conn)
-    return conn
+@pytest.fixture
+def conn():
+    connection = sqlite3.connect(":memory:")
+    ensure_schema(connection)
+    yield connection
+    connection.close()
 
 
-def test_quarantine_mode_keeps_valid_rows_and_counts_bad():
-    conn = _db()
+def test_quarantine_mode_keeps_valid_rows_and_counts_bad(conn):
     log = FakeLog()
     store = RawStore(conn, clock=ManualClock(), log=log)
     rows = [{"id": "A", "v": 1}, {"id": None}, {"id": "B", "v": 2}, {"id": "  "}]
@@ -50,8 +53,7 @@ def test_quarantine_mode_keeps_valid_rows_and_counts_bad():
     assert warns[0][3] is not None and warns[0][3].get("quarantined") == 2
 
 
-def test_quarantine_payload_is_verbatim_offending_row():
-    conn = _db()
+def test_quarantine_payload_is_verbatim_offending_row(conn):
     store = RawStore(conn, clock=ManualClock(), log=FakeLog())
     store.load(
         [
@@ -69,10 +71,7 @@ def test_quarantine_payload_is_verbatim_offending_row():
     assert json.loads(payload) == {"id": "", "v": 9}
 
 
-def test_fail_mode_raises_and_quarantines_nothing():
-    import pytest
-
-    conn = _db()
+def test_fail_mode_raises_and_quarantines_nothing(conn):
     store = RawStore(conn, clock=ManualClock(), log=FakeLog())
     with pytest.raises(ValueError, match="source_pk"):
         store.load(

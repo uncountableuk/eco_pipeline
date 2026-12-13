@@ -10,13 +10,17 @@ pinned by their own phases.
 
 import sqlite3
 
+import pytest
+
 from eco_pipeline.rawstore import consumable, ensure_schema
 
 
-def _db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    ensure_schema(conn)
-    return conn
+@pytest.fixture
+def conn():
+    connection = sqlite3.connect(":memory:")
+    ensure_schema(connection)
+    yield connection
+    connection.close()
 
 
 def _ingest(conn: sqlite3.Connection, table: str = "surveys") -> int:
@@ -41,33 +45,29 @@ def _transform(conn: sqlite3.Connection, table: str = "surveys") -> int:
     return batch
 
 
-def test_fresh_database_is_not_consumable():
-    assert consumable(_db(), "surveys") is False
+def test_fresh_database_is_not_consumable(conn):
+    assert consumable(conn, "surveys") is False
 
 
-def test_ingest_without_transform_is_not_consumable():
-    conn = _db()
+def test_ingest_without_transform_is_not_consumable(conn):
     _ingest(conn)
     assert consumable(conn, "surveys") is False
 
 
-def test_transform_reconciling_ingest_is_consumable():
-    conn = _db()
+def test_transform_reconciling_ingest_is_consumable(conn):
     _ingest(conn)
     _transform(conn)
     assert consumable(conn, "surveys") is True
 
 
-def test_newer_ingest_reopens_the_predicate():
-    conn = _db()
+def test_newer_ingest_reopens_the_predicate(conn):
     _ingest(conn)
     _transform(conn)
     _ingest(conn)
     assert consumable(conn, "surveys") is False
 
 
-def test_media_only_receipt_never_satisfies():
-    conn = _db()
+def test_media_only_receipt_never_satisfies(conn):
     batch = conn.execute(
         "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES"
         " ('media', 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00')"
@@ -78,8 +78,7 @@ def test_media_only_receipt_never_satisfies():
     assert consumable(conn, "surveys") is False
 
 
-def test_predicate_is_per_table():
-    conn = _db()
+def test_predicate_is_per_table(conn):
     _ingest(conn, "surveys")
     _ingest(conn, "quadrats")
     _transform(conn, "surveys")
