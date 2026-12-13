@@ -71,6 +71,28 @@ def test_quarantine_payload_is_verbatim_offending_row(conn):
     assert json.loads(payload) == {"id": "", "v": 9}
 
 
+def test_quarantine_dedupes_across_runs():
+    conn = sqlite3.connect(":memory:")
+    ensure_schema(conn)
+    log = FakeLog()
+    store = RawStore(conn, clock=ManualClock(), log=log)
+    sources = [
+        RawLoad(
+            table="surveys",
+            version="v8",
+            source=DictSource([{"id": "A"}, {"id": None}]),
+            pk_rule=ID,
+            member="live.zip",
+            on_error="quarantine",
+        )
+    ]
+    store.load(sources)
+    store.load(sources)
+    assert log.codes("WARN") == ["QUARANTINE_ROW", "QUARANTINE_ROW"]
+    assert conn.execute("SELECT COUNT(*) FROM raw_quarantine").fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM raw").fetchone() == (1,)
+
+
 def test_fail_mode_raises_and_quarantines_nothing(conn):
     store = RawStore(conn, clock=ManualClock(), log=FakeLog())
     with pytest.raises(ValueError, match="source_pk"):

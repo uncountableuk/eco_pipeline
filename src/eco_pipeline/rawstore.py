@@ -235,6 +235,39 @@ class RawStore:
             rejected_frozen=rejected_frozen,
         )
 
+    @staticmethod
+    def _quarantine_or_count(
+        conn: sqlite3.Connection,
+        batch_id: int,
+        table: str,
+        version: str,
+        source_pk: str | None,
+        payload: str,
+        error_code: str,
+        error_detail: str,
+        now: str,
+        counts: dict,
+    ) -> None:
+        """Quarantine once per distinct defect; re-runs count but don't duplicate.
+
+        The quarantine table is a triage queue: the first run records the
+        offending payload, later runs re-count it (still excluded) without
+        growing the store.
+        """
+        known = conn.execute(
+            "SELECT 1 FROM raw_quarantine WHERE table_id = ? AND version_id = ?"
+            " AND source_pk IS ? AND payload = ? AND error_code = ?",
+            (table, version, source_pk, payload, error_code),
+        ).fetchone()
+        if known is None:
+            conn.execute(
+                "INSERT INTO raw_quarantine (batch_id, table_id, version_id,"
+                " source_pk, payload, error_code, error_detail, quarantined_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (batch_id, table, version, source_pk, payload, error_code, error_detail, now),
+            )
+        counts["quarantined"] += 1
+
     def _load_source(self, src: RawLoad, batch_id: int) -> dict:
         conn = self._conn
         now = self._clock.utcnow().isoformat()
@@ -324,22 +357,18 @@ class RawStore:
             if not isinstance(spk, str) or not spk.strip():
                 if src.on_error == "quarantine":
                     payload = canonical_json(dict(record))
-                    conn.execute(
-                        "INSERT INTO raw_quarantine (batch_id, table_id, version_id,"
-                        " source_pk, payload, error_code, error_detail, quarantined_at)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            batch_id,
-                            src.table,
-                            src.version,
-                            None,
-                            payload,
-                            "null source_pk",
-                            f"input row {ordinal}: null, empty or whitespace source_pk",
-                            now,
-                        ),
+                    self._quarantine_or_count(
+                        conn,
+                        batch_id,
+                        src.table,
+                        src.version,
+                        None,
+                        payload,
+                        "null source_pk",
+                        f"input row {ordinal}: null, empty or whitespace source_pk",
+                        now,
+                        counts,
                     )
-                    counts["quarantined"] += 1
                     counts["quarantined_rows"].append({"ordinal": ordinal})
                     continue
                 _validate_pk(src.table, src.version, spk, ordinal)

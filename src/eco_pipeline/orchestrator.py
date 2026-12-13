@@ -316,22 +316,28 @@ def run_table_transform(
                     default=str,
                 )
                 offender_spk = None
-            batch = _resolve_quarantine_batch(conn, table_id, ingest_batch_id)
-            conn.execute(
-                "INSERT INTO raw_quarantine (batch_id, table_id, version_id, source_pk,"
-                " payload, error_code, error_detail, quarantined_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    batch,
-                    table_id,
-                    _version,
-                    offender_spk,
-                    payload,
-                    "TRANSFORM_VALIDATION_FAILED",
-                    message,
-                    clock_now,
-                ),
-            )
+            known = conn.execute(
+                "SELECT 1 FROM raw_quarantine WHERE table_id = ? AND version_id = ?"
+                " AND source_pk IS ? AND payload = ? AND error_code = ?",
+                (table_id, _version, offender_spk, payload, "TRANSFORM_VALIDATION_FAILED"),
+            ).fetchone()
+            if known is None:
+                batch = _resolve_quarantine_batch(conn, table_id, ingest_batch_id)
+                conn.execute(
+                    "INSERT INTO raw_quarantine (batch_id, table_id, version_id, source_pk,"
+                    " payload, error_code, error_detail, quarantined_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        batch,
+                        table_id,
+                        _version,
+                        offender_spk,
+                        payload,
+                        "TRANSFORM_VALIDATION_FAILED",
+                        message,
+                        clock_now,
+                    ),
+                )
             quarantined += 1
 
         try:
