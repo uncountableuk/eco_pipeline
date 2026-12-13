@@ -1,0 +1,63 @@
+# `Pipeline` — registry + orchestration (engine)
+
+Part of the [ELT set](README.md). The client constructs `Pipeline` with **no storage
+opinions**: no data root layout, no Drive folder. It registers tablesets, media archives
+and cloud folders, then orchestrates them. Canonical signatures: `interfaces.md`.
+
+## Construction
+
+```python
+pipe = Pipeline(data_root, dev_mode=False,
+                run_label="pipeline", secrets_to_redact=(...),
+                release_adapter_factory=None, sync_runner=None, clock=None)
+```
+(dev remotes live on each `register_cloud_folder(..., dev_remote_id=...)` — there is
+deliberately no global dev folder on the pipeline.)
+
+`data_root` is only the local base (e.g. `/app/data`) under which registered folders live;
+`dev_mode` reroutes every registered local dir to its dev counterpart (fail-loud if any
+dev remote equals its prod remote). `pipe` builds `log` (`RunLog`); tablesets hold their
+own connections, all sharing the injected clock. Test doubles inject via the three protocol
+params — never by monkeypatching.
+
+## Registration (flat; call order is default execution order)
+
+```python
+archive = pipe.register_media_archive("survey-media", publish_to_github=True, ...)
+surveys = pipe.register_tableset("survey_data", db_id="survey-data", publish_to_github=True,
+                                  github_repo=..., github_token=..., media_archive=archive)
+gdrive  = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
+                                     local_dir="gdrive", remote_dir="<folder-id>",
+                                     sync_type="twoway", dev_remote_id="<dev-folder-id>")
+pipe.set_tableset_order("survey_data", "observations")   # default: registration order
+```
+
+Registration is declarative — `Pipeline` builds every adapter through its
+`ReleaseAdapterFactory` (real `SQLiteReleaseAdapter(db_id=..., ...)` per handle, dev-aware;
+10-line fake factory in tests). Local-first publishing: nothing publishes unless
+`publish_to_github=True` (repo/token required iff `True`); clean-tree gates publishing,
+warns locally.
+
+## Running
+
+```python
+pipe.sync_cloud_folders()          # pull-side at start, push-side at end (per sync_type)
+survey_data.load_all()             # or table.load_all_data_sources() — granular, no auto-sync
+generate_reports(pipe)             # downstream reads published DBs via tableset.open_db()
+                                    # + tableset.media.serve()
+pipe.publish_outputs()             # guard: every tableset consumable, else fail loudly
+pipe.run_all()                     # OPTIONAL bundle: sync → tablesets in order → sync
+```
+
+- `run_all()` is convenience sugar over the explicit steps above — same code path, no
+  special semantics. Standalone calls are dev/diagnostic/test entrypoints and never publish.
+- Each tableset runs `fetch → load → transform` in **one atomic transaction + one publish**,
+  then its media backfill in separate transactions. A tableset publishes only after its own
+  transform; archives publish before the main DB re-publish (crash-safe ordering).
+- `is_consumable()` (per tableset, and `pipe`-wide) holds iff every registered table's
+  newest ok `transform` batch ≥ its newest `ingest` batch. Failed runs leave no batch row;
+  `RUN_FAILED` in the JSONL is the durable record.
+
+See also: `interfaces.md` (canonical surface) · `tables.md` (TableSet/Table lifecycle) ·
+`raw-store.md` · `transform-orchestrator.md` · `media.md` · `cloud-folders.md` ·
+GG `pipeline-guide.md` (worked usage).

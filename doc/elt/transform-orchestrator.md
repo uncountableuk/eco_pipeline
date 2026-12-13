@@ -1,0 +1,99 @@
+# Transform orchestrator (engine)
+
+Part of the [ELT set](README.md). Executes client-declared mappings inside the tableset's
+transaction. All registration arrives via `tableset.register_table` /
+`table.register_data_source`.
+
+## Registration model (canonical)
+
+```python
+@dataclass(frozen=True)
+class FieldSpec:
+    name: str; type: Literal["int","float","str","bool","date","media_ref"]
+    nullable: bool = True; pk: bool = False
+
+@dataclass(frozen=True)
+class TableSpec:
+    name: str; schema: list[FieldSpec]
+
+@dataclass(frozen=True)
+class PackageSpec:   # assembled from table.register_data_source(...) per table
+    version: str; frozen: bool; source: FileSource
+    binding: TableBinding   # TableBinding defined in raw-store.md
+```
+
+## Run semantics (fixed order, one transaction per run)
+
+```python
+orch.run(connection, table=None, version=None, pks=None)   # scoped; all-None = all
+orch.rebuild_all(connection)                               # ordered full replay
+```
+
+Per version, in registration (or `data_source_load_order`) order: read `raw` rows for the
+version → per-table `map_fn` over raw dicts → media-name resolution → schema validation →
+write. (`transform` never ingests members — `load` does; it reads staged `raw`.)
+
+- `map_fn` receives a `list[dict]` of raw payloads, optionally a second `emit` callback
+  (`map_fn(rows)` or `map_fn(rows, emit)` — the factory chooses). Apart from `emit`, the fn
+  is pure: no DB, no network (pandas allowed inside). Sources stream (`Iterable`; loaders
+  batch `executemany` ~5k rows), but `map_fn` sees the whole version scope at once —
+  documented assumption, valid to ~1e5 rows; chunked/streaming mapping is the recorded
+  follow-up for million-row domains (acoustics, telemetry), not v1.
+- `emit(code, level, message, data)` writes to the run's `RunLog`; engine codes are bare,
+  client factories use `<PROJECT>_*`.
+- `map_fn` may do **whatever the table needs**: 1:1 rows, filtered subsets, fan-outs,
+  aggregations. There is no 1:1 raw→standard enforcement and no engine `corrections` /
+  `exclusions` — filtering, overrides and retirements are client factory logic, traceable
+  through versioned client code.
+- `__source_pk__` is injected into every input dict and **should** be preserved on outputs
+  it derives from (lineage + error attribution). Where a mapping legitimately drops it,
+  errors cite the input ordinal instead. It is stripped before writing in all cases.
+- Media names resolve to pending `media_index` PKs (allocate-or-lookup by name, local DB op,
+  zero network; `None`/blank → `NULL`).
+- **Validation then write:** columns, types, nullability, PK uniqueness (multiple
+  `FieldSpec(pk=True)` → table-level `PRIMARY KEY`). **Full-table runs** do a table-scoped
+  full replace (`DELETE` all rows + `INSERT` every version's rows in registration order —
+  fast and atomic at our scale). **Scoped runs** (`version=…`, `pks=…` as an *input*-row
+  filter) are `INSERT OR REPLACE` upserts by target PK for local inspection only — they
+  never delete unmapped rows. Violations fail the run with version + PK (or ordinal).
+- **Receipt rule:** the orchestrator always computes the new table state and compares its
+  canonical hash against the existing standard table. It writes a `transform` receipt when
+  a newer ingest was reconciled **or** the rows changed (code/mapping/config edits with no
+  new ingest); only true no-ops (nothing newer, identical output) skip. A schema evolution
+  inside `transform()` writes **both** a `kind='migration'` receipt and a `kind='transform'`
+  receipt in the same transaction.
+- Schema evolution trigger: compare the registered `TableSpec` against the live table's
+  normalized signature — `PRAGMA table_info` reduced to `{name: (type, notnull, pk)}` plus
+  the `PRAGMA foreign_key_list` set, **ignoring column ordinal position**. Any other
+  difference (added/removed column, type, nullability, PK or `media_ref` target change)
+  triggers a `<table>__new` build, full validation, and atomic `DROP` + `RENAME` swap
+  in-transaction with `PRAGMA defer_foreign_keys = ON`, followed by `PRAGMA foreign_key_check`
+  before commit (violations fail loudly). Views are first-class: clients declare SQL views
+  in `TableSet.register_view(name, sql)`; the orchestrator `DROP`s them before any table
+  swap and recreates them afterwards in the same transaction (instead of failing on their
+  existence). Unregistered dependent objects still fail loudly (`TRANSFORM_VALIDATION_FAILED`).
+  DDL runs log `kind='migration'`.
+- Mapping version = client code commit on every batch row. No per-row history is kept.
+
+## FieldSpec → SQLite & Python validation contract
+
+| `type` | SQLite | Accepted `map_fn` output | Notes |
+|---|---|---|---|
+| `int` | `INTEGER` | `int`, strictly rejecting `bool` | `isinstance(v,int) and not isinstance(v,bool)` |
+| `float` | `REAL` | `float` or `int` (no `bool`/`NaN`/`Inf`) | stored as `float` |
+| `str` | `TEXT` | `str` | verbatim |
+| `bool` | `INTEGER` | `bool` | stored `0`/`1` |
+| `date` | `TEXT` | `datetime.date` or ISO `YYYY-MM-DD` | normalised to `YYYY-MM-DD` |
+| `datetime` | `TEXT` | tz-aware `datetime` or ISO-8601 | normalised to UTC `YYYY-MM-DDTHH:MM:SS+00:00` |
+| `json` | `TEXT` | `dict`/`list` or canonical JSON `str` | stored canonical; queryable via `json_extract` |
+| `media_ref` | `INTEGER REFERENCES media_index(media_id)` | `str` filename or `None`/blank | blank → `NULL`; else allocated PK |
+
+`FieldSpec.fk = (table, column)` renders as `REFERENCES <table>(<column>)` in DDL
+(`media_ref` implies `("media_index", "media_id")`). Full-table replaces and swaps run with
+`PRAGMA defer_foreign_keys = ON` and verify `PRAGMA foreign_key_check` (empty) before commit.
+(Deferred: `geometry` — WKT/GeoJSON/GeoPackage support is recorded future work, not v1.)
+
+Stdlib-only runtime stands; the waiver path is documented but unspent.
+
+See also: `raw-store.md` (`TableBinding`, load rule) · `media.md` (allocation/backfill) ·
+`pipeline.md` (scoped runs, receipts, predicate).
