@@ -225,17 +225,56 @@ def test_view_recreated_around_builds(tmp_path):
             conn.close()
 
 
-def test_slice2_schema_types_rejected(tmp_path):
+def test_not_yet_implemented_schema_types_rejected(tmp_path):
     pipe, _, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")
-    with pytest.raises(ValueError, match="Slice 2"):
-        tableset.register_table("d", schema=[FieldSpec("ts", "datetime")])
-    with pytest.raises(ValueError, match="Slice 2"):
+    with pytest.raises(ValueError, match="not implemented yet"):
         tableset.register_table("j", schema=[FieldSpec("doc", "json")])
     with pytest.raises(ValueError, match="Slice 2"):
         tableset.register_table("f", schema=[FieldSpec("ref", "str", fk=("items", "id"))])
     with pytest.raises(ValueError, match="empty schema"):
         tableset.register_table("e", schema=[])
+
+
+def test_datetime_normalises_to_utc(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _map(rows):
+        return [{"id": r["id"], "at": r["at"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("at", "datetime")],
+        rows=[{"id": "A", "at": "2026-05-17T12:00:00+01:00"}],
+        map_fn=_map,
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT at FROM items").fetchall() == [
+                ("2026-05-17T11:00:00+00:00",)
+            ]
+        finally:
+            conn.close()
+
+
+def test_naive_datetime_rejected(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _map(rows):
+        return [{"id": r["id"], "at": r["at"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("at", "datetime")],
+        rows=[{"id": "A", "at": "2026-05-17T12:00:00"}],
+        map_fn=_map,
+    )
+    with pytest.raises(RunLogError, match="tz-aware"):
+        tableset.load_all()
 
 
 def test_duplicate_registrations_fail(tmp_path):

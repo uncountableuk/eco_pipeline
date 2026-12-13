@@ -16,12 +16,12 @@ import math
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from eco_pipeline.interfaces import BatchReport, FieldSpec
 
-SUPPORTED_TYPES = ("int", "float", "str", "bool", "date", "media_ref")
+SUPPORTED_TYPES = ("int", "float", "str", "bool", "date", "datetime", "media_ref")
 
 _TYPE_SQL = {
     "int": "INTEGER",
@@ -29,6 +29,7 @@ _TYPE_SQL = {
     "str": "TEXT",
     "bool": "INTEGER",
     "date": "TEXT",
+    "datetime": "TEXT",
     "media_ref": "INTEGER",
 }
 
@@ -36,7 +37,7 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
-    """Fail loudly on Slice-2 types (``datetime``/``json``/``fk``)."""
+    """Fail loudly on not-yet-implemented types (``json``/``fk``)."""
     if not spec:
         raise ValueError(f"table {table_id!r} registered an empty schema")
     seen: set[str] = set()
@@ -49,7 +50,7 @@ def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
         if field.type not in SUPPORTED_TYPES:
             raise ValueError(
                 f"table {table_id!r} field {field.name!r} uses type {field.type!r}:"
-                " Slice 2 (datetime/json/fk) is not implemented yet"
+                " not implemented yet (json/fk land in Slice 2)"
             )
         if field.fk is not None:
             raise ValueError(f"table {table_id!r} field {field.name!r} declares fk: Slice 2")
@@ -164,6 +165,21 @@ def _validate_value(
             except ValueError:
                 pass
         raise ValueError(f"{where}: field {field.name!r} wants ISO YYYY-MM-DD date")
+    if kind == "datetime":
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                raise ValueError(f"{where}: field {field.name!r} wants tz-aware datetime")
+            return value.astimezone(UTC).isoformat()
+        if isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    raise ValueError(f"{where}: field {field.name!r} wants tz-aware datetime")
+                return parsed.astimezone(UTC).isoformat()
+        raise ValueError(f"{where}: field {field.name!r} wants ISO-8601 tz-aware datetime")
     if kind == "media_ref":
         if isinstance(value, str) and not value.strip():
             value = None
