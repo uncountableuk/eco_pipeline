@@ -1,0 +1,220 @@
+"""Normative load rule (eco#8 Phase 0 harness).
+
+Pins ``doc/elt/raw-store.md`` §Load rule against ``RawStore``: versions
+row lifecycle, bindings upsert + frozen-drift guard, streaming single-pass
+ingest, pk_rule edges, merge-policy matrix, hash gating, frozen-target
+flips, and batch/batch_tables receipts. Failed runs write no batch row.
+"""
+
+import json
+import sqlite3
+
+import pytest
+
+from eco_pipeline.rawstore import RawLoad, RawStore, canonical_json, ensure_schema
+from tests.fakes import CountingSource, DictSource, ManualClock
+
+ID = lambda row: row["id"]  # noqa: E731
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    ensure_schema(conn)
+    return conn
+
+
+def _load(
+    conn: sqlite3.Connection,
+    rows: list,
+    *,
+    table: str = "surveys",
+    version: str = "v1",
+    clock: ManualClock | None = None,
+    log=None,
+    **kwargs,
+):
+    store = RawStore(conn, clock=clock or ManualClock(), log=log)
+    params = {
+        "table": table,
+        "version": version,
+        "source": DictSource(rows),
+        "pk_rule": ID,
+        "member": "survey.csv",
+        **kwargs,
+    }
+    return store.load([RawLoad(**params)])
+
+
+def _raw_rows(conn: sqlite3.Connection) -> list:
+    return conn.execute(
+        "SELECT table_id, version_id, source_pk, payload FROM raw ORDER BY source_pk"
+    ).fetchall()
+
+
+def _batches(conn: sqlite3.Connection) -> list:
+    return conn.execute("SELECT batch_id, kind, ok, detail_json FROM batches").fetchall()
+
+
+def test_first_load_inserts_all_rows():
+    conn = _db()
+    report = _load(conn, [{"id": "A", "v": 1}, {"id": "B", "v": 2}])
+    assert (report.inserted, report.updated) == (2, 0)
+    assert report.kind == "ingest" and report.tables_affected == ["surveys"]
+    assert isinstance(report.batch_id, int)
+    assert len(_raw_rows(conn)) == 2
+
+
+def test_payload_stored_canonical():
+    conn = _db()
+    _load(conn, [{"b": 1, "a": 2, "id": "A"}])
+    (payload,) = conn.execute("SELECT payload FROM raw").fetchone()
+    assert payload == canonical_json({"b": 1, "a": 2, "id": "A"})
+
+
+def test_versions_row_created_live_then_flipped_frozen():
+    conn = _db()
+    _load(conn, [{"id": "A"}], version="v1", frozen=False)
+    assert conn.execute(
+        "SELECT frozen FROM versions WHERE table_id='surveys' AND version_id='v1'"
+    ).fetchone() == (0,)
+    _load(conn, [{"id": "A"}], version="v1", frozen=True)
+    assert conn.execute(
+        "SELECT frozen FROM versions WHERE table_id='surveys' AND version_id='v1'"
+    ).fetchone() == (1,)
+
+
+def test_frozen_load_rejects_and_counts_without_writing():
+    conn = _db()
+    clock = ManualClock()
+    _load(conn, [{"id": "A", "v": 1}], clock=clock, frozen=True)
+    report = _load(conn, [{"id": "A", "v": 1}, {"id": "C", "v": 3}], clock=clock)
+    assert (report.inserted, report.updated) == (0, 0)
+    assert report.rejected_frozen == 2
+    assert [r[2] for r in _raw_rows(conn)] == ["A"]
+
+
+def test_identical_reingest_skips():
+    conn = _db()
+    _load(conn, [{"id": "A", "v": 1}])
+    report = _load(conn, [{"id": "A", "v": 1}])
+    assert (report.inserted, report.updated) == (0, 0)
+    assert report.skipped_identical == 1
+
+
+def test_changed_payload_overwrites_and_refreshes():
+    conn = _db()
+    clock = ManualClock()
+    first = _load(conn, [{"id": "A", "v": 1}], clock=clock)
+    clock.tick(3600)
+    second = _load(conn, [{"id": "A", "v": 2}], clock=clock)
+    assert (second.inserted, second.updated) == (0, 1)
+    (payload, ingested_at, last_batch) = conn.execute(
+        "SELECT payload, ingested_at, last_batch_id FROM raw"
+    ).fetchone()
+    assert json.loads(payload) == {"id": "A", "v": 2}
+    assert ingested_at == clock.iso()
+    assert last_batch == second.batch_id != first.batch_id
+    (detail,) = conn.execute(
+        "SELECT detail_json FROM batches WHERE batch_id = ?", (second.batch_id,)
+    ).fetchone()
+    assert "A" in detail  # overwritten PK recorded in the batch detail
+
+
+def test_first_version_wins_skips_ballast():
+    conn = _db()
+    _load(conn, [{"id": "A", "v": 1}], version="v1")
+    report = _load(conn, [{"id": "A", "v": 1}, {"id": "B", "v": 2}], version="v2")
+    assert (report.inserted, report.skipped_ballast) == (1, 1)
+    assert [r[2] for r in _raw_rows(conn)] == ["A", "B"]
+    # The ballast copy leaves no staged row under the later version.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM raw WHERE version_id = 'v2' AND source_pk = 'A'"
+    ).fetchone() == (0,)
+
+
+def test_latest_version_wins_inserts_new_triple_without_crash():
+    conn = _db()
+    _load(conn, [{"id": "A", "v": 1}], version="v1")
+    report = _load(conn, [{"id": "A", "v": 9}], version="v2", merge_policy="latest_version_wins")
+    assert report.inserted == 1
+    assert conn.execute("SELECT COUNT(*) FROM raw WHERE source_pk = 'A'").fetchone() == (2,)
+
+
+def test_append_only_widens_uniqueness():
+    conn = _db()
+    clock = ManualClock()
+    _load(conn, [{"id": "A", "v": 1}], clock=clock, merge_policy="append_only")
+    clock.tick(60)
+    _load(conn, [{"id": "A", "v": 2}], clock=clock, merge_policy="append_only")
+    rows = conn.execute(
+        "SELECT payload, ingested_at FROM raw WHERE source_pk = 'A' ORDER BY ingested_at"
+    ).fetchall()
+    assert [json.loads(p) for (p, _) in rows] == [{"id": "A", "v": 1}, {"id": "A", "v": 2}]
+    assert rows[0][1] < rows[1][1]  # latest = max(ingested_at)
+
+
+@pytest.mark.parametrize("bad", [None, "", "   "])
+def test_null_empty_whitespace_pk_fails_with_no_batch_row(bad):
+    conn = _db()
+    before = len(_batches(conn))
+    with pytest.raises(ValueError, match="source_pk"):
+        _load(conn, [{"id": bad}])
+    assert len(_batches(conn)) == before
+    assert _raw_rows(conn) == []
+
+
+def test_dup_pk_in_member_fails_atomically():
+    conn = _db()
+    with pytest.raises(ValueError, match=r"source_pk|duplicate"):
+        _load(conn, [{"id": "A", "v": 1}, {"id": "A", "v": 2}])
+    assert _raw_rows(conn) == []
+    assert _batches(conn) == []
+
+
+def test_version_missing_from_registration_fails():
+    conn = _db()
+    conn.execute("INSERT INTO versions (table_id, version_id) VALUES ('surveys', 'v9')")
+    conn.commit()
+    with pytest.raises(ValueError, match="version"):
+        _load(conn, [{"id": "A"}], version="v1")
+
+
+def test_bindings_drift_on_frozen_version_fails():
+    conn = _db()
+    _load(conn, [{"id": "A"}], version="v1", frozen=True, merge_policy="first_version_wins")
+    with pytest.raises(ValueError, match=r"frozen|drift"):
+        _load(conn, [{"id": "A"}], version="v1", frozen=True, merge_policy="latest_version_wins")
+
+
+def test_generator_source_consumed_single_pass():
+    conn = _db()
+    rows = [{"id": f"R{i:04d}"} for i in range(3000)]
+    source = CountingSource(iter(rows))
+    store = RawStore(conn, clock=ManualClock())
+    report = store.load(
+        [RawLoad(table="surveys", version="v1", source=source, pk_rule=ID, member="big.csv")]
+    )
+    assert report.inserted == 3000
+    assert source.pulls == 3000  # streamed once, never materialised
+
+
+def test_hash_exclude_verbatim_but_unhashed():
+    conn = _db()
+    _load(conn, [{"id": "A", "note": "v1"}], hash_exclude=["note"])
+    (stored,) = conn.execute("SELECT hash_exclude_json FROM bindings").fetchone()
+    assert json.loads(stored) == ["note"]  # verbatim, not normalised away
+    report = _load(conn, [{"id": "A", "note": "v2"}], hash_exclude=["note"])
+    assert (report.inserted, report.skipped_identical) == (0, 1)
+
+
+def test_batch_and_batch_tables_receipts():
+    conn = _db()
+    report = _load(conn, [{"id": "A"}], table="surveys", version="v1")
+    batches = _batches(conn)
+    assert len(batches) == 1
+    (batch_id, kind, ok, _) = batches[0]
+    assert (batch_id, kind, ok) == (report.batch_id, "ingest", 1)
+    tables = conn.execute(
+        "SELECT table_id FROM batch_tables WHERE batch_id = ?", (batch_id,)
+    ).fetchall()
+    assert tables == [("surveys",)]
