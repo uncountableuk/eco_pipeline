@@ -132,6 +132,7 @@ def test_ensure_config_writes_locked_conf(tmp_path):
     drive = GoogleDrive(_complete_creds(), runner=FakeSyncRunner(), config_path=conf)
     drive._ensure_configured()
     text = conf.read_text(encoding="utf-8")
+    assert "[gdrive]" in text and "type = drive" in text
     assert "client_id = cid" in text and "refresh_token" in text
     assert stat.S_IMODE(conf.stat().st_mode) == 0o600
     before = conf.stat().st_mtime_ns

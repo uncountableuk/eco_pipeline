@@ -153,7 +153,7 @@ class GoogleDrive(_CloudProvider):
         token.setdefault("expiry", "2000-01-01T00:00:00Z")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            "type = drive\nscope = drive\n"
+            "[gdrive]\ntype = drive\nscope = drive\n"
             f"client_id = {cid}\nclient_secret = {secret}\n"
             f"token = {json.dumps(token)}\n",
             encoding="utf-8",
