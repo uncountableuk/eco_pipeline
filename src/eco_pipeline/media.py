@@ -1,22 +1,59 @@
-"""Media archive + read side (Phase 5 target).
+"""Media archive + read side (Phase 3: registration real, flows Slice 3).
 
-Harness stub: raises until Phase 5 lands.
+``register_media_archive`` is declarative and factory-built; the handle
+only records configuration until Stage-4 backfill lands. Transform-time
+allocation (pending index rows, zero network) works against ``media_index``
+from Phase 3.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from eco_pipeline.interfaces import MediaArchive as _MediaArchive
+from eco_pipeline.interfaces import (
+    MediaArchive as _MediaArchive,
+    MediaResult,
+    MediaService as _MediaService,
+)
 
-_STUB = "eco#8 Phase 5: media implementation"
+_STUB = "eco#8 Phase 5: media flows"
 
 
 class MediaArchive(_MediaArchive):
-    """Size-rolling blob archives rooted at one archive id (concrete)."""
+    """Configured archive handle (shards derive via the factory in Slice 3)."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        archive_id: str,
+        *,
+        publish_to_github: bool = False,
+        source_adapter=None,
+        placeholders_dir: str | Path | None = None,
+        default_placeholder: str | None = None,
+        max_archive_bytes: int = 1_000_000_000,
+    ) -> None:
+        self.archive_id = archive_id
+        self.publish_to_github = publish_to_github
+        self.source_adapter = source_adapter
+        self.placeholders_dir = placeholders_dir
+        self.default_placeholder = default_placeholder
+        self.max_archive_bytes = max_archive_bytes
+
+
+class MediaService(_MediaService):
+    """Read side against one tableset DB (serve/retry land in Slice 3)."""
+
+    def __init__(self, tableset) -> None:
+        self._tableset = tableset
+
+    def serve(self, ref: int | str) -> MediaResult:
+        """Serve a blob or the registered default (Slice 3)."""
+        raise NotImplementedError(_STUB)
+
+    def retry(self, names=None) -> Any:
+        """Client-paced re-request of missing/placeholder rows (Slice 3)."""
         raise NotImplementedError(_STUB)
 
 
-__all__ = ["MediaArchive"]
+__all__ = ["MediaArchive", "MediaService"]

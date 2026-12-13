@@ -1,22 +1,264 @@
-"""Pipeline registry + orchestration (Phase 3 target).
+"""Pipeline registry + orchestration (Phase 3).
 
-Harness stub: raises until Phase 3 lands.
+The client constructs ``Pipeline`` with no storage opinions beyond the
+local base: tablesets, media archives and cloud folders register here,
+then run explicitly (sync → tablesets → reports → publish) or via the
+``run_all`` bundle sharing the same code path. Test doubles inject
+through the three protocol params — never monkeypatching.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import re
+import subprocess
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
 
-from eco_pipeline.interfaces import Pipeline as _Pipeline
+from eco_pipeline.folders import CloudFolder
+from eco_pipeline.interfaces import (
+    CloudProvider,
+    MediaSourceAdapter,
+    Pipeline as _Pipeline,
+    ReleaseAdapterFactory,
+    SyncRunner,
+    SyncType,
+)
+from eco_pipeline.local_adapter import LocalReleaseAdapter
+from eco_pipeline.media import MediaArchive
+from eco_pipeline.rawstore import SystemClock
+from eco_pipeline.runlog import RunLog
+from eco_pipeline.tables import TableSet
 
-_STUB = "eco#8 Phase 3: Pipeline implementation"
+_DB_ID_RE = re.compile(r"^[a-z0-9-]+$")
+_DEFAULT_DB_SUBDIR = "db"
+
+
+def _git_head(code_repo_path: str | Path | None) -> str | None:
+    """Best-effort consumer commit for batch provenance (None when unknown)."""
+    if code_repo_path is None:
+        return None
+    with suppress(Exception):
+        out = subprocess.run(
+            ["git", "-C", str(code_repo_path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        return out.stdout.strip() or None
+    return None
 
 
 class Pipeline(_Pipeline):
-    """Client entry point: register tablesets, archives, folders; run."""
+    """Rooted object graph: register tablesets, archives, folders; run."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError(_STUB)
+    def __init__(
+        self,
+        data_root: str | Path,
+        *,
+        dev_mode: bool = False,
+        run_label: str = "pipeline",
+        secrets_to_redact: Sequence[str] = (),
+        release_adapter_factory: ReleaseAdapterFactory | None = None,
+        sync_runner: SyncRunner | None = None,
+        clock=None,
+    ) -> None:
+        self._data_root = Path(data_root)
+        self._dev_mode = dev_mode
+        self._factory = release_adapter_factory
+        self._sync_runner = sync_runner
+        self._clock = clock
+        self._log = RunLog(self._data_root / "logs", run_label, secrets=secrets_to_redact)
+        self._tablesets: dict[str, TableSet] = {}
+        self._order: list[str] | None = None
+        self._folders: list[CloudFolder] = []
+        self._archives: dict[str, MediaArchive] = {}
+
+    @property
+    def log(self) -> RunLog:
+        """This run's log (the AI reads its JSONL, never the DB)."""
+        return self._log
+
+    @property
+    def dev_mode(self) -> bool:
+        """Dev routing switch (local-only everywhere when True)."""
+        return self._dev_mode
+
+    def _build_handle(
+        self,
+        db_id: str,
+        *,
+        publish: bool,
+        github_repo: str | None,
+        github_token: str | None,
+        code_repo_path: str | Path | None,
+    ):
+        if not _DB_ID_RE.match(db_id):
+            raise ValueError(f"invalid db_id {db_id!r}: use lowercase letters, digits, dashes")
+        if self._factory is not None:
+            return self._factory(db_id)
+        if publish:
+            if not github_repo or not github_token:
+                raise ValueError(
+                    f"tableset db_id {db_id!r} sets publish_to_github=True: github_repo"
+                    " and github_token are required"
+                )
+            from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+            return SQLiteReleaseAdapter.connect(
+                self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite",
+                github_repo,
+                db_id,
+                github_token=github_token,
+                code_repo_path=code_repo_path or ".",
+                dev_mode=self._dev_mode,
+                create_if_missing=True,
+            )  # pragma: no cover - network path, covered by make e2e
+        return LocalReleaseAdapter(
+            self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite", db_id=db_id
+        )
+
+    def register_tableset(
+        self,
+        name: str,
+        *,
+        db_id: str,
+        publish_to_github: bool = False,
+        github_repo: str | None = None,
+        github_token: str | None = None,
+        code_repo_path: str | Path | None = None,
+        media_archive: MediaArchive | None = None,
+    ) -> TableSet:
+        """Register one database lifecycle; declarative adapter construction."""
+        if name in self._tablesets:
+            raise ValueError(f"tableset {name!r} already registered")
+        handle = self._build_handle(
+            db_id,
+            publish=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+        )
+        tableset = TableSet(
+            name,
+            db_id,
+            handle,
+            clock=self._clock or SystemClock(),
+            log=self._log,
+            code_commit=_git_head(code_repo_path),
+            media_archive=media_archive,
+        )
+        self._tablesets[name] = tableset
+        self._order = None
+        return tableset
+
+    def register_media_archive(
+        self,
+        archive_id: str,
+        *,
+        publish_to_github: bool = False,
+        source_adapter: MediaSourceAdapter | None = None,
+        placeholders_dir: str | Path | None = None,
+        default_placeholder: str | None = None,
+        max_archive_bytes: int = 1_000_000_000,
+    ) -> MediaArchive:
+        """Declare a size-rolling blob archive (flows land in Slice 3)."""
+        if archive_id in self._archives:
+            raise ValueError(f"media archive {archive_id!r} already registered")
+        if not _DB_ID_RE.match(archive_id):
+            raise ValueError(
+                f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
+            )
+        archive = MediaArchive(
+            archive_id,
+            publish_to_github=publish_to_github,
+            source_adapter=source_adapter,
+            placeholders_dir=placeholders_dir,
+            default_placeholder=default_placeholder,
+            max_archive_bytes=max_archive_bytes,
+        )
+        self._archives[archive_id] = archive
+        return archive
+
+    def register_cloud_folder(
+        self,
+        provider: CloudProvider,
+        local_dir: str | Path,
+        remote_id: str,
+        *,
+        sync_type: SyncType = "twoway",
+        dev_remote_id: str | None = None,
+        deferred_subdirs: Sequence[str] = (),
+    ) -> CloudFolder:
+        """Register a synced tree; paths resolve under the data root."""
+        folder = CloudFolder(
+            provider,
+            local_dir,
+            remote_id,
+            data_root=self._data_root,
+            sync_type=sync_type,
+            dev_remote_id=dev_remote_id,
+            deferred_subdirs=deferred_subdirs,
+            dev_mode=self._dev_mode,
+        )
+        self._folders.append(folder)
+        return folder
+
+    def set_tableset_order(self, *names: str) -> None:
+        """Pin execution order; default is registration order."""
+        unknown = [name for name in names if name not in self._tablesets]
+        if unknown:
+            raise ValueError(f"unknown tableset(s) in order: {unknown}")
+        if set(names) != set(self._tablesets):
+            raise ValueError("tableset order must list every registered tableset exactly once")
+        self._order = list(names)
+
+    def _ordered_tablesets(self) -> list[TableSet]:
+        if self._order is None:
+            return list(self._tablesets.values())
+        return [self._tablesets[name] for name in self._order]
+
+    def sync_cloud_folders(self) -> None:
+        """Pull side at run start, per folder."""
+        with self._log.span("sync"):
+            for folder in self._folders:
+                folder.pull()
+
+    def _push_routine(self, include_deferred: bool) -> None:
+        for folder in self._folders:
+            folder.push(include_deferred=include_deferred)
+
+    def run_all(self, tablesets: Sequence[str] | None = None) -> None:
+        """Optional bundle sharing the explicit code path: sync → tablesets → sync."""
+        self.sync_cloud_folders()
+        try:
+            if tablesets is None:
+                selected = self._ordered_tablesets()
+            else:
+                unknown = [n for n in tablesets if n not in self._tablesets]
+                if unknown:
+                    raise ValueError(f"unknown tableset(s): {unknown}")
+                selected = [self._tablesets[name] for name in tablesets]
+            for tableset in selected:
+                tableset.load_all()
+        finally:
+            try:
+                with self._log.span("exit_sync"):
+                    self._push_routine(include_deferred=False)
+            except Exception:
+                pass  # span_error already recorded; never mask the original error
+
+    def publish_outputs(self) -> None:
+        """Guarded publish: every tableset consumable, then push incl. deferred."""
+        bad = sorted(name for name, ts in self._tablesets.items() if not ts.is_consumable())
+        if bad:
+            raise ValueError(f"refusing to publish: tableset(s) not consumable: {bad}")
+        self._push_routine(include_deferred=True)
+
+    def is_consumable(self) -> bool:
+        """All tablesets consumable."""
+        return all(ts.is_consumable() for ts in self._tablesets.values())
 
 
 __all__ = ["Pipeline"]

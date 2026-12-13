@@ -98,6 +98,7 @@ class FakeReleaseAdapter:
 
     @contextmanager
     def write_path(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
         yield self._path
         self._events.append(("write_released", self.db_id))
 

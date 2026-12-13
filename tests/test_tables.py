@@ -1,0 +1,399 @@
+"""TableSet / Table / Pipeline wiring (eco#8 Phase 3 harness + implementation).
+
+Pins the core loop through the public API: registration validation,
+missing-version guard, transform validation/attribution, emit variant,
+no-op receipt skipping, code-change updates, managed writes + validation,
+views, Slice-2 gates, dev routing, publish guard, ordering, decoder seam.
+"""
+
+import json
+import sqlite3
+
+import pytest
+
+from eco_pipeline.interfaces import FieldSpec
+from eco_pipeline.pipeline import Pipeline
+from eco_pipeline.runlog import RunLogError
+from tests.fakes import (
+    DictSource,
+    FakeProvider,
+    FakeReleaseAdapterFactory,
+    FakeSyncRunner,
+    ManualClock,
+)
+
+ID_SPEC = [FieldSpec("id", "str", nullable=False, pk=True)]
+
+
+def _pipe(tmp_path, **kwargs):
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    runner = FakeSyncRunner()
+    clock = ManualClock()
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="tables",
+        release_adapter_factory=factory,
+        sync_runner=runner,
+        clock=clock,
+        **kwargs,
+    )
+    return pipe, factory, runner, clock
+
+
+def _wired_table(tableset, name="items", spec=None, rows=None, version="v1", map_fn=None, **kwargs):
+    spec = spec or list(ID_SPEC)
+    table = tableset.register_table(name, schema=spec)
+
+    def _default(rows):
+        return [
+            {
+                **{k: v for k, v in r.items() if k != "__source_pk__"},
+                "__source_pk__": r["__source_pk__"],
+            }
+            for r in rows
+        ]
+
+    src = table.register_data_source(
+        version=version,
+        source=DictSource(rows if rows is not None else [{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=map_fn or _default,
+        frozen=False,
+        **kwargs,
+    )
+    table.data_source_load_order(src)
+    return table
+
+
+def _batches(tableset):
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            return conn.execute("SELECT kind FROM batches ORDER BY batch_id").fetchall()
+        finally:
+            conn.close()
+
+
+def test_missing_version_fails_loudly(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset)
+    tableset.load_all()
+    with tableset.write_connection() as conn:
+        conn.execute("INSERT INTO versions (table_id, version_id) VALUES ('items', 'v9')")
+    with pytest.raises(ValueError, match="version"):
+        tableset.load_all()
+
+
+def test_validation_error_names_ordinal_and_spk(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _bad(rows):
+        out = []
+        for r in rows:
+            row = {"id": r["id"], "__source_pk__": r["__source_pk__"]}
+            if r["id"] == "B":
+                del row["id"]
+            out.append(row)
+        return out
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True)],
+        rows=[{"id": "A"}, {"id": "B"}],
+        map_fn=_bad,
+    )
+    with pytest.raises(RunLogError, match=r"ordinal 1.*source_pk 'B'"):
+        tableset.load_all()
+
+
+def test_emit_variant_map_fn(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _emitting(rows, emit):
+        emit("GG_TEST_EMIT", "INFO", "saw rows", {"n": len(rows)})
+        return [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(tableset, map_fn=_emitting)
+    tableset.load_all()
+    raw = pipe.log.path.read_text(encoding="utf-8")
+    assert "GG_TEST_EMIT" in raw
+
+
+def test_noop_run_writes_no_batches(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset)
+    tableset.load_all()
+    assert _batches(tableset) == [("ingest",), ("transform",)]
+    tableset.load_all()
+    assert _batches(tableset) == [("ingest",), ("transform",)]
+    assert tableset.is_consumable() is True
+
+
+def test_code_change_without_ingest_updates_and_receipts(tmp_path):
+    pipe, factory, _, clock = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _v1(rows):
+        return [{"id": r["id"], "note": "old", "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("note", "str")],
+        map_fn=_v1,
+    )
+    tableset.load_all()
+
+    pipe2 = Pipeline(
+        tmp_path / "data",
+        run_label="tables2",
+        release_adapter_factory=factory,
+        clock=clock,
+    )
+    tableset2 = pipe2.register_tableset("ts", db_id="ts-db")
+
+    def _v2(rows):
+        return [{"id": r["id"], "note": "new", "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(
+        tableset2,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("note", "str")],
+        map_fn=_v2,
+    )
+    tableset2.load_all()
+    assert _batches(tableset2).count(("transform",)) == 2
+    with tableset2.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT note FROM items").fetchall() == [("new",)]
+        finally:
+            conn.close()
+    assert tableset2.is_consumable() is True
+
+
+def test_managed_write_validation_and_receipt(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("obs", db_id="obs-db")
+    tableset.register_table(
+        "counts",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("n", "int", nullable=False),
+        ],
+    )
+    with tableset.write_connection() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS counts (id TEXT PRIMARY KEY, n INTEGER)")
+        conn.execute("INSERT INTO counts VALUES ('A', NULL)")
+    with pytest.raises(ValueError, match="NULL"):
+        tableset.record_managed_write("counts", inserted=1)
+    assert tableset.is_consumable() is False
+
+
+def test_unregistered_managed_table_skips_validation(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("obs", db_id="obs-db")
+    with tableset.write_connection() as conn:
+        conn.execute("CREATE TABLE ad_hoc (x TEXT)")
+        conn.execute("INSERT INTO ad_hoc VALUES ('1')")
+    receipt = tableset.record_managed_write("ad_hoc", inserted=1)
+    assert receipt.kind == "transform" and receipt.batch_id is not None
+    assert tableset.is_consumable() is True
+
+
+def test_unrecorded_managed_write_breaks_predicate(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("obs", db_id="obs-db")
+    with tableset.write_connection() as conn:
+        conn.execute("CREATE TABLE ad_hoc (x TEXT)")
+    assert tableset.is_consumable() is False
+
+
+def test_view_recreated_around_builds(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset)
+    tableset.register_view("v_items", "SELECT id FROM items")
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT * FROM v_items").fetchall() == [("A",)]
+        finally:
+            conn.close()
+
+
+def test_slice2_schema_types_rejected(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    with pytest.raises(ValueError, match="Slice 2"):
+        tableset.register_table("d", schema=[FieldSpec("ts", "datetime")])
+    with pytest.raises(ValueError, match="Slice 2"):
+        tableset.register_table("j", schema=[FieldSpec("doc", "json")])
+    with pytest.raises(ValueError, match="Slice 2"):
+        tableset.register_table("f", schema=[FieldSpec("ref", "str", fk=("items", "id"))])
+    with pytest.raises(ValueError, match="empty schema"):
+        tableset.register_table("e", schema=[])
+
+
+def test_duplicate_registrations_fail(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    with pytest.raises(ValueError, match="already registered"):
+        pipe.register_tableset("ts", db_id="other-db")
+    _wired_table(tableset)
+    with pytest.raises(ValueError, match="already has table"):
+        tableset.register_table("items", schema=list(ID_SPEC))
+    with pytest.raises(ValueError, match="already registered"):
+        pipe.register_media_archive("a")
+        pipe.register_media_archive("a")
+
+
+def test_source_contract_validation(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table("items", schema=list(ID_SPEC))
+    with pytest.raises(ValueError, match="version"):
+        table.register_data_source(
+            version="",
+            source=DictSource([]),
+            pk_rule=lambda r: r["id"],
+            map_fn=lambda rs: rs,
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="merge_policy"):
+        table.register_data_source(
+            version="v1",
+            source=DictSource([]),
+            pk_rule=lambda r: r["id"],
+            map_fn=lambda rs: rs,
+            merge_policy="sometimes",
+            frozen=False,
+        )
+    src = table.register_data_source(
+        version="v1",
+        source=DictSource([]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rs: rs,
+        frozen=False,
+    )
+    with pytest.raises(ValueError, match="already has version"):
+        table.register_data_source(
+            version="v1",
+            source=DictSource([]),
+            pk_rule=lambda r: r["id"],
+            map_fn=lambda rs: rs,
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="every registered source"):
+        table.data_source_load_order()
+    table.data_source_load_order(src)
+
+
+def test_dev_routing_and_guards(tmp_path):
+    pipe, _, runner, _ = _pipe(tmp_path, dev_mode=True)
+    with pytest.raises(ValueError, match="dev_remote_id"):
+        pipe.register_cloud_folder(FakeProvider(runner, "r"), local_dir="gdrive", remote_id="r")
+    with pytest.raises(ValueError, match="differ"):
+        pipe.register_cloud_folder(
+            FakeProvider(runner, "r"), local_dir="gdrive", remote_id="r", dev_remote_id="r"
+        )
+    folder = pipe.register_cloud_folder(
+        FakeProvider(runner, "r"), local_dir="gdrive", remote_id="prod", dev_remote_id="dev"
+    )
+    assert folder.local_dir.name == "gdrive-dev"
+    assert folder.remote_id == "dev"
+    folder.pull()
+    assert ("from", "dev", str(folder.local_dir)) in runner.calls
+
+
+def test_local_dir_cannot_address_db(tmp_path):
+    pipe, _, runner, _ = _pipe(tmp_path)
+    with pytest.raises(ValueError, match=r"db/"):
+        pipe.register_cloud_folder(FakeProvider(runner, "r"), local_dir="db", remote_id="r")
+    with pytest.raises(ValueError, match=r"escapes|relative"):
+        pipe.register_cloud_folder(FakeProvider(runner, "r"), local_dir="../out", remote_id="r")
+
+
+def test_publish_guard_and_order_validation(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset)
+    with pytest.raises(ValueError, match="not consumable"):
+        pipe.publish_outputs()
+    with pytest.raises(ValueError, match="unknown tableset"):
+        pipe.set_tableset_order("nope")
+    tableset.load_all()
+    pipe.publish_outputs()
+
+
+def test_publish_tableset_needs_repo_and_token(tmp_path):
+    pipe = Pipeline(tmp_path / "data", run_label="pub")
+    with pytest.raises(ValueError, match="github_repo"):
+        pipe.register_tableset("ts", db_id="ts-pub", publish_to_github=True)
+
+
+def test_db_id_charset_enforced(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    with pytest.raises(ValueError, match="db_id"):
+        pipe.register_tableset("ts", db_id="Bad_Id")
+
+
+def test_media_ref_allocates_pending_index_rows(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _map(rows):
+        return [
+            {"id": r["id"], "photo": r.get("photo"), "__source_pk__": r["__source_pk__"]}
+            for r in rows
+        ]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("photo", "media_ref")],
+        rows=[{"id": "A", "photo": "plot.jpg"}, {"id": "B", "photo": " "}],
+        map_fn=_map,
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            photos = dict(conn.execute("SELECT id, photo FROM items").fetchall())
+            assert isinstance(photos["A"], int)
+            assert photos["B"] is None
+            index = conn.execute("SELECT name, status FROM media_index").fetchall()
+            assert index == [("plot.jpg", "pending")]
+        finally:
+            conn.close()
+
+
+def test_decoder_expands_non_record_members(tmp_path):
+    from eco_pipeline.rawstore import RawLoad, RawStore
+    from tests.fakes import ManualClock
+
+    class _StrSource(DictSource):
+        def __init__(self, items):
+            super().__init__([], stream=False)
+            self._items = items
+
+        def load_records(self):
+            yield from self._items
+
+    conn = sqlite3.connect(":memory:")
+    store = RawStore(conn, clock=ManualClock())
+    report = store.load(
+        [
+            RawLoad(
+                table="t",
+                version="v1",
+                source=_StrSource(['{"id": "A"}']),
+                pk_rule=lambda r: r["id"],
+                member="m.jsonl",
+                decoder=lambda s: [json.loads(s)],
+            )
+        ]
+    )
+    assert report.inserted == 1

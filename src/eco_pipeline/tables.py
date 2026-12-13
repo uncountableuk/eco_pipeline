@@ -1,41 +1,407 @@
-"""TableSet / Table / DataSource lifecycle (Phase 3 target).
+"""TableSet / Table / DataSource lifecycle (Phase 3).
 
-Concrete entry points subclass the ``interfaces`` contracts; every method
-raises until Phase 3 lands.
+One database, one lifecycle: a ``TableSet`` owns its tables, runs
+fetch → load → transform in one atomic transaction plus one publish,
+and offers the managed-write escape hatch with mandatory receipts.
 """
 
 from __future__ import annotations
 
+import json
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import Any
 
+from eco_pipeline import orchestrator
 from eco_pipeline.interfaces import (
+    BatchReport,
     DataSource as _DataSource,
+    FieldSpec,
+    FileSource,
+    MergePolicy,
+    OnError,
     Table as _Table,
     TableSet as _TableSet,
 )
+from eco_pipeline.rawstore import RawLoad, RawStore, ensure_schema
 
-_STUB = "eco#8 Phase 3: tables implementation"
+_VALID_MERGE = ("first_version_wins", "latest_version_wins", "append_only")
+_VALID_ON_ERROR = ("fail", "quarantine")
+
+
+@dataclass
+class _BoundSource:
+    version: str
+    source: FileSource
+    pk_rule: Callable[[Mapping[str, Any]], str]
+    map_fn: Callable[..., list[dict[str, Any]]]
+    member: str = ""
+    merge_policy: MergePolicy = "first_version_wins"
+    on_error: OnError = "fail"
+    hash_exclude: Sequence[str] = field(default_factory=tuple)
+    decoder: Callable | None = None
+    frozen: bool = False
 
 
 class TableSet(_TableSet):
     """One database, one lifecycle (concrete)."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError(_STUB)
+    def __init__(
+        self,
+        name: str,
+        db_id: str,
+        handle,
+        *,
+        clock,
+        log,
+        code_commit: str | None = None,
+        media_archive=None,
+    ) -> None:
+        self._name = name
+        self._db_id = db_id
+        self._handle = handle
+        self._clock = clock
+        self._log = log
+        self._code_commit = code_commit
+        self._media_archive = media_archive
+        self._tables: dict[str, Table] = {}
+        self._views: dict[str, str] = {}
+
+    @property
+    def name(self) -> str:
+        """Tableset name (registration handle)."""
+        return self._name
+
+    def register_table(self, name: str, schema: list[FieldSpec]) -> Table:
+        """Register a standard table; duplicates and Slice-2 types fail."""
+        if name in self._tables:
+            raise ValueError(f"tableset {self._name!r} already has table {name!r}")
+        orchestrator.check_spec_supported(name, schema)
+        table = Table(name, list(schema), self)
+        self._tables[name] = table
+        return table
+
+    def register_view(self, name: str, sql: str) -> None:
+        """Declare a SQL view, recreated around every table build."""
+        if name in self._views:
+            raise ValueError(f"tableset {self._name!r} already has view {name!r}")
+        if not sql or not isinstance(sql, str):
+            raise ValueError(f"tableset {self._name!r} view {name!r} needs SQL text")
+        self._views[name] = sql
+
+    def open_db(self) -> AbstractContextManager:
+        """Sanctioned read path: the factory handle's ``read_path``."""
+        return self._handle.read_path()
+
+    def write_connection(self) -> AbstractContextManager:
+        """Managed-write escape hatch: raw connection, receipted writes."""
+        return self._WriteConnection(self)
+
+    class _WriteConnection(AbstractContextManager):
+        def __init__(self, tableset: TableSet) -> None:
+            self._tableset = tableset
+            self._stack = None
+            self._conn = None
+
+        def __enter__(self) -> sqlite3.Connection:
+            self._stack = self._tableset._handle.write_path()
+            path = self._stack.__enter__()
+            self._conn = sqlite3.connect(str(path))
+            self._conn.execute("PRAGMA foreign_keys = ON")
+            ensure_schema(self._conn)
+            return self._conn
+
+        def __exit__(self, *exc: Any) -> None:
+            assert self._conn is not None and self._stack is not None
+            try:
+                if exc[0] is None:
+                    self._conn.commit()
+                else:
+                    self._conn.rollback()
+            finally:
+                self._conn.close()
+                self._stack.__exit__(*exc)
+
+    def _validate_managed(self, conn: sqlite3.Connection, table_id: str) -> None:
+        table = self._tables.get(table_id)
+        if table is None:
+            return
+        names = [f.name for f in table.spec]
+        rows = conn.execute(
+            f'SELECT {", ".join(f"""\"{n}\"""" for n in names)} FROM "{table_id}"'
+        ).fetchall()
+        seen: set[tuple] = set()
+        pk_fields = [f.name for f in table.spec if f.pk]
+        for row in rows:
+            record = dict(zip(names, row, strict=True))
+            for f in table.spec:
+                if record[f.name] is None and (f.pk or not f.nullable):
+                    raise ValueError(f"managed write to {table_id!r}: NULL in {f.name!r}")
+            if pk_fields:
+                key = tuple(record[n] for n in pk_fields)
+                if any(v is None for v in key):
+                    raise ValueError(f"managed write to {table_id!r}: NULL primary key")
+                if key in seen:
+                    raise ValueError(
+                        f"managed write to {table_id!r}: duplicate primary key {key!r}"
+                    )
+                seen.add(key)
+
+    def record_managed_write(
+        self,
+        table_id: str,
+        *,
+        inserted: int = 0,
+        updated: int = 0,
+        deleted: int = 0,
+        detail: dict | None = None,
+    ) -> BatchReport:
+        """Receipt a managed write; validates shapes where a spec is registered."""
+        for label, value in (("inserted", inserted), ("updated", updated), ("deleted", deleted)):
+            if not isinstance(value, int) or value < 0:
+                raise ValueError(f"record_managed_write: {label} must be a non-negative int")
+        with self._WriteConnection(self) as conn:
+            self._validate_managed(conn, table_id)
+            now = self._clock.utcnow().isoformat()
+            merged = {
+                "origin": "managed-api",
+                "inserted": inserted,
+                "updated": updated,
+                "deleted": deleted,
+                **(detail or {}),
+            }
+            batch_id = conn.execute(
+                "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
+                " detail_json) VALUES ('transform', 1, ?, ?, ?, ?)",
+                (self._code_commit, now, now, json.dumps(merged)),
+            ).lastrowid
+            assert batch_id is not None
+            conn.execute(
+                "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
+                (batch_id, table_id),
+            )
+            return BatchReport(
+                batch_id=batch_id,
+                kind="transform",
+                tables_affected=[table_id],
+                inserted=inserted,
+                updated=updated,
+            )
+
+    def _run_tables(self, tables: list[Table]) -> None:
+        with self._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                ensure_schema(conn)
+                self._check_registration(conn, tables)
+                store = RawStore(conn, clock=self._clock, log=self._log)
+                for table in tables:
+                    rawloads = [
+                        RawLoad(
+                            table=table.name,
+                            version=src.version,
+                            source=src.source,
+                            pk_rule=src.pk_rule,
+                            member=src.member,
+                            merge_policy=src.merge_policy,
+                            on_error=src.on_error,
+                            hash_exclude=src.hash_exclude,
+                            frozen=src.frozen,
+                        )
+                        for src in table.ordered_sources()
+                    ]
+                    report = store.load(rawloads, _commit=False)
+                    for name in self._views:
+                        conn.execute(f'DROP VIEW IF EXISTS "{name}"')
+                    transform_report = orchestrator.run_table_transform(
+                        conn,
+                        table_id=table.name,
+                        spec=table.spec,
+                        plans=[(src.version, src.map_fn) for src in table.ordered_sources()],
+                        clock_now=self._clock.utcnow().isoformat(),
+                        log=self._log,
+                        ingest_batch_id=report.batch_id,
+                        code_commit=self._code_commit,
+                    )
+                    assert transform_report is not None
+                    for view_name, sql in self._views.items():
+                        conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
+                        conn.execute(f'CREATE VIEW "{view_name}" AS {sql}')
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _check_registration(self, conn: sqlite3.Connection, tables: list[Table]) -> None:
+        known = {table.name: {src.version for src in table.ordered_sources()} for table in tables}
+        for table_id, version_id in conn.execute("SELECT table_id, version_id FROM versions"):
+            if table_id in known and version_id not in known[table_id]:
+                raise ValueError(
+                    f"version {version_id!r} staged for table {table_id!r} but missing"
+                    " from registration (append-only history: omitting a registered"
+                    " version is never silent)"
+                )
+
+    def load_all(self) -> None:
+        """Fetch → load → transform every table, one txn, one publish."""
+        with self._log.span("load", tableset=self._name):
+            self._run_tables(list(self._tables.values()))
+
+    def is_consumable(self) -> bool:
+        """Consume-ready iff every known table's newest ok transform ≥ newest ingest.
+
+        Known tables = registered tables plus any table with receipts
+        (managed writes land without registration). Empty knowledge is
+        never consumable: there is nothing to consume, so publishing
+        must refuse loudly.
+        """
+        from eco_pipeline.rawstore import consumable
+
+        with self._handle.read_path() as db_path:
+            if not db_path.exists():
+                return False
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                receipted = {
+                    r[0] for r in conn.execute("SELECT DISTINCT table_id FROM batch_tables")
+                }
+                known = set(self._tables) | receipted
+                return bool(known) and all(consumable(conn, name) for name in known)
+            finally:
+                conn.close()
+
+    def publish(self) -> None:
+        """Explicit publish (production handles publish via ``write_path``)."""
+
+    @property
+    def media(self):
+        """Read side for this DB: ``serve`` / ``retry`` (serve lands Slice 3)."""
+        from eco_pipeline.media import MediaService
+
+        return MediaService(self)
+
+    def freeze_collapse(self, version: str, allow_partial: bool = False) -> BatchReport:
+        """Freeze ceremony (Slice 4)."""
+        raise NotImplementedError("eco#8 Phase 6: freeze_collapse")
+
+    def unfreeze(self, version: str, *, reason: str) -> None:
+        """Audited re-open (Slice 4)."""
+        raise NotImplementedError("eco#8 Phase 6: unfreeze")
+
+    def delete_today_package(self, version: str) -> bool:
+        """Delete today's dated pull (Slice 4)."""
+        raise NotImplementedError("eco#8 Phase 6: delete_today_package")
 
 
 class Table(_Table):
     """Versioned sources, explicit order, free-form mapping (concrete)."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError(_STUB)
+    def __init__(self, name: str, spec: list[FieldSpec], tableset: TableSet) -> None:
+        self._name = name
+        self._spec = spec
+        self._tableset = tableset
+        self._sources: list[_BoundSource] = []
+        self._order: list[_BoundSource] | None = None
+
+    @property
+    def name(self) -> str:
+        """Table name."""
+        return self._name
+
+    @property
+    def spec(self) -> list[FieldSpec]:
+        """Registered field list."""
+        return self._spec
+
+    def register_data_source(
+        self,
+        *,
+        version: str,
+        source: FileSource,
+        pk_rule: Callable,
+        map_fn: Callable,
+        merge_policy: MergePolicy = "first_version_wins",
+        on_error: OnError = "fail",
+        hash_exclude: Sequence[str] = (),
+        decoder: Callable | None = None,
+        frozen: bool,
+    ) -> DataSource:
+        """Bind one version: validated, no silent defaults."""
+        if not version or not isinstance(version, str):
+            raise ValueError("register_data_source needs a non-empty version string")
+        if not isinstance(source, FileSource):
+            raise ValueError("register_data_source needs a FileSource")
+        if not callable(pk_rule):
+            raise ValueError("register_data_source needs a callable pk_rule")
+        if not callable(map_fn):
+            raise ValueError("register_data_source needs a callable map_fn")
+        if merge_policy not in _VALID_MERGE:
+            raise ValueError(f"unknown merge_policy {merge_policy!r}")
+        if on_error not in _VALID_ON_ERROR:
+            raise ValueError(f"unknown on_error {on_error!r}")
+        if any(s.version == version for s in self._sources):
+            raise ValueError(f"table {self._name!r} already has version {version!r}")
+        bound = _BoundSource(
+            version=version,
+            source=source,
+            pk_rule=pk_rule,
+            map_fn=map_fn,
+            merge_policy=merge_policy,
+            on_error=on_error,
+            hash_exclude=tuple(hash_exclude),
+            decoder=decoder,
+            frozen=bool(frozen),
+        )
+        self._sources.append(bound)
+        self._order = None
+        return DataSource(bound, self)
+
+    def data_source_load_order(self, *sources: _DataSource) -> None:
+        """Pin the load order: exactly the registered set, no silent subsets."""
+        ordered = [s._bound for s in sources]
+        if {id(b) for b in ordered} != {id(b) for b in self._sources} or len(ordered) != len(
+            self._sources
+        ):
+            raise ValueError(
+                f"table {self._name!r} load order must list every registered source exactly once"
+            )
+        self._order = ordered
+
+    def ordered_sources(self) -> list[_BoundSource]:
+        """Registration order unless ``data_source_load_order`` says otherwise."""
+        return list(self._order) if self._order is not None else list(self._sources)
+
+    def load_all_data_sources(self) -> None:
+        """Ordered replay of this table alone (granular, no auto-sync)."""
+        with self._tableset._log.span("load", tableset=self._tableset.name, table=self._name):
+            self._tableset._run_tables([self])
 
 
 class DataSource(_DataSource):
     """One source's binding against one table version (concrete)."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError(_STUB)
+    def __init__(self, bound: _BoundSource, table: Table) -> None:
+        self._bound = bound
+        self._table = table
+
+    @property
+    def version(self) -> str:
+        """Registered version string."""
+        return self._bound.version
+
+    def is_frozen(self) -> bool:
+        """Registration frozen flag (freeze ceremony flips it)."""
+        return self._bound.frozen
+
+    @property
+    def source(self) -> FileSource:
+        """The bound file source (``load_records`` directly callable)."""
+        return self._bound.source
 
 
 __all__ = ["DataSource", "Table", "TableSet"]

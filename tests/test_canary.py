@@ -112,6 +112,11 @@ def test_canary_end_to_end(tmp_path):
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "surveys" in names
         assert conn.execute("SELECT survey_id, note FROM surveys").fetchall() == [("A", "meadow")]
+        (photo,) = conn.execute("SELECT photo FROM surveys").fetchone()
+        assert isinstance(photo, int)
+        assert conn.execute("SELECT name, status FROM media_index").fetchall() == [
+            ("plot.jpg", "pending")
+        ]
         conn.close()
 
     pipe.publish_outputs()

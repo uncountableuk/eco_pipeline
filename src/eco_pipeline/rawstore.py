@@ -38,6 +38,7 @@ class RawLoad:
     merge_policy: MergePolicy = "first_version_wins"
     on_error: OnError = "fail"
     hash_exclude: Sequence[str] = field(default_factory=tuple)
+    decoder: Callable[[Any], list[dict[str, Any]]] | None = None
     frozen: bool = False
 
 
@@ -126,7 +127,7 @@ def consumable(conn: sqlite3.Connection, table_id: str) -> bool:
     return ingest_max is None or transform_max >= ingest_max
 
 
-class _SystemClock:
+class SystemClock:
     """Production clock: tz-aware UTC, never naive."""
 
     def utcnow(self) -> datetime:
@@ -147,11 +148,18 @@ class RawStore:
 
     def __init__(self, conn: sqlite3.Connection, *, clock=None, log=None) -> None:
         self._conn = conn
-        self._clock = clock or _SystemClock()
+        self._clock = clock or SystemClock()
         self._log = log
 
-    def load(self, sources: Sequence[RawLoad], batch_detail: dict | None = None) -> BatchReport:
-        """Stream + decode rows per the normative load rule (one txn)."""
+    def load(
+        self, sources: Sequence[RawLoad], batch_detail: dict | None = None, _commit: bool = True
+    ) -> BatchReport:
+        """Stream + decode rows per the normative load rule.
+
+        One transaction: with ``_commit`` (standalone use) this call commits
+        or rolls back; with ``_commit=False`` the caller owns the outer
+        transaction (tableset handoff: ingest + transform commit together).
+        """
         conn = self._conn
         ensure_schema(conn)
         conn.execute("PRAGMA foreign_keys = ON")
@@ -163,16 +171,15 @@ class RawStore:
 
         inserted = updated = skipped_ballast = skipped_identical = 0
         rejected_frozen = quarantined = 0
-        flipped = False
         overwrote: list[dict] = []
         quarantined_rows: list[dict] = []
         tables: list[str] = []
+        active: set[str] = set()
         try:
             for src in sources:
                 if src.table not in tables:
                     tables.append(src.table)
                 counts = self._load_source(src, batch_id)
-                flipped = flipped or counts["flipped"]
                 inserted += counts["inserted"]
                 updated += counts["updated"]
                 skipped_ballast += counts["skipped_ballast"]
@@ -181,12 +188,14 @@ class RawStore:
                 quarantined += counts["quarantined"]
                 overwrote.extend(counts["overwrote"])
                 quarantined_rows.extend(counts["quarantined_rows"])
-            mutating = inserted > 0 or updated > 0 or quarantined > 0 or flipped
+                if counts["inserted"] or counts["updated"] or counts["quarantined"]:
+                    active.add(src.table)
+            mutating = inserted > 0 or updated > 0 or quarantined > 0
             if not mutating:
-                conn.rollback()
+                conn.execute("DELETE FROM batches WHERE batch_id = ?", (batch_id,))
                 batch_id = None
             else:
-                for table in tables:
+                for table in sorted(active):
                     conn.execute(
                         "INSERT OR IGNORE INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
                         (batch_id, table),
@@ -202,9 +211,11 @@ class RawStore:
                     "UPDATE batches SET finished_at = ?, detail_json = ? WHERE batch_id = ?",
                     (self._clock.utcnow().isoformat(), json.dumps(detail), batch_id),
                 )
+            if _commit:
                 conn.commit()
         except Exception:
-            conn.rollback()
+            if _commit:
+                conn.rollback()
             raise
 
         if self._log is not None and quarantined:
@@ -280,7 +291,6 @@ class RawStore:
             "skipped_identical": 0,
             "rejected_frozen": 0,
             "quarantined": 0,
-            "flipped": False,
             "overwrote": [],
             "quarantined_rows": [],
         }
@@ -298,12 +308,19 @@ class RawStore:
                 )
                 pending.clear()
 
-        for record in src.source.load_records():
+        stream = src.source.load_records()
+        if src.decoder is not None:
+            decoded: list[dict] = []
+            for item in stream:
+                if isinstance(item, Mapping):
+                    decoded.append(dict(item))
+                else:
+                    decoded.extend(src.decoder(item))
+            stream = iter(decoded)
+
+        for record in stream:
             ordinal += 1
-            try:
-                spk = src.pk_rule(record)
-            except Exception:
-                raise
+            spk = src.pk_rule(record)  # rule exceptions propagate unwrapped (loud)
             if not isinstance(spk, str) or not spk.strip():
                 if src.on_error == "quarantine":
                     payload = canonical_json(dict(record))
@@ -419,7 +436,6 @@ class RawStore:
                 " AND version_id = ?",
                 (now, src.table, src.version),
             )
-            counts["flipped"] = True
         return counts
 
 
@@ -427,6 +443,7 @@ __all__ = [
     "INGEST_BATCH_ROWS",
     "RawLoad",
     "RawStore",
+    "SystemClock",
     "canonical_json",
     "consumable",
     "ensure_schema",

@@ -1,22 +1,351 @@
-"""Transform orchestrator internals (Phase 3 target).
+"""Transform orchestrator (Phase 3).
 
-Executes client-declared mappings inside the tableset's transaction.
-Harness stub: raises until Phase 3 lands.
+Executes client-declared mappings inside the tableset's transaction:
+read staged ``raw`` per version → ``map_fn`` (free-form: 1:1, filters,
+fan-outs, aggregations) → media-name resolution → schema validation →
+full-table replace. Registration arrives via ``tableset.register_table`` /
+``table.register_data_source``. Scoped runs and ``<table>__new`` migration
+arrive in Slice 2 — full-table runs only here.
 """
 
 from __future__ import annotations
 
-_STUB = "eco#8 Phase 3: orchestrator implementation"
+import inspect
+import json
+import math
+import re
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime
+from typing import Any
+
+from eco_pipeline.interfaces import BatchReport, FieldSpec
+
+SUPPORTED_TYPES = ("int", "float", "str", "bool", "date", "media_ref")
+
+_TYPE_SQL = {
+    "int": "INTEGER",
+    "float": "REAL",
+    "str": "TEXT",
+    "bool": "INTEGER",
+    "date": "TEXT",
+    "media_ref": "INTEGER",
+}
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-def run_transform(*args, **kwargs):
-    """Full-table or scoped transform of staged raw into standard tables."""
-    raise NotImplementedError(_STUB)
+def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
+    """Fail loudly on Slice-2 types (``datetime``/``json``/``fk``)."""
+    if not spec:
+        raise ValueError(f"table {table_id!r} registered an empty schema")
+    seen: set[str] = set()
+    for field in spec:
+        if not field.name or not isinstance(field.name, str):
+            raise ValueError(f"table {table_id!r} has a field with an empty name")
+        if field.name in seen:
+            raise ValueError(f"table {table_id!r} duplicates field {field.name!r}")
+        seen.add(field.name)
+        if field.type not in SUPPORTED_TYPES:
+            raise ValueError(
+                f"table {table_id!r} field {field.name!r} uses type {field.type!r}:"
+                " Slice 2 (datetime/json/fk) is not implemented yet"
+            )
+        if field.fk is not None:
+            raise ValueError(f"table {table_id!r} field {field.name!r} declares fk: Slice 2")
 
 
-def rebuild_all(*args, **kwargs) -> None:
-    """Ordered full replay of every version through the orchestrator."""
-    raise NotImplementedError(_STUB)
+def ddl_for_table(table_id: str, spec: Sequence[FieldSpec]) -> str:
+    """Standard-table DDL: column types, nullability, PK, media FKs."""
+    columns: list[str] = []
+    for field in spec:
+        parts = [f'"{field.name}"', _TYPE_SQL[field.type]]
+        if not field.nullable or field.pk:
+            parts.append("NOT NULL")
+        if field.type == "media_ref":
+            parts.append('REFERENCES "media_index" ("media_id")')
+        elif field.fk is not None:  # pragma: no cover - rejected by check_spec_supported
+            parts.append(f'REFERENCES "{field.fk[0]}" ("{field.fk[1]}")')
+        columns.append(" ".join(parts))
+    pks = [f'"{field.name}"' for field in spec if field.pk]
+    if pks:
+        columns.append(f"PRIMARY KEY ({', '.join(pks)})")
+    return f'CREATE TABLE "{table_id}" ({", ".join(columns)})'
 
 
-__all__ = ["rebuild_all", "run_transform"]
+def _live_signature(conn: sqlite3.Connection, table_id: str) -> tuple | None:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table_id,)
+    ).fetchone()
+    if not exists:
+        return None
+    columns = {
+        row[1]: (row[2].upper(), bool(row[3]), row[5] > 0)
+        for row in conn.execute(f'PRAGMA table_info ("{table_id}")')
+    }
+    fks = {
+        (row[2], row[3], row[4]) for row in conn.execute(f'PRAGMA foreign_key_list ("{table_id}")')
+    }
+    return (columns, fks)
+
+
+def _spec_signature(table_id: str, spec: Sequence[FieldSpec]) -> tuple:
+    columns = {}
+    fks = set()
+    for field in spec:
+        columns[field.name] = (_TYPE_SQL[field.type], not field.nullable or field.pk, field.pk)
+        if field.type == "media_ref":
+            fks.add(("media_index", field.name, "media_id"))
+    return (columns, fks)
+
+
+def ensure_standard_table(
+    conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
+) -> None:
+    """Create the standard table, or fail loudly on schema drift (Slice 2)."""
+    live = _live_signature(conn, table_id)
+    if live is None:
+        conn.execute(ddl_for_table(table_id, spec))
+        return
+    if live != _spec_signature(table_id, spec):
+        raise ValueError(
+            f"table {table_id!r} schema drift: registered spec differs from the live"
+            " table (migration lands in Slice 2)"
+        )
+
+
+def _allocate_media(conn: sqlite3.Connection, name: str) -> int:
+    row = conn.execute("SELECT media_id FROM media_index WHERE name = ?", (name,)).fetchone()
+    if row is not None:
+        return int(row[0])
+    cursor = conn.execute("INSERT INTO media_index (name, status) VALUES (?, 'pending')", (name,))
+    media_id = cursor.lastrowid
+    assert media_id is not None
+    return media_id
+
+
+def _validate_value(
+    field: FieldSpec, value: Any, *, table_id: str, version: str, ordinal: int, label: str
+) -> Any:
+    where = f"table {table_id!r} version {version!r} {label}"
+    if value is None:
+        if field.pk or not field.nullable:
+            raise ValueError(f"{where}: field {field.name!r} is not nullable")
+        return None
+    kind = field.type
+    if kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{where}: field {field.name!r} wants int, got {value!r}")
+        return value
+    if kind == "float":
+        if isinstance(value, bool):
+            raise ValueError(f"{where}: field {field.name!r} wants float, got {value!r}")
+        if isinstance(value, int):
+            return float(value)
+        if not isinstance(value, float) or not math.isfinite(value):
+            raise ValueError(f"{where}: field {field.name!r} wants finite float")
+        return value
+    if kind == "str":
+        if not isinstance(value, str):
+            raise ValueError(f"{where}: field {field.name!r} wants str, got {value!r}")
+        return value
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{where}: field {field.name!r} wants bool, got {value!r}")
+        return int(value)
+    if kind == "date":
+        if isinstance(value, datetime):
+            raise ValueError(f"{where}: field {field.name!r} wants date, not datetime")
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, str) and _DATE_RE.match(value):
+            try:
+                return date.fromisoformat(value).isoformat()
+            except ValueError:
+                pass
+        raise ValueError(f"{where}: field {field.name!r} wants ISO YYYY-MM-DD date")
+    if kind == "media_ref":
+        if isinstance(value, str) and not value.strip():
+            value = None
+        if value is None:
+            if field.pk or not field.nullable:
+                raise ValueError(f"{where}: field {field.name!r} is not nullable")
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{where}: field {field.name!r} wants a filename, got {value!r}")
+        return value
+    raise ValueError(f"{where}: unsupported field type {kind!r}")
+
+
+def _fail(log, code: str, message: str) -> Any:
+    """Emit the failure code (``log.error`` raises) — the line after never runs."""
+    log.error(code, message)
+    raise AssertionError(f"unreachable: {code}")  # pragma: no cover - log.error raises
+
+
+def _call_map_fn(map_fn: Callable, rows: list[dict], emit: Callable) -> list[dict]:
+    try:
+        params = list(inspect.signature(map_fn).parameters.values())
+    except (TypeError, ValueError):
+        params = []
+    if len(params) >= 2:
+        return map_fn(rows, emit)
+    return map_fn(rows)
+
+
+def _normalise_for_compare(rows: Sequence[Mapping[str, Any]]) -> str:
+    def _norm(value: Any) -> Any:
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (date, datetime)):
+            return value.isoformat()
+        if isinstance(value, float) and value.is_integer():
+            return value
+        return value
+
+    return json.dumps(
+        [{k: _norm(v) for k, v in row.items()} for row in rows],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+def read_standard_rows(
+    conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
+) -> list[dict]:
+    """Current standard rows as spec-ordered dicts (comparison baseline)."""
+    names = [field.name for field in spec]
+    cols = ", ".join(f'"{name}"' for name in names)
+    return [
+        dict(zip(names, row, strict=True))
+        for row in conn.execute(f'SELECT {cols} FROM "{table_id}" ORDER BY rowid')
+    ]
+
+
+def run_table_transform(
+    conn: sqlite3.Connection,
+    *,
+    table_id: str,
+    spec: Sequence[FieldSpec],
+    plans: Sequence[tuple[str, Callable]],
+    clock_now: str,
+    log,
+    ingest_batch_id: int | None,
+    code_commit: str | None = None,
+) -> BatchReport:
+    """Full-table transform: map every version, validate, replace, receipt.
+
+    Writes a ``transform`` receipt when this run reconciled a newer ingest
+    (``ingest_batch_id`` covers the table) or the rows changed; pure no-ops
+    skip with ``batch_id=None``.
+    """
+    ensure_standard_table(conn, table_id, spec)
+    field_by_name = {field.name: field for field in spec}
+
+    def _emit(code: str, level: str, message: str, data: dict | None = None) -> None:
+        writer = {"INFO": log.info, "WARN": log.warn, "ERROR": log.error}[level]
+        writer(code, message, data or {})
+
+    proposed: list[dict] = []
+    for version, map_fn in plans:
+        staged = conn.execute(
+            "SELECT source_pk, payload FROM raw WHERE table_id = ? AND version_id = ?"
+            " ORDER BY raw_id",
+            (table_id, version),
+        ).fetchall()
+        inputs = [{**json.loads(payload), "__source_pk__": spk} for (spk, payload) in staged]
+        try:
+            outputs = _call_map_fn(map_fn, inputs, _emit)
+        except Exception as exc:
+            _fail(
+                log,
+                "TRANSFORM_MAPPING_MISSING",
+                f"map_fn failed for table {table_id!r} version {version!r}: {exc}",
+            )
+        if not isinstance(outputs, list):
+            _fail(
+                log,
+                "TRANSFORM_MAPPING_MISSING",
+                f"map_fn for table {table_id!r} version {version!r} must return a list",
+            )
+        for index, out in enumerate(outputs):
+            if not isinstance(out, dict):
+                _fail(
+                    log,
+                    "TRANSFORM_VALIDATION_FAILED",
+                    f"table {table_id!r} version {version!r} ordinal {index}:"
+                    " mapped row is not a dict",
+                )
+            spk = out.pop("__source_pk__", None)
+            label = f"ordinal {index}" if spk is None else f"ordinal {index} (source_pk {spk!r})"
+            unknown = [k for k in out if k not in field_by_name]
+            if unknown:
+                _fail(
+                    log,
+                    "TRANSFORM_VALIDATION_FAILED",
+                    f"table {table_id!r} version {version!r} {label}: unknown columns {unknown}",
+                )
+            row: dict[str, Any] = {}
+            for field in spec:
+                try:
+                    row[field.name] = _validate_value(
+                        field,
+                        out.get(field.name),
+                        table_id=table_id,
+                        version=version,
+                        ordinal=index,
+                        label=label,
+                    )
+                except ValueError as exc:
+                    _fail(log, "TRANSFORM_VALIDATION_FAILED", str(exc))
+            proposed.append(row)
+
+    for row in proposed:
+        for field in spec:
+            if field.type == "media_ref" and isinstance(row[field.name], str):
+                row[field.name] = _allocate_media(conn, row[field.name])
+
+    columns = ", ".join(f'"{field.name}"' for field in spec)
+    placeholders = ", ".join(["?"] * len(spec))
+    reconciled = (
+        ingest_batch_id is not None
+        and conn.execute(
+            "SELECT 1 FROM batch_tables WHERE batch_id = ? AND table_id = ?",
+            (ingest_batch_id, table_id),
+        ).fetchone()
+        is not None
+    )
+    if not reconciled and _normalise_for_compare(proposed) == _normalise_for_compare(
+        read_standard_rows(conn, table_id, spec)
+    ):
+        return BatchReport(batch_id=None, kind="transform", tables_affected=[table_id])
+
+    conn.execute(f'DELETE FROM "{table_id}"')
+    conn.executemany(
+        f'INSERT INTO "{table_id}" ({columns}) VALUES ({placeholders})',
+        [[row[field.name] for field in spec] for row in proposed],
+    )
+    batch_id = conn.execute(
+        "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
+        " detail_json) VALUES ('transform', 1, ?, ?, ?, ?)",
+        (code_commit, clock_now, clock_now, json.dumps({"reconciled_ingest": reconciled})),
+    ).lastrowid
+    assert batch_id is not None
+    conn.execute(
+        "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)", (batch_id, table_id)
+    )
+    return BatchReport(
+        batch_id=batch_id, kind="transform", tables_affected=[table_id], inserted=len(proposed)
+    )
+
+
+__all__ = [
+    "SUPPORTED_TYPES",
+    "check_spec_supported",
+    "ddl_for_table",
+    "ensure_standard_table",
+    "read_standard_rows",
+    "run_table_transform",
+]
