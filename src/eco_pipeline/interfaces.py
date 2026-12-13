@@ -1,21 +1,26 @@
-"""Canonical interface surface (engine) — contracts only, no logic.
+"""Canonical interface surface (engine) — contracts + file-source mechanics.
 
 Encodes ``doc/elt/interfaces.md``. Value objects, protocols and ABCs are
-real; concrete entry points (``Pipeline``, ``TableSet``, ``Table``,
-``DataSource``, ``MediaArchive``, ``CloudFolder``, ``RunLog``) declare the
-full public signatures here and raise until their implementation phases
-land. Runtime logic lives beside each entry point (``runlog.py``,
-``rawstore.py``, ``tables.py``, ``pipeline.py``, ``media.py``,
-``folders.py``); this module is the importable vocabulary they share.
+the contract; the ``FileSource`` family also carries its small stdlib IO
+(CSV/JSON decoding, fetch rules) beside the class definitions, since
+clients construct these directly and the logic is inseparable from the
+shape. Entry-point orchestration (``Pipeline``, ``TableSet`` …) declares
+the full public signatures here and raises until its phase lands; runtime
+logic lives beside each entry point (``runlog.py``, ``rawstore.py``,
+``tables.py``, ``pipeline.py``, ``media.py``, ``folders.py``).
 """
 
 from __future__ import annotations
 
+import csv
+import io
+import json
+import zipfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -86,23 +91,75 @@ class MediaResult:
     blob_hash: str | None = None
 
 
-class EmitsRunLog(ABC):  # noqa: B024 - interface class; _emit binds in Phase 1
-    """Structured logging bound to the run's ``RunLog``."""
+class EmitsRunLog(ABC):  # noqa: B024 - interface class; most subclasses never emit
+    """Structured logging bound to the run's ``RunLog``.
+
+    Sources bind at run start (the tableset binds every registered source
+    before loading); unbound emits fail loudly instead of vanishing.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+        self._run_log: Any = None
+
+    def bind_log(self, log: Any) -> Any:
+        """Bind the run's log; returns self for chaining."""
+        self._run_log = log
+        return self
 
     def _emit(self, code: str, level: str, message: str, data: dict | None = None) -> None:
-        raise NotImplementedError("eco#8 Phase 1: RunLog binding")
+        if self._run_log is None:
+            raise RuntimeError("RunLog not bound; the pipeline binds sources at run start")
+        writer = {
+            "INFO": self._run_log.info,
+            "WARN": self._run_log.warn,
+            "ERROR": self._run_log.error,
+        }[level]
+        writer(code, message, data or {})
 
 
 class FileSource(EmitsRunLog, ABC):
     """Anything a table can ingest: streams records, batches writes."""
 
     def __init__(self, folder: CloudFolder | None, *args: Any, **kwargs: Any) -> None:
+        super().__init__()
         self.folder = folder
+
+    def _base_dir(self) -> Path:
+        """Resolve paths against the registered folder (cwd when unbound)."""
+        if self.folder is None:
+            return Path(".")
+        return Path(self.folder.local_dir)
 
     @abstractmethod
     def load_records(self) -> Iterable[dict[str, Any]]:
         """Yield canonical raw payload dicts (generators welcome)."""
         raise NotImplementedError("eco#8 Phase 2+: source decoding")
+
+
+def _read_csv_rows(path: Path) -> Iterable[dict[str, Any]]:
+    """String-verbatim CSV decode (``utf-8-sig``; missing cells read as ``""``)."""
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            yield {key: ("" if value is None else value) for key, value in row.items()}
+
+
+def _read_json_rows(path: Path) -> list[dict[str, Any]]:
+    """JSON array, falling back to NDJSON (one object per line)."""
+    text = path.read_text(encoding="utf-8-sig")
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list) or any(not isinstance(item, Mapping) for item in parsed):
+        raise ValueError(f"{path}: expected a JSON list of objects")
+    return [dict(item) for item in parsed]
+
+
+def _utc_today() -> str:
+    return datetime.now(UTC).date().isoformat()
 
 
 class LiveFileSource(FileSource):
@@ -112,7 +169,27 @@ class LiveFileSource(FileSource):
 
     def ensure_fresh(self, dest_dir: Path) -> Path:
         """Apply the fetch rule; never=as-is, always=fetch, daily=reuse."""
-        raise NotImplementedError("eco#8 Phase 6: fetch rules")
+        if self.fetch_rule == "never":
+            return self._local_path(Path(dest_dir))
+        if self.fetch_rule == "always":
+            return self.fetch_new(self._dated_path(Path(dest_dir)))
+        if self.fetch_rule == "one_per_day":
+            dated = self._dated_path(Path(dest_dir))
+            if dated.exists():
+                self._emit(
+                    "FETCH_REUSED_TODAY", "INFO", f"reusing {dated.name}", {"path": str(dated)}
+                )
+                return dated
+            return self.fetch_new(dated)
+        raise ValueError(f"unknown fetch_rule {self.fetch_rule!r}")
+
+    def _local_path(self, dest_dir: Path) -> Path:
+        """Static path for ``never`` (transport-specific)."""
+        raise NotImplementedError("transport must define _local_path")
+
+    def _dated_path(self, dest_dir: Path) -> Path:
+        """Dated pull path for ``always``/``one_per_day`` (transport-specific)."""
+        raise NotImplementedError("transport must define _dated_path")
 
     @abstractmethod
     def fetch_new(self, dest_path: Path) -> Path:
@@ -140,8 +217,38 @@ class ZippedCSV(LiveFileSource):
         self.fetch_rule = fetch_rule  # type: ignore[assignment]
         self.csv_file = csv_file
 
+    def _local_path(self, dest_dir: Path) -> Path:
+        if not self.zip_file:
+            raise ValueError("static ZippedCSV needs zip_file (live uses zip_dir)")
+        return self._base_dir() / self.zip_file
+
+    def _dated_path(self, dest_dir: Path) -> Path:
+        return Path(dest_dir) / f"{_utc_today()}.zip"
+
+    def fetch_new(self, dest_path: Path) -> Path:
+        """Pull via the client's ``LiveSourceAdapter`` into the dated path."""
+        if self.zip_api_src is None:
+            raise ValueError("live ZippedCSV needs zip_api_src (or fetch_rule='never')")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        return self.zip_api_src.get_zip(dest_path)
+
     def load_records(self) -> Iterable[dict[str, Any]]:
-        raise NotImplementedError("eco#8 Phase 2: zip decoding")
+        """Resolve the zip (fetching when live), then stream the CSV member."""
+        if not self.csv_file:
+            raise ValueError("ZippedCSV needs csv_file (inner member)")
+        if self.zip_dir is not None:
+            zip_path = self.ensure_fresh(self._base_dir() / self.zip_dir)
+        else:
+            zip_path = self._local_path(self._base_dir())
+        try:
+            with zipfile.ZipFile(zip_path) as archive, archive.open(self.csv_file) as member:
+                text = member.read().decode("utf-8-sig")
+        except KeyError:
+            raise ValueError(f"{zip_path}: member {self.csv_file!r} not in zip") from None
+        except FileNotFoundError:
+            raise ValueError(f"zip not found: {zip_path}") from None
+        for row in csv.DictReader(io.StringIO(text)):
+            yield {key: ("" if value is None else value) for key, value in row.items()}
 
 
 class CSVFile(FileSource):
@@ -152,7 +259,8 @@ class CSVFile(FileSource):
         self.path = path
 
     def load_records(self) -> Iterable[dict[str, Any]]:
-        raise NotImplementedError("eco#8 Phase 2: csv decoding")
+        """Stream the file's CSV rows (string-verbatim)."""
+        yield from _read_csv_rows(self._base_dir() / self.path)
 
 
 class JSONFile(FileSource):
@@ -163,7 +271,8 @@ class JSONFile(FileSource):
         self.path = path
 
     def load_records(self) -> Iterable[dict[str, Any]]:
-        raise NotImplementedError("eco#8 Phase 2: json decoding")
+        """Stream the file's JSON rows (array or NDJSON)."""
+        yield from _read_json_rows(self._base_dir() / self.path)
 
 
 class LiveSourceAdapter(Protocol):

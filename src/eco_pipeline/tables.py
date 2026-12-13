@@ -199,6 +199,9 @@ class TableSet(_TableSet):
                 self._check_registration(conn, tables)
                 store = RawStore(conn, clock=self._clock, log=self._log)
                 for table in tables:
+                    for bound in table.ordered_sources():
+                        bound.source.bind_log(self._log)
+                for table in tables:
                     rawloads = [
                         RawLoad(
                             table=table.name,

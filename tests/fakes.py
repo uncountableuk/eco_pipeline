@@ -137,6 +137,7 @@ class FakeProvider(CloudProvider):
     """CloudProvider double delegating to a FakeSyncRunner (no subprocess)."""
 
     def __init__(self, runner: FakeSyncRunner, remote_id: str) -> None:
+        super().__init__()
         self.runner = runner
         self.remote_id = remote_id
 
