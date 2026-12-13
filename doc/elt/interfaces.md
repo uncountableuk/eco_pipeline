@@ -124,7 +124,8 @@ class CloudProvider(EmitsRunLog, ABC):
     """Single-level ABC: two abstract transport methods + shared guards. S3/Dropbox
     specialisms inherit; no deeper hierarchy until a second provider exists."""
     @abstractmethod
-    def sync(self, local_dir: Path, remote_id: str, direction: SyncDirection) -> None: ...
+    def sync(self, local_dir: Path, remote_id: str, direction: SyncDirection,
+             excludes: Sequence[str] = ()) -> None: ...
     @abstractmethod
     def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
 

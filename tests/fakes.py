@@ -124,10 +124,10 @@ class FakeSyncRunner:
         self.calls: list[tuple[str, ...]] = []
 
     def copy_from_remote(self, remote_id: str, local_root: Path, excludes=(), subdirs=()) -> None:
-        self.calls.append(("from", remote_id, str(local_root)))
+        self.calls.append(("from", remote_id, str(local_root), tuple(excludes)))
 
     def copy_to_remote(self, local_root: Path, remote_id: str, excludes=(), subdirs=()) -> None:
-        self.calls.append(("to", str(local_root), remote_id))
+        self.calls.append(("to", str(local_root), remote_id, tuple(excludes)))
 
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         self.calls.append(("delete", remote_id, rel_path))
@@ -141,11 +141,11 @@ class FakeProvider(CloudProvider):
         self.runner = runner
         self.remote_id = remote_id
 
-    def sync(self, local_dir: Path, remote_id: str, direction: str) -> None:
+    def sync(self, local_dir, remote_id, direction, excludes=()) -> None:
         if direction == "pull":
-            self.runner.copy_from_remote(remote_id, local_dir)
+            self.runner.copy_from_remote(remote_id, local_dir, excludes)
         else:
-            self.runner.copy_to_remote(local_dir, remote_id)
+            self.runner.copy_to_remote(local_dir, remote_id, excludes)
 
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         self.runner.delete_remote(remote_id, rel_path)

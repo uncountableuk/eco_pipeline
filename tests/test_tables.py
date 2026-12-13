@@ -345,7 +345,7 @@ def test_dev_routing_and_guards(tmp_path):
     assert folder.local_dir.name == "gdrive-dev"
     assert folder.remote_id == "dev"
     folder.pull()
-    assert ("from", "dev", str(folder.local_dir)) in runner.calls
+    assert ("from", "dev", str(folder.local_dir), ()) in runner.calls
 
 
 def test_local_dir_cannot_address_db(tmp_path):

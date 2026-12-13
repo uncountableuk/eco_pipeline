@@ -327,7 +327,13 @@ class CloudProvider(EmitsRunLog, ABC):
     """Single-level provider ABC: two transports plus shared guards."""
 
     @abstractmethod
-    def sync(self, local_dir: Path, remote_id: str, direction: SyncDirection) -> None:
+    def sync(
+        self,
+        local_dir: Path,
+        remote_id: str,
+        direction: SyncDirection,
+        excludes: Sequence[str] = (),
+    ) -> None:
         """One transport call (``rclone copy`` for GoogleDrive)."""
         raise NotImplementedError("eco#8 Phase 6: provider transports")
 

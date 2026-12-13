@@ -1,13 +1,20 @@
-"""Cloud folders (Phase 3: handles real; GoogleDrive transport Slice 4).
+"""Cloud folders (Slice 4: transports real; freeze ops land with them).
 
 Clients register folders; the framework executes syncs. Dev routing is
-decided here (sibling ``<name>-dev`` tree + required ``dev_remote_id``);
-transports (``rclone``) arrive in Slice 4.
+decided here (sibling ``<name>-dev`` tree + required ``dev_remote_id``).
+``GoogleDrive`` shells to ``rclone copy`` through the injectable
+`SyncRunner` seam (a recording double in tests, `RcloneSyncRunner` live);
+``rclone sync`` and ``bisync`` are banned. Deferred subdirs ride the
+folder handle and are excluded from every routine sync — only an explicit
+publish push includes them.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +23,7 @@ from eco_pipeline.interfaces import (
     CloudProvider as _CloudProvider,
     SyncType,
 )
+from eco_pipeline.rclone import DEFAULT_CONFIG_PATH
 
 
 class CloudFolder(_CloudFolder):
@@ -70,17 +78,18 @@ class CloudFolder(_CloudFolder):
             self.remote_id = remote_id
 
     def pull(self) -> None:
-        """Start-of-run side: pull for ``twoway``/``pull``, nothing for push-only."""
+        """Start-of-run side: pull, deferred excluded (reports stay local)."""
         if self.sync_type == "push":
             return
         self.local_dir.mkdir(parents=True, exist_ok=True)
-        self.provider.sync(self.local_dir, self.remote_id, "pull")
+        self.provider.sync(self.local_dir, self.remote_id, "pull", excludes=self.deferred_subdirs)
 
     def push(self, include_deferred: bool = False) -> None:
-        """End-of-run side: push (deferred excluded until Slice 4 exclusion lands)."""
+        """End-of-run side: push; deferred only on explicit publish."""
         if self.sync_type == "pull":
             return
-        self.provider.sync(self.local_dir, self.remote_id, "push")
+        excludes = () if include_deferred else self.deferred_subdirs
+        self.provider.sync(self.local_dir, self.remote_id, "push", excludes=excludes)
 
     def sync(self) -> None:
         """Start-of-run sync (pull side per ``sync_type``)."""
@@ -88,16 +97,92 @@ class CloudFolder(_CloudFolder):
 
 
 class GoogleDrive(_CloudProvider):
-    """User-OAuth Google Drive transport (Slice 4: rclone via SyncRunner)."""
+    """User-OAuth Google Drive transport over the ``SyncRunner`` seam.
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError("eco#8 Phase 6: GoogleDrive transport")
+    The pipeline binds a runner at registration (`Pipeline` injects its
+    ``sync_runner`` or a live `RcloneSyncRunner`); tests inject a recording
+    double instead. First live use writes ``rclone.conf`` from
+    ``credentials`` when missing (same shape as the legacy setup).
+    """
 
-    def sync(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError("eco#8 Phase 6: GoogleDrive transport")
+    def __init__(
+        self,
+        credentials: dict | None = None,
+        *,
+        runner: Any = None,
+        config_path: str | Path | None = None,
+    ) -> None:
+        super().__init__()
+        self.credentials = dict(credentials or {})
+        self._runner = runner
+        self._config_path = Path(config_path) if config_path else None
 
-    def delete_remote(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError("eco#8 Phase 6: GoogleDrive transport")
+    def bind_runner(self, runner: Any = None) -> Any:
+        """Attach the transport seam (live default when ``None``)."""
+        from eco_pipeline.rclone import RcloneSyncRunner as _Live
+
+        self._runner = runner if runner is not None else _Live()
+        return self._runner
+
+    def _config_file(self) -> Path:
+        if self._config_path is not None:
+            return self._config_path
+        runner_path = getattr(self._runner, "config_path", None)
+        return Path(runner_path) if runner_path else DEFAULT_CONFIG_PATH
+
+    def _ensure_configured(self) -> None:
+        path = self._config_file()
+        if path.exists():
+            return
+        cid = self.credentials.get("GOOGLE_DRIVE_CLIENT_ID")
+        secret = self.credentials.get("GOOGLE_DRIVE_CLIENT_SECRET")
+        token_b64 = self.credentials.get("GOOGLE_DRIVE_OAUTH_TOKEN_B64")
+        token_raw = self.credentials.get("GOOGLE_DRIVE_OAUTH_TOKEN")
+        if not (cid and secret and (token_b64 or token_raw)):
+            raise RuntimeError(
+                "rclone not configured (OAuth client id/secret/token missing). "
+                "Set GOOGLE_DRIVE_CLIENT_ID/_SECRET/_OAUTH_TOKEN_B64 and retry."
+            )
+        token_json = token_raw or base64.b64decode(token_b64).decode("utf-8")
+        try:
+            token = json.loads(token_json)
+        except ValueError:
+            raise RuntimeError("rclone not configured (OAuth token is not JSON).") from None
+        if not isinstance(token, dict) or "refresh_token" not in token:
+            raise RuntimeError("rclone not configured (OAuth token has no refresh_token).")
+        token.setdefault("expiry", "2000-01-01T00:00:00Z")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "type = drive\nscope = drive\n"
+            f"client_id = {cid}\nclient_secret = {secret}\n"
+            f"token = {json.dumps(token)}\n",
+            encoding="utf-8",
+        )
+        with suppress(OSError):
+            path.chmod(0o600)
+
+    def _runner_or_raise(self) -> Any:
+        if self._runner is None:
+            raise RuntimeError("no SyncRunner bound; register through Pipeline")
+        return self._runner
+
+    def sync(
+        self, local_dir: Path, remote_id: str, direction: str, excludes: Sequence[str] = ()
+    ) -> None:
+        """One transport call (``rclone copy``); deferred rides ``excludes``."""
+        if direction not in ("push", "pull"):
+            raise ValueError(f"direction must be push or pull, got {direction!r}")
+        self._ensure_configured()
+        runner = self._runner_or_raise()
+        if direction == "pull":
+            runner.copy_from_remote(remote_id, local_dir, excludes)
+        else:
+            runner.copy_to_remote(local_dir, remote_id, excludes)
+
+    def delete_remote(self, remote_id: str, rel_path: str) -> None:
+        """Explicit remote delete (freeze collapse, log pruning)."""
+        self._ensure_configured()
+        self._runner_or_raise().delete_remote(remote_id, rel_path)
 
 
 __all__ = ["CloudFolder", "GoogleDrive"]

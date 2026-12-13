@@ -202,6 +202,9 @@ class Pipeline(_Pipeline):
             deferred_subdirs=deferred_subdirs,
             dev_mode=self._dev_mode,
         )
+        binder = getattr(provider, "bind_runner", None)
+        if binder is not None:
+            binder(self._sync_runner)
         self._folders.append(folder)
         return folder
 

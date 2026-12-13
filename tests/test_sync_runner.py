@@ -1,0 +1,174 @@
+"""Live folder transport (Slice 4, folders part): rclone seam + GoogleDrive."""
+
+import base64
+import json
+import stat
+import subprocess
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from eco_pipeline.folders import CloudFolder, GoogleDrive
+from eco_pipeline.interfaces import CloudProvider
+from eco_pipeline.rclone import RcloneSyncRunner
+from tests.fakes import FakeProvider, FakeSyncRunner, ManualClock
+
+
+def _ok(*, stdout: str = "", stderr: str = "") -> Any:
+    return SimpleNamespace(returncode=0, stdout=stdout, stderr=stderr)
+
+
+class _Recorder:
+    def __init__(self, result: Any = None) -> None:
+        self.calls: list = []
+        self.result = result or _ok()
+
+    def __call__(self, cmd: list[str], timeout: int) -> Any:
+        self.calls.append((cmd, timeout))
+        return self.result
+
+
+def test_copy_from_builds_scoped_command():
+    rec = _Recorder()
+    runner = RcloneSyncRunner(run=rec)
+    runner.copy_from_remote("folder-1", "/tmp/stage", excludes=("output/",))
+    ((cmd, timeout),) = rec.calls
+    assert cmd[:4] == ["rclone", "copy", "gdrive:", "/tmp/stage"]
+    assert "--drive-root-folder-id" in cmd and "folder-1" in cmd
+    assert "--exclude" in cmd and "output/" in cmd
+    assert "--drive-skip-gdocs" not in cmd
+    assert timeout == 1800
+
+
+def test_copy_to_adds_gdocs_skip_and_subdirs():
+    rec = _Recorder()
+    runner = RcloneSyncRunner(run=rec)
+    runner.copy_to_remote("/tmp/stage", "folder-1", subdirs=("a", "b"))
+    assert len(rec.calls) == 2
+    (first, _), (second, _) = rec.calls
+    assert first[1:4] == ["copy", "/tmp/stage/a", "gdrive:a"]
+    assert second[1:4] == ["copy", "/tmp/stage/b", "gdrive:b"]
+    assert "--drive-skip-gdocs" in first
+
+
+def test_delete_remote_uses_deletefile():
+    rec = _Recorder()
+    runner = RcloneSyncRunner(run=rec)
+    runner.delete_remote("folder-1", "source_packages/ec5-package-8/2026-05-17.zip")
+    ((cmd, _),) = rec.calls
+    assert cmd[1] == "deletefile"
+    assert "gdrive:source_packages/ec5-package-8/2026-05-17.zip" in cmd
+    assert "folder-1" in cmd
+
+
+def test_failure_and_timeout_raise_plain_english():
+    rec = _Recorder(SimpleNamespace(returncode=1, stdout="x" * 5000, stderr="boom"))
+    with pytest.raises(RuntimeError, match="exit 1"):
+        RcloneSyncRunner(run=rec).copy_from_remote("r", "/tmp/x")
+
+    def _slow(cmd: list[str], timeout: int) -> Any:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        RcloneSyncRunner(run=_slow).copy_to_remote("/tmp/x", "r")
+
+
+def test_real_rclone_copies_local_trees(tmp_path):
+    src = tmp_path / "a"
+    (src / "sub").mkdir(parents=True)
+    (src / "file.txt").write_text("hello", encoding="utf-8")
+    (src / "sub" / "nested.txt").write_text("nested", encoding="utf-8")
+    dst = tmp_path / "b"
+    runner = RcloneSyncRunner(remote_name="")
+    runner.copy_from_remote(str(src), str(dst))
+    assert (dst / "file.txt").read_text(encoding="utf-8") == "hello"
+    assert (dst / "sub" / "nested.txt").exists()
+    runner.delete_remote("", str(dst / "file.txt"))
+    assert not (dst / "file.txt").exists()
+
+
+def _complete_creds() -> dict:
+    token = base64.b64encode(
+        json.dumps({"refresh_token": "rt", "expiry": "2030-01-01T00:00:00Z"}).encode()
+    ).decode()
+    return {
+        "GOOGLE_DRIVE_CLIENT_ID": "cid",
+        "GOOGLE_DRIVE_CLIENT_SECRET": "sec",
+        "GOOGLE_DRIVE_OAUTH_TOKEN_B64": token,
+    }
+
+
+def test_google_drive_delegates_with_excludes(tmp_path):
+    runner = FakeSyncRunner()
+    drive = GoogleDrive(_complete_creds(), runner=runner, config_path=tmp_path / "rclone.conf")
+    drive.sync(tmp_path, "remote-1", "pull", excludes=("output/",))
+    drive.sync(tmp_path, "remote-1", "push")
+    drive.delete_remote("remote-1", "x/y.zip")
+    assert runner.calls[0] == ("from", "remote-1", str(tmp_path), ("output/",))
+    assert runner.calls[1] == ("to", str(tmp_path), "remote-1", ())
+    assert runner.calls[2] == ("delete", "remote-1", "x/y.zip")
+
+
+def test_google_drive_rejects_bad_direction(tmp_path):
+    drive = GoogleDrive(
+        _complete_creds(), runner=FakeSyncRunner(), config_path=tmp_path / "rclone.conf"
+    )
+    with pytest.raises(ValueError, match="direction"):
+        drive.sync(tmp_path, "remote-1", "sideways")
+
+
+def test_google_drive_needs_bound_runner(tmp_path):
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[gdrive]\n", encoding="utf-8")
+    drive = GoogleDrive(_complete_creds(), config_path=conf)
+    with pytest.raises(RuntimeError, match="no SyncRunner"):
+        drive.sync(tmp_path, "remote-1", "pull")
+    assert isinstance(drive.bind_runner(), RcloneSyncRunner)
+
+
+def test_ensure_config_writes_locked_conf(tmp_path):
+    conf = tmp_path / "sub" / "rclone.conf"
+    drive = GoogleDrive(_complete_creds(), runner=FakeSyncRunner(), config_path=conf)
+    drive._ensure_configured()
+    text = conf.read_text(encoding="utf-8")
+    assert "client_id = cid" in text and "refresh_token" in text
+    assert stat.S_IMODE(conf.stat().st_mode) == 0o600
+    before = conf.stat().st_mtime_ns
+    drive._ensure_configured()
+    assert conf.stat().st_mtime_ns == before  # existing conf untouched
+
+
+def test_ensure_config_needs_credentials(tmp_path):
+    drive = GoogleDrive({}, runner=FakeSyncRunner(), config_path=tmp_path / "missing.conf")
+    with pytest.raises(RuntimeError, match="not configured"):
+        drive._ensure_configured()
+    assert not (tmp_path / "missing.conf").exists()
+
+
+def _folder(tmp_path, provider, **kwargs):
+    from eco_pipeline.pipeline import Pipeline
+
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="folders",
+        release_adapter_factory=lambda db_id: None,
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    return pipe, pipe.register_cloud_folder(
+        provider, "gdrive", "prod", dev_remote_id="dev", **kwargs
+    )
+
+
+def test_folder_defers_output_on_routine_syncs(tmp_path):
+    runner = FakeSyncRunner()
+    _, folder = _folder(tmp_path, FakeProvider(runner, "unused"), deferred_subdirs=["output/"])
+    folder.pull()
+    assert runner.calls[-1] == ("from", "prod", str(folder.local_dir), ("output/",))
+    folder.push()
+    assert runner.calls[-1] == ("to", str(folder.local_dir), "prod", ("output/",))
+    folder.push(include_deferred=True)
+    assert runner.calls[-1] == ("to", str(folder.local_dir), "prod", ())
+    assert isinstance(folder, CloudFolder)
+    assert isinstance(folder.provider, CloudProvider)
