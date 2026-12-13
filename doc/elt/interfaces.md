@@ -4,6 +4,13 @@ Part of the [ELT set](README.md). The complete external + internal contract. Sli
 encodes this file as `src/eco_pipeline/interfaces.py` plus `schema.sql` (see `raw-store.md`,
 `media.md` for DDL). No logic here, only contracts.
 
+Implementation placement (eco#8 Phase 1): `interfaces.py` holds the
+importable vocabulary (value objects, protocols, ABCs, the `FileSource`
+family) plus contract-shaped entry points; runtime logic lives beside
+each entry point (`runlog.py`, `rawstore.py`, `tables.py`, `pipeline.py`,
+`media.py`, `folders.py`), and the concrete classes subclass the
+contracts. `schema.sql` carries the `main` + `archive` sections.
+
 ```python
 from __future__ import annotations
 from abc import ABC, abstractmethod

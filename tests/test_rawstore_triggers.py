@@ -15,15 +15,21 @@ from eco_pipeline.rawstore import ensure_schema
 
 def _seed(conn: sqlite3.Connection, *, frozen: int) -> None:
     ensure_schema(conn)
+    batch = conn.execute(
+        "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES"
+        " ('ingest', 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00')"
+    ).lastrowid
     conn.execute(
-        "INSERT INTO versions (table_id, version_id, frozen) VALUES ('surveys', 'v1', ?)",
-        (frozen,),
+        "INSERT INTO versions (table_id, version_id, frozen) VALUES ('surveys', 'v1', 0)",
     )
     conn.execute(
         "INSERT INTO raw (table_id, version_id, source_pk, payload, payload_hash,"
         " ingested_at, last_batch_id)"
-        " VALUES ('surveys', 'v1', 'A', '{\"a\":1}', 'h', '2026-01-01T00:00:00+00:00', 1)",
+        " VALUES ('surveys', 'v1', 'A', '{\"a\":1}', 'h', '2026-01-01T00:00:00+00:00', ?)",
+        (batch,),
     )
+    if frozen:
+        conn.execute("UPDATE versions SET frozen = 1 WHERE table_id = 'surveys'")
     conn.commit()
 
 
@@ -81,9 +87,13 @@ def test_versions_pk_covers_table_and_version(tmp_path):
 def test_raw_business_key_is_table_version_source_pk(tmp_path):
     conn = sqlite3.connect(tmp_path / "uniq.sqlite")
     ensure_schema(conn)
+    batch = conn.execute(
+        "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES"
+        " ('ingest', 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:01+00:00')"
+    ).lastrowid
     conn.execute("INSERT INTO versions (table_id, version_id) VALUES ('surveys', 'v1')")
     conn.execute("INSERT INTO versions (table_id, version_id) VALUES ('surveys', 'v2')")
-    row = ("surveys", "v1", "A", "{}", "h", "2026-01-01T00:00:00+00:00", 1)
+    row = ("surveys", "v1", "A", "{}", "h", "2026-01-01T00:00:00+00:00", batch)
     conn.execute(
         "INSERT INTO raw (table_id, version_id, source_pk, payload,"
         " payload_hash, ingested_at, last_batch_id) VALUES (?,?,?,?,?,?,?)",
