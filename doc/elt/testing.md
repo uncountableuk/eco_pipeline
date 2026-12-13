@@ -42,8 +42,11 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
 ## CI gates (from commit 1)
 
 1. **Zero-dependency guard:** test suite runs in a stdlib-only venv (plus an AST import
-   check over `src/`); 2. **log-code registry sync test** (every emitted code exists with
-   the documented severity); 3. **canary fixture**: tiny synthetic project driven exclusively
-   through the public `Pipeline` API.
+   check over `src/`); 2. **log-code registry sync test** (every emitted engine code exists
+   with the documented severity; `<PROJECT>_*` codes are the consumer's business); 3. **canary
+   fixture**: tiny synthetic project — two tablesets (input + local-only output), one media
+   archive, one fake remote — driven exclusively through the public `Pipeline` API, covering
+   managed `upsert_many` + `record_managed_write` receipts and `__source_pk__`-dropping
+   mappings (errors attributed by ordinal).
 
 See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (slice order).

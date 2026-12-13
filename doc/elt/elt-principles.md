@@ -7,9 +7,11 @@ these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills
 
 1. **Stage raw, transform late.** Ingest writes source-faithful rows; interpretation lives in
    versioned client functions. Raw is never edited to fix meaning.
-2. **Latest-only raw.** One row per `(table, version, source_pk)`; live updates overwrite in
-   place, hash-gated (identical re-ingest = no-op). No history tables — replays from retained
-   packages could never reconstruct them.
+2. **Latest-only raw, free-form standard.** One row per `(table, version, source_pk)`;
+   live updates overwrite in place, hash-gated (identical re-ingest = no-op). No history
+   tables — replays from retained packages could never reconstruct them. Mapping output is
+   unconstrained (1:1 rows, filtered subsets, fan-outs, aggregations): the old 1:1
+   raw→standard rule is gone.
 3. **Frozen means frozen.** Code + DB trigger. Post-freeze arrivals are rejected or skipped +
    counted, never applied. Unfreeze is explicit and audited.
 4. **Idempotent ordered loads.** Versions process in registration order; a row known from any
@@ -22,8 +24,8 @@ these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills
    one database per run. The pipeline never observes a torn pair.
 7. **Single writer.** One operator, one environment at a time — enforced by skills, not locks.
 8. **Fail loudly.** Violations raise and fail the run with stable machine-readable codes.
-   Silent quarantine is banned; declarative `corrections`/`exclusions` in versioned client
-   code are the correction mechanisms (replays stay deterministic).
+   Silent quarantine is banned; filtering, overrides and retirements live in versioned
+   client mapping code (replays stay deterministic).
 9. **Ballast-only reuse.** Old keys reappearing in later packages are skipped, never merged.
 
 ## Non-goals

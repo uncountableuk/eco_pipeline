@@ -105,11 +105,20 @@ class MediaResult:
   release does not exist (documented sequential probing; no registry needed). Rebuild then
   re-attaches via each archive's `blob_names` — zero downloads for known blobs.
 
-## Configuration (via `pipe.configure_media`)
+## Configuration (via `pipe.register_media_archive`)
 
-`source_adapter` (client `MediaSourceAdapter`), `placeholders_dir` + `default_placeholder`
-(both relative to `project_folder`; references stored once, hash-keyed), `max_archive_bytes`.
-`configure_media` only records paths — the placeholder set is hashed and loaded into
+```python
+archive = pipe.register_media_archive(
+    "survey-media",
+    db=SQLiteReleaseAdapter.connect(...),   # publish_to_github opt-in; dashes in db_id
+    source_adapter=...,                     # client MediaSourceAdapter (download fn)
+    placeholders_dir="images/placeholders", # relative to the project tree
+    default_placeholder="image_not_uploaded.jpg",
+    max_archive_bytes=1_000_000_000)
+```
+
+then `pipe.register_tableset(..., media_archive=archive)`; per-table `media_ref` columns
+resolve through it. Path recording only — the placeholder set is hashed and loaded into
 `media_placeholders` at the start of `backfill_media()` (after remote sync), never at
 configuration time, so placeholders always reflect the synced tree.
 

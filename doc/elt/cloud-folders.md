@@ -1,0 +1,46 @@
+# Cloud folders & providers (engine)
+
+Part of the [ELT set](README.md). Project file trees synced to cloud remotes. Clients
+register folders; providers implement transports. Canonical surface: `interfaces.md`.
+
+## Provider ABC (one interface, many transports — only GDrive in v1)
+
+```python
+class CloudProvider(EmitsRunLog, ABC):
+    @abstractmethod
+    def sync(self, local_dir: Path, remote_id: str, direction: SyncDirection) -> None: ...
+    @abstractmethod
+    def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
+
+GoogleDrive(credentials={"GOOGLE_DRIVE_CLIENT_ID": ...,      # user-OAuth only;
+                          "GOOGLE_DRIVE_CLIENT_SECRET": ...,   # no service accounts
+                          "GOOGLE_DRIVE_OAUTH_TOKEN_B64": ...})
+```
+
+`GoogleDrive.sync` shells to `rclone copy` (via the injectable `SyncRunner` seam —
+`copy_from_remote`/`copy_to_remote`/`delete_remote`, subdirs-restricted). `rclone sync`
+and `bisync` are banned. Shared helpers (path-escape guards, redacted logging) live on the
+base class so S3/Dropbox specialisms inherit them.
+
+## Registered folders (client-owned paths, framework-executed sync)
+
+```python
+gdrive = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
+                                    local_dir="gdrive", remote_id="<folder-id>",
+                                    sync_type="twoway", dev_remote_id="<dev-folder-id>")
+```
+
+- `local_dir` is resolved under `data_root` and **cannot address `db/`** (path escapes and
+  `..` fail loudly). `sync_type`: `twoway` (pull at run start, push at run end),
+  `push` / `pull` (one direction only — reserved names, no current requirements).
+- One `rclone` invocation per `sync()` call; crash-safe by idempotent re-run (convergence),
+  **not** by transactions — "atomic" here means a single converged command, and callers sync
+  again after interruptions. Exit-syncs run in a `finally` (best-effort, logged, never
+  masking the original error) so a `RUN_FAILED` JSONL still reaches the remote.
+- `dev_mode` reroutes to the sibling dev tree + `dev_remote_id` (required in dev mode;
+  fail-loud on prod/dev remote equality). `delete_remote()` in dev targets dev only.
+- `output/` deferral is ordering, not a folder role: reports generate from published DBs,
+  then `publish_outputs()` pushes up (guarded). No bare paths in client code — all file IO
+  goes through `pipe`'s registered folders.
+
+See also: `interfaces.md` · `pipeline.md` (bracketing, guards) · GG `pipeline-guide.md`.

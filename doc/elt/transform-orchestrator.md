@@ -1,7 +1,8 @@
 # Transform orchestrator (engine)
 
-Part of the [ELT set](README.md). Runs client-declared mappings inside the pipeline's
-transaction. All registration arrives via `pipe.register_table` / `pipe.register_package`.
+Part of the [ELT set](README.md). Executes client-declared mappings inside the tableset's
+transaction. All registration arrives via `tableset.register_table` /
+`table.register_data_source`.
 
 ## Registration model (canonical)
 
@@ -16,9 +17,9 @@ class TableSpec:
     name: str; schema: list[FieldSpec]
 
 @dataclass(frozen=True)
-class PackageSpec:   # assembled by the Pipeline from register_package(...)
-    version: str; frozen_target: bool; source: str | LiveSourceAdapter
-    tables: dict[str, TableBinding]   # TableBinding defined in raw-store.md
+class PackageSpec:   # assembled from table.register_data_source(...) per table
+    version: str; frozen: bool; source: FileSource
+    binding: TableBinding   # TableBinding defined in raw-store.md
 ```
 
 ## Run semantics (fixed order, one transaction per run)
@@ -28,30 +29,35 @@ orch.run(connection, table=None, version=None, pks=None)   # scoped; all-None = 
 orch.rebuild_all(connection)                               # ordered full replay
 ```
 
-Per version, in registration order: read `raw` rows for the version → **filter
-`exclusions`** (pre-mapping, so frozen `raw` is never touched and exclusions stay
-reversible) → per-table `map_fn` over raw dicts → `corrections` → media-name
-resolution → schema validation → write. (`transform` never ingests members — `load` does;
-it reads staged `raw`.)
+Per version, in registration (or `data_source_load_order`) order: read `raw` rows for the
+version → per-table `map_fn` over raw dicts → media-name resolution → schema validation →
+write. (`transform` never ingests members — `load` does; it reads staged `raw`.)
 
-- `map_fn` receives each raw payload dict with an injected `"__source_pk__"` key and **must
-  preserve it** on every output dict. Output media columns carry source **filenames**.
-- `corrections` match on `"__source_pk__"` (unknown PK fails the run with
-  `TRANSFORM_VALIDATION_FAILED`; applied corrections log `CORRECTION_APPLIED`).
-  Cardinality: `map_fn` is 1:1 or 1:0 (filtering allowed); 1-to-many is permitted, in which
-  case a `correction` applies to **every** output row carrying that `__source_pk__`. A
-  `corrections` entry whose `__source_pk__` appears in **no** output row fails the run
-  (filtered-out targets are silent no-ops otherwise). Multiple `FieldSpec(pk=True)` columns
-  produce a table-level `PRIMARY KEY (col1, col2, …)`.
+- `map_fn` receives a `list[dict]` of raw payloads, optionally a second `emit` callback
+  (`map_fn(rows)` or `map_fn(rows, emit)` — the factory chooses). Apart from `emit`, the fn
+  is pure: no DB, no network (pandas allowed inside). `emit(code, level, message, data)`
+  writes to the run's `RunLog`; engine codes are bare, client factories use `<PROJECT>_*`.
+- `map_fn` may do **whatever the table needs**: 1:1 rows, filtered subsets, fan-outs,
+  aggregations. There is no 1:1 raw→standard enforcement and no engine `corrections` /
+  `exclusions` — filtering, overrides and retirements are client factory logic, traceable
+  through versioned client code.
+- `__source_pk__` is injected into every input dict and **should** be preserved on outputs
+  it derives from (lineage + error attribution). Where a mapping legitimately drops it,
+  errors cite the input ordinal instead. It is stripped before writing in all cases.
 - Media names resolve to pending `media_index` PKs (allocate-or-lookup by name, local DB op,
   zero network; `None`/blank → `NULL`).
-- **Validation then write:** columns, types, nullability, PK uniqueness; `map_fn` outputs are
-  `__source_pk__`-stripped before writing. **Full-table runs** (no scope, or whole-table
-  scope) do a table-scoped full replace (`DELETE` all rows + `INSERT` every version's rows
-  in registration order — fast and atomic at our scale, and newly added `exclusions` take
-  effect with no residue). **Scoped dev/diagnostic runs** (`version=…`/`pks=…`) are
-  `INSERT OR REPLACE` upserts by target PK for local inspection only — they never delete
-  unmapped rows. Violations fail the run with version + PK attached.
+- **Validation then write:** columns, types, nullability, PK uniqueness (multiple
+  `FieldSpec(pk=True)` → table-level `PRIMARY KEY`). **Full-table runs** do a table-scoped
+  full replace (`DELETE` all rows + `INSERT` every version's rows in registration order —
+  fast and atomic at our scale). **Scoped runs** (`version=…`, `pks=…` as an *input*-row
+  filter) are `INSERT OR REPLACE` upserts by target PK for local inspection only — they
+  never delete unmapped rows. Violations fail the run with version + PK (or ordinal).
+- **Receipt rule:** the orchestrator always computes the new table state and compares its
+  canonical hash against the existing standard table. It writes a `transform` receipt when
+  a newer ingest was reconciled **or** the rows changed (code/mapping/config edits with no
+  new ingest); only true no-ops (nothing newer, identical output) skip. A schema evolution
+  inside `transform()` writes **both** a `kind='migration'` receipt and a `kind='transform'`
+  receipt in the same transaction.
 - Schema evolution trigger: compare the registered `TableSpec` against the live table's
   normalized signature — `PRAGMA table_info` reduced to `{name: (type, notnull, pk)}` plus
   the `PRAGMA foreign_key_list` set, **ignoring column ordinal position**. Any other

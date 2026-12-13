@@ -67,27 +67,30 @@ BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot delete from frozen vers
 ## Protocols (canonical)
 
 ```python
-class SourcePackage(Protocol):
-    @property
-    def version(self) -> str: ...
-    @property
-    def members(self) -> list[str]: ...
-    def open_member(self, name: str) -> BinaryIO: ...   # engine wraps utf-8-sig text
+class LiveFileSource(FileSource):   # fetch-rule evaluation shared by zips, CSVs, JSON, ...
+    fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day"
+    def ensure_fresh(self, dest_dir: Path) -> Path: ...  # concrete
+    @abstractmethod
+    def fetch_new(self, dest_path: Path) -> Path: ...    # transport-specific
 
-class LiveSourceAdapter(Protocol):
-    def fetch_package(self, version: str, dest_path: Path) -> Path: ...  # today's dated package
+class LiveSourceAdapter(Protocol):   # Epicollect-style dated-pull providers (client-side)
+    def fetch_package(self, version: str, dest_path: Path) -> Path: ...
+    def get_zip(self, dest_path: Path) -> Path: ...
 
 @dataclass(frozen=True)
-class TableBinding:
-    member: str
+class TableBinding:   # one source's contract against one table (no corrections/exclusions:
+    source: FileSource     # ZippedCSV | CSVFile | JSONFile — exposes load_records()
     pk_rule: Callable[[Mapping], str]   # single key; \x1f-joined composite (never bare
                                         # concatenation); or content-derived
-    map_fn: Callable[[list[dict]], list[dict]]   # owned by the orchestrator contract
-    corrections: dict = field(default_factory=dict)
-    exclusions: list[str] = field(default_factory=list)  # applied at TRANSFORM, not here
+    map_fn: Callable[[list[dict]], list[dict]]   # owned by the orchestrator contract;
+                                        # see tables.md for the optional emit variant
     hash_exclude: list[str] = field(default_factory=list)  # stored verbatim, omitted from hash only;
                                                            # unknown names fail loudly
-    decoder: Callable[[BinaryIO], list[dict]] | None = None  # optional, non-CSV/JSON members
+    decoder: Callable[[Any], list[dict]] | None = None  # optional, non-CSV/JSON members
+```
+(`corrections`/`exclusions` are **not** engine concepts — client factories bake them into
+generated `map_fn`s. `pk_rule`/`map_fn`/`hash_exclude` arrive per data-source registration;
+see `tables.md`.)
 
 @dataclass(frozen=True)
 class BatchReport:
@@ -131,12 +134,13 @@ Severity triad (when each fires):
 - Trigger `ABORT`: the hard backstop — only reachable by bypassing the loader (raw SQL,
   a bug). It rolls the transaction back and the run fails with `RUN_FAILED` (ERROR).
 
-Notes: `exclusions` are **not** applied here — `RawStore` stages source rows verbatim and
-frozen `raw` is never mutated; the orchestrator filters pre-mapping (reversible on replay).
+Notes: the store stages source rows verbatim — filtering, corrections and retirements
+are client `map_fn` logic (traceable through versioned client code); frozen `raw` is
+never mutated and replays stay deterministic.
 Failed runs write **no** batch row (the transaction rolls back; `ok` stays `1` on every
 written row and exists for forward-compat — the predicate counts `ok=1`). The durable
 failure record is `RUN_FAILED` in the run's JSONL, which is what the AI reads. Rebuild
 verification is logical state equivalence (canonical sorted row hash), never byte-exact files.
 
-See also: `transform-orchestrator.md` (exclusions, corrections, `__source_pk__`) ·
+See also: `transform-orchestrator.md` (mapping, `__source_pk__`) ·
 `pipeline.md` (transaction scope, predicate, helpers) · `logging.md` (codes).
