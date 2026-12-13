@@ -18,7 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from eco_pipeline.interfaces import BatchReport, FileSource, MergePolicy, OnError
+from eco_pipeline.interfaces import BatchReport, Clock, FileSource, MergePolicy, OnError
+from eco_pipeline.runlog import RunLog
 
 INGEST_BATCH_ROWS = 5000
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -146,7 +147,9 @@ def _validate_pk(table: str, version: str, raw: Any, ordinal: int) -> str:
 class RawStore:
     """Staged-raw loader over an active connection (normative load rule)."""
 
-    def __init__(self, conn: sqlite3.Connection, *, clock=None, log=None) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, *, clock: Clock | None = None, log: RunLog | None = None
+    ) -> None:
         self._conn = conn
         self._clock = clock or SystemClock()
         self._log = log
@@ -168,6 +171,8 @@ class RawStore:
             "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES ('ingest', 1, ?, ?)",
             (started, started),
         ).lastrowid
+        if batch_id is None:
+            raise RuntimeError("ingest batch INSERT produced no rowid")
 
         inserted = updated = skipped_ballast = skipped_identical = 0
         rejected_frozen = quarantined = 0
@@ -317,7 +322,7 @@ class RawStore:
                 (src.table, src.version),
             )
         }
-        counts = {
+        counts: dict[str, Any] = {
             "inserted": 0,
             "updated": 0,
             "skipped_ballast": 0,

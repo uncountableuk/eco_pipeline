@@ -70,7 +70,8 @@ class CloudFolder(_CloudFolder):
         self.deferred_subdirs = tuple(deferred_subdirs)
         self.dev_mode = dev_mode
         if dev_mode:
-            assert dev_remote_id is not None
+            if dev_remote_id is None:
+                raise RuntimeError("dev_remote_id vanished after validation")
             self.local_dir = resolved.parent / f"{resolved.name}-dev"
             self.remote_id = dev_remote_id
         else:
@@ -130,20 +131,24 @@ class GoogleDrive(_CloudProvider):
         runner_path = getattr(self._runner, "config_path", None)
         return Path(runner_path) if runner_path else DEFAULT_CONFIG_PATH
 
+    def _env_str(self, key: str) -> str | None:
+        value = self.credentials.get(key)
+        return value if isinstance(value, str) and value else None
+
     def _ensure_configured(self) -> None:
         path = self._config_file()
         if path.exists():
             return
-        cid = self.credentials.get("GOOGLE_DRIVE_CLIENT_ID")
-        secret = self.credentials.get("GOOGLE_DRIVE_CLIENT_SECRET")
-        token_b64 = self.credentials.get("GOOGLE_DRIVE_OAUTH_TOKEN_B64")
-        token_raw = self.credentials.get("GOOGLE_DRIVE_OAUTH_TOKEN")
+        cid = self._env_str("GOOGLE_DRIVE_CLIENT_ID")
+        secret = self._env_str("GOOGLE_DRIVE_CLIENT_SECRET")
+        token_b64 = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN_B64")
+        token_raw = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN")
         if not (cid and secret and (token_b64 or token_raw)):
             raise RuntimeError(
                 "rclone not configured (OAuth client id/secret/token missing). "
                 "Set GOOGLE_DRIVE_CLIENT_ID/_SECRET/_OAUTH_TOKEN_B64 and retry."
             )
-        token_json = token_raw or base64.b64decode(token_b64).decode("utf-8")
+        token_json = token_raw or base64.b64decode(token_b64 or "").decode("utf-8")
         try:
             token = json.loads(token_json)
         except ValueError:

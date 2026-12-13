@@ -8,7 +8,7 @@ documented in the consumer's skills doc, outside the engine sync test.
 
 from __future__ import annotations
 
-REDACTION_TOKEN = "[REDACTED]"
+REDACTION_TOKEN = "[REDACTED]"  # noqa: S105 - not a credential: the literal redaction marker
 
 # Case-insensitive key-name patterns (matched as substrings unless the
 # pattern carries regex syntax). Mirrors doc/elt/logging.md.

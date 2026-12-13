@@ -22,7 +22,13 @@ OLD_ON = "2020-01-01T00:00:00+00:00"
 
 
 def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(  # noqa: S603 - test-local git, fixed args
+        ["git", *args],  # noqa: S607 - test-local git binary
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 

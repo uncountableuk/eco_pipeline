@@ -29,26 +29,26 @@ class _Recorder:
         return self.result
 
 
-def test_copy_from_builds_scoped_command():
+def test_copy_from_builds_scoped_command(tmp_path):
     rec = _Recorder()
     runner = RcloneSyncRunner(run=rec)
-    runner.copy_from_remote("folder-1", "/tmp/stage", excludes=("output/",))
+    runner.copy_from_remote("folder-1", str(tmp_path), excludes=("output/",))
     ((cmd, timeout),) = rec.calls
-    assert cmd[:4] == ["rclone", "copy", "gdrive:", "/tmp/stage"]
+    assert cmd[:4] == ["rclone", "copy", "gdrive:", str(tmp_path)]
     assert "--drive-root-folder-id" in cmd and "folder-1" in cmd
     assert "--exclude" in cmd and "output/" in cmd
     assert "--drive-skip-gdocs" not in cmd
     assert timeout == 1800
 
 
-def test_copy_to_adds_gdocs_skip_and_subdirs():
+def test_copy_to_adds_gdocs_skip_and_subdirs(tmp_path):
     rec = _Recorder()
     runner = RcloneSyncRunner(run=rec)
-    runner.copy_to_remote("/tmp/stage", "folder-1", subdirs=("a", "b"))
+    runner.copy_to_remote(str(tmp_path), "folder-1", subdirs=("a", "b"))
     assert len(rec.calls) == 2
     (first, _), (second, _) = rec.calls
-    assert first[1:4] == ["copy", "/tmp/stage/a", "gdrive:a"]
-    assert second[1:4] == ["copy", "/tmp/stage/b", "gdrive:b"]
+    assert first[1:4] == ["copy", f"{tmp_path}/a", "gdrive:a"]
+    assert second[1:4] == ["copy", f"{tmp_path}/b", "gdrive:b"]
     assert "--drive-skip-gdocs" in first
 
 
@@ -62,16 +62,16 @@ def test_delete_remote_uses_deletefile():
     assert "folder-1" in cmd
 
 
-def test_failure_and_timeout_raise_plain_english():
+def test_failure_and_timeout_raise_plain_english(tmp_path):
     rec = _Recorder(SimpleNamespace(returncode=1, stdout="x" * 5000, stderr="boom"))
     with pytest.raises(RuntimeError, match="exit 1"):
-        RcloneSyncRunner(run=rec).copy_from_remote("r", "/tmp/x")
+        RcloneSyncRunner(run=rec).copy_from_remote("r", str(tmp_path / "x"))
 
     def _slow(cmd: list[str], timeout: int) -> Any:
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     with pytest.raises(RuntimeError, match="timed out"):
-        RcloneSyncRunner(run=_slow).copy_to_remote("/tmp/x", "r")
+        RcloneSyncRunner(run=_slow).copy_to_remote(str(tmp_path / "x"), "r")
 
 
 def test_real_rclone_copies_local_trees(tmp_path):

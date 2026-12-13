@@ -30,7 +30,13 @@ FUTURE_ON = "2099-01-01T00:00:00+00:00"
 
 
 def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(  # noqa: S603 - test-local git, fixed args
+        ["git", *args],  # noqa: S607 - test-local git binary
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 
@@ -110,7 +116,7 @@ def test_connect_local_returns_without_network(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         api_base=fake.api_base,
     )
@@ -124,7 +130,7 @@ def test_connect_missing_everything_raises(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             api_base=fake.api_base,
         )
@@ -137,7 +143,7 @@ def test_connect_downloads_remote(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         api_base=fake.api_base,
     )
@@ -155,7 +161,7 @@ def test_connect_stale_code_downloads_nothing(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             api_base=fake.api_base,
         )
@@ -173,7 +179,7 @@ def test_connect_tampered_payload_raises(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             api_base=fake.api_base,
         )
@@ -185,7 +191,7 @@ def test_connect_bootstrap_publishes_empty_db(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         create_if_missing=True,
         api_base=fake.api_base,
@@ -206,7 +212,7 @@ def test_connect_bootstrap_dirty_tree_refuses(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             create_if_missing=True,
             api_base=fake.api_base,
@@ -223,7 +229,7 @@ def test_dev_copies_production_and_skips_network(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         api_base=fake.api_base,
@@ -242,7 +248,7 @@ def test_dev_reuses_existing_sandbox(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         api_base=fake.api_base,
@@ -257,7 +263,7 @@ def test_dev_downloads_remote_without_ancestry_check(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         api_base=fake.api_base,
@@ -270,7 +276,7 @@ def test_dev_bootstrap_creates_only_sandbox(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         create_if_missing=True,
@@ -287,7 +293,7 @@ def test_dev_missing_everything_raises(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             dev_mode=True,
             api_base=fake.api_base,

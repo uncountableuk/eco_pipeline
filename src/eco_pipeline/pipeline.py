@@ -10,22 +10,26 @@ through the three protocol params — never monkeypatching.
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from eco_pipeline import media as _media
 from eco_pipeline.folders import CloudFolder
 from eco_pipeline.interfaces import (
+    Clock,
     CloudProvider,
+    MediaArchive,
     MediaSourceAdapter,
     Pipeline as _Pipeline,
+    ReleaseAdapter,
     ReleaseAdapterFactory,
     SyncRunner,
     SyncType,
 )
 from eco_pipeline.local_adapter import LocalReleaseAdapter
-from eco_pipeline.media import MediaArchive
 from eco_pipeline.rawstore import SystemClock
 from eco_pipeline.runlog import RunLog
 from eco_pipeline.tables import TableSet
@@ -38,9 +42,12 @@ def _git_head(code_repo_path: str | Path | None) -> str | None:
     """Best-effort consumer commit for batch provenance (None when unknown)."""
     if code_repo_path is None:
         return None
+    git = shutil.which("git")
+    if git is None:
+        return None
     with suppress(Exception):
-        out = subprocess.run(
-            ["git", "-C", str(code_repo_path), "rev-parse", "HEAD"],
+        out = subprocess.run(  # noqa: S603 - list-form, trusted fixed args, resolved binary
+            [git, "-C", str(code_repo_path), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -62,7 +69,7 @@ class Pipeline(_Pipeline):
         secrets_to_redact: Sequence[str] = (),
         release_adapter_factory: ReleaseAdapterFactory | None = None,
         sync_runner: SyncRunner | None = None,
-        clock=None,
+        clock: Clock | None = None,
     ) -> None:
         self._data_root = Path(data_root)
         self._dev_mode = dev_mode
@@ -73,7 +80,7 @@ class Pipeline(_Pipeline):
         self._tablesets: dict[str, TableSet] = {}
         self._order: list[str] | None = None
         self._folders: list[CloudFolder] = []
-        self._archives: dict[str, MediaArchive] = {}
+        self._archives: dict[str, _media.MediaArchive] = {}
 
     @property
     def log(self) -> RunLog:
@@ -93,7 +100,7 @@ class Pipeline(_Pipeline):
         github_repo: str | None,
         github_token: str | None,
         code_repo_path: str | Path | None,
-    ):
+    ) -> ReleaseAdapter:
         if not _DB_ID_RE.match(db_id):
             raise ValueError(f"invalid db_id {db_id!r}: use lowercase letters, digits, dashes")
         if self._factory is not None:
@@ -162,7 +169,7 @@ class Pipeline(_Pipeline):
         placeholders_dir: str | Path | None = None,
         default_placeholder: str | None = None,
         max_archive_bytes: int = 1_000_000_000,
-    ) -> MediaArchive:
+    ) -> _media.MediaArchive:
         """Declare a size-rolling blob archive (flows land in Slice 3)."""
         if archive_id in self._archives:
             raise ValueError(f"media archive {archive_id!r} already registered")
@@ -170,7 +177,7 @@ class Pipeline(_Pipeline):
             raise ValueError(
                 f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
             )
-        archive = MediaArchive(
+        archive = _media.MediaArchive(
             archive_id,
             publish_to_github=publish_to_github,
             source_adapter=source_adapter,
@@ -249,8 +256,8 @@ class Pipeline(_Pipeline):
             try:
                 with self._log.span("exit_sync"):
                     self._push_routine(include_deferred=False)
-            except Exception:
-                pass  # span_error already recorded; never mask the original error
+            except Exception:  # noqa: S110 - span_error recorded above; never mask the original
+                pass
 
     def publish_outputs(self) -> None:
         """Guarded publish: every tableset consumable, then push incl. deferred."""

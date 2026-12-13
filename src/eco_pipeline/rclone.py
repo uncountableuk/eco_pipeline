@@ -18,17 +18,11 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "rclone" / "rclone.conf"
 COPY_TIMEOUT = 1800
 DELETE_TIMEOUT = 300
 
-CONF_TEMPLATE = """[{remote}]
-type = drive
-scope = drive
-client_id = {client_id}
-client_secret = {client_secret}
-token = {token}
-"""
-
 
 def _default_run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    return subprocess.run(  # noqa: S603 - single choke point; callers pass list-form only
+        cmd, capture_output=True, text=True, timeout=timeout, check=False
+    )
 
 
 class RcloneSyncRunner:
@@ -140,7 +134,6 @@ class RcloneSyncRunner:
 
 
 __all__ = [
-    "CONF_TEMPLATE",
     "COPY_TIMEOUT",
     "DEFAULT_CONFIG_PATH",
     "DELETE_TIMEOUT",

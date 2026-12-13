@@ -277,7 +277,8 @@ def dir_hash(tree_dir):
 
 
 def check_tree(canonical_dir, generated_dir):
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / "opencode-skills-check"
+    tmp_root = os.environ.get("TMPDIR", "/tmp")  # noqa: S108 - env-overridable fallback
+    scratch = Path(tmp_root) / "opencode-skills-check"
     if scratch.exists():
         rmtree(scratch)
     scratch.mkdir(parents=True)

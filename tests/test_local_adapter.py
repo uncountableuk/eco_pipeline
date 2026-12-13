@@ -23,4 +23,4 @@ def test_dash_ids_only():
     import pytest
 
     with pytest.raises(ValueError, match="db_id"):
-        LocalReleaseAdapter("/tmp/x.sqlite", db_id="Has_Caps")
+        LocalReleaseAdapter("x.sqlite", db_id="Has_Caps")

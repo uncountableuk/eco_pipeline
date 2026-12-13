@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from eco_pipeline.codes import DEFAULT_REDACT_KEY_PATTERNS, REDACTION_TOKEN
+from eco_pipeline.interfaces import RunLog as _ContractRunLog
 
 
 class RunLogError(RuntimeError):
@@ -34,7 +35,7 @@ def _slug(text: str) -> str:
     return cleaned or "run"
 
 
-class RunLog:
+class RunLog(_ContractRunLog):
     """Dual-sink run log: JSONL file plus console renderer."""
 
     def __init__(

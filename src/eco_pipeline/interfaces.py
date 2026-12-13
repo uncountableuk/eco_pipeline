@@ -528,6 +528,9 @@ class MediaService:
 class CloudFolder:
     """Registered folder handle: sync per sync_type."""
 
+    local_dir: Path
+    remote_id: str
+
     def sync(self) -> None:
         raise NotImplementedError(_STUB)
 

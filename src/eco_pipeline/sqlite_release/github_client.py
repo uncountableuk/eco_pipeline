@@ -48,6 +48,11 @@ class _GitHubReleaseClient:
         github_token: str,
         api_base: str = "https://api.github.com",
     ) -> None:
+        scheme = urllib.parse.urlsplit(api_base).scheme
+        if scheme not in ("http", "https"):
+            raise ValueError(
+                f"api_base {api_base!r} must use http(s) (test doubles run plain http)"
+            )
         self.github_repo = github_repo
         self.github_token = github_token
         self.api_base = api_base.rstrip("/")
@@ -71,9 +76,9 @@ class _GitHubReleaseClient:
             headers["Content-Length"] = str(len(body))
         last_error: urllib.error.HTTPError | None = None
         for attempt in (0, 1):
-            request = Request(url, data=body, headers=headers, method=method)
+            request = Request(url, data=body, headers=headers, method=method)  # noqa: S310 - scheme allowlisted at construction; fixed API paths
             try:
-                with urlopen(request, timeout=_TIMEOUT) as response:
+                with urlopen(request, timeout=_TIMEOUT) as response:  # noqa: S310 - scheme allowlisted at construction; fixed API paths
                     return response.status, dict(response.headers), response.read()
             except urllib.error.HTTPError as exc:
                 last_error = exc
@@ -81,6 +86,8 @@ class _GitHubReleaseClient:
                     detail = exc.read().decode("utf-8", "replace")[:500]
                     raise GitHubAPIError(exc.code, url, detail) from exc
                 time.sleep(1)
+        if last_error is None:  # pragma: no cover - loop always runs at least once
+            raise GitHubAPIError(0, url, "no response received")
         raise GitHubAPIError(last_error.code, url, "retry exhausted")  # pragma: no cover
 
     def _get_json(self, url: str) -> tuple[int, dict[str, str], object]:
@@ -92,13 +99,15 @@ class _GitHubReleaseClient:
 
     def get_release_by_tag(self, tag: str) -> dict[str, object] | None:
         """Return the release JSON for ``tag``, or None on 404."""
+        url = self._repo_url(f"/releases/tags/{tag}")
         try:
-            _, _, data = self._get_json(self._repo_url(f"/releases/tags/{tag}"))
+            _, _, data = self._get_json(url)
         except GitHubAPIError as exc:
             if exc.status == 404:
                 return None
             raise
-        assert isinstance(data, dict)
+        if not isinstance(data, dict):
+            raise GitHubAPIError(0, url, "release JSON was not an object")
         return data
 
     def list_releases(self, per_page: int = 100) -> list[dict[str, object]]:
@@ -107,7 +116,8 @@ class _GitHubReleaseClient:
         url: str | None = self._repo_url(f"/releases?per_page={per_page}")
         while url is not None:
             _, headers, data = self._get_json(url)
-            assert isinstance(data, list)
+            if not isinstance(data, list):
+                raise GitHubAPIError(0, url, "release listing JSON was not a list")
             releases.extend(data)
             url = _next_link(headers.get("Link"))
         return releases
@@ -127,7 +137,10 @@ class _GitHubReleaseClient:
                 if existing is not None:
                     return existing
             raise
-        assert isinstance(data, dict)
+        if not isinstance(data, dict):
+            raise GitHubAPIError(
+                0, self._repo_url("/releases"), "create-release JSON was not an object"
+            )
         return data
 
     def upload_asset(
@@ -144,13 +157,16 @@ class _GitHubReleaseClient:
             "Content-Length": str(size),
         }
         with open(path, "rb") as handle:
-            request = Request(url, data=handle, headers=headers, method="POST")
+            request = Request(url, data=handle, headers=headers, method="POST")  # noqa: S310 - scheme allowlisted at construction; fixed API paths
             try:
-                with urlopen(request, timeout=_TIMEOUT) as response:
-                    return json.loads(response.read().decode("utf-8"))
+                with urlopen(request, timeout=_TIMEOUT) as response:  # noqa: S310 - scheme allowlisted at construction; fixed API paths
+                    data = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:500]
                 raise GitHubAPIError(exc.code, url, detail) from exc
+        if not isinstance(data, dict):
+            raise GitHubAPIError(0, url, "upload JSON was not an object")
+        return data
 
     def delete_asset(self, asset_id: int) -> None:
         """Delete one release asset (idempotent: 404 is ignored)."""
@@ -183,7 +199,7 @@ class _GitHubReleaseClient:
         and requests bytes; the signed redirect target carries its own
         authorization, so urllib stripping the header cross-host is fine.
         """
-        request = urllib.request.Request(
+        request = urllib.request.Request(  # noqa: S310 - scheme allowlisted at construction; fixed API paths
             url,
             headers={
                 "Authorization": f"Bearer {self.github_token}",
@@ -192,7 +208,10 @@ class _GitHubReleaseClient:
             method="GET",
         )
         try:
-            with urlopen(request, timeout=_TIMEOUT) as response, open(dest_tmp, "wb") as fh:
+            with (
+                urlopen(request, timeout=_TIMEOUT) as response,  # noqa: S310 - scheme allowlisted; fixed API paths
+                open(dest_tmp, "wb") as fh,
+            ):
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:

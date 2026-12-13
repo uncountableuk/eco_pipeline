@@ -30,7 +30,7 @@ from sync_skills import (
 FRONTMATTER = (
     "---\nname: {name}\ndescription: {desc}\nscope: {scope}\n{project_line}---\n\n# {title}\n"
 )
-SCRATCH_BASE = Path("/tmp/opencode/sync-skills-tests")
+SCRATCH_BASE = Path("/tmp/opencode/sync-skills-tests")  # noqa: S108 - designated scratch root
 
 
 def make_skill(

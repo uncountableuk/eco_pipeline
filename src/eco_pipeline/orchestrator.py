@@ -17,9 +17,10 @@ import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, NoReturn
 
 from eco_pipeline.interfaces import BatchReport, FieldSpec
+from eco_pipeline.runlog import RunLog
 
 SUPPORTED_TYPES = ("int", "float", "str", "bool", "date", "datetime", "media_ref")
 
@@ -34,16 +35,31 @@ _TYPE_SQL = {
 }
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# SQL identifiers (table/column/view names) are interpolated into DDL and
+# queries throughout the orchestrator: anything outside this charset fails
+# fast at registration, never inside a query (see S608 notes at use sites).
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
     """Fail loudly on not-yet-implemented types (``json``/``fk``)."""
     if not spec:
         raise ValueError(f"table {table_id!r} registered an empty schema")
+    if not _IDENTIFIER_RE.match(table_id):
+        raise ValueError(
+            f"table {table_id!r} must match [A-Za-z_][A-Za-z0-9_]* (SQL identifiers"
+            " are interpolated; anything else fails fast here, never in a query)"
+        )
     seen: set[str] = set()
     for field in spec:
         if not field.name or not isinstance(field.name, str):
             raise ValueError(f"table {table_id!r} has a field with an empty name")
+        if not _IDENTIFIER_RE.match(field.name):
+            raise ValueError(
+                f"table {table_id!r} field {field.name!r} must match"
+                " [A-Za-z_][A-Za-z0-9_]* (SQL identifiers are interpolated;"
+                " anything else fails fast here, never in a query)"
+            )
         if field.name in seen:
             raise ValueError(f"table {table_id!r} duplicates field {field.name!r}")
         seen.add(field.name)
@@ -121,7 +137,8 @@ def _allocate_media(conn: sqlite3.Connection, name: str) -> int:
         return int(row[0])
     cursor = conn.execute("INSERT INTO media_index (name, status) VALUES (?, 'pending')", (name,))
     media_id = cursor.lastrowid
-    assert media_id is not None
+    if media_id is None:
+        raise RuntimeError("media_index INSERT produced no rowid")
     return media_id
 
 
@@ -193,13 +210,15 @@ def _validate_value(
     raise ValueError(f"{where}: unsupported field type {kind!r}")
 
 
-def _fail(log, code: str, message: str) -> Any:
+def _fail(log: RunLog, code: str, message: str) -> NoReturn:
     """Emit the failure code (``log.error`` raises) — the line after never runs."""
     log.error(code, message)
     raise AssertionError(f"unreachable: {code}")  # pragma: no cover - log.error raises
 
 
-def _call_map_fn(map_fn: Callable, rows: list[dict], emit: Callable) -> list[dict]:
+def _call_map_fn(
+    map_fn: Callable[..., Any], rows: list[dict[str, Any]], emit: Callable[..., Any]
+) -> Any:
     try:
         params = list(inspect.signature(map_fn).parameters.values())
     except (TypeError, ValueError):
@@ -236,7 +255,9 @@ def read_standard_rows(
     cols = ", ".join(f'"{name}"' for name in names)
     return [
         dict(zip(names, row, strict=True))
-        for row in conn.execute(f'SELECT {cols} FROM "{table_id}" ORDER BY rowid')
+        for row in conn.execute(
+            f'SELECT {cols} FROM "{table_id}" ORDER BY rowid'  # noqa: S608 - allowlisted
+        )
     ]
 
 
@@ -265,7 +286,7 @@ def run_table_transform(
     spec: Sequence[FieldSpec],
     plans: Sequence[tuple[str, Callable, str]],
     clock_now: str,
-    log,
+    log: RunLog,
     ingest_batch_id: int | None,
     code_commit: str | None = None,
 ) -> BatchReport:
@@ -299,7 +320,7 @@ def run_table_transform(
             message: str,
             offender: Any,
             *,
-            _staged: list = staged,
+            _staged: list[tuple[Any, ...]] = staged,
             _version: str = version,
         ) -> None:
             """Quarantine one mapped row (trap (c)); the caller skips it."""
@@ -420,9 +441,10 @@ def run_table_transform(
     ):
         return BatchReport(batch_id=None, kind="transform", tables_affected=[table_id])
 
-    conn.execute(f'DELETE FROM "{table_id}"')
+    conn.execute(f'DELETE FROM "{table_id}"')  # noqa: S608 - allowlisted table
+    insert_sql = f'INSERT INTO "{table_id}" ({columns}) VALUES ({placeholders})'  # noqa: S608 - allowlisted
     conn.executemany(
-        f'INSERT INTO "{table_id}" ({columns}) VALUES ({placeholders})',
+        insert_sql,
         [[row[field.name] for field in spec] for row in proposed],
     )
     batch_id = conn.execute(
@@ -430,7 +452,8 @@ def run_table_transform(
         " detail_json) VALUES ('transform', 1, ?, ?, ?, ?)",
         (code_commit, clock_now, clock_now, json.dumps({"reconciled_ingest": reconciled})),
     ).lastrowid
-    assert batch_id is not None
+    if batch_id is None:
+        raise RuntimeError("transform batch INSERT produced no rowid")
     conn.execute(
         "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)", (batch_id, table_id)
     )

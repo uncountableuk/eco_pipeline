@@ -8,24 +8,32 @@ and offers the managed-write escape hatch with mandatory receipts.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from eco_pipeline import orchestrator
 from eco_pipeline.interfaces import (
     BatchReport,
+    Clock,
     DataSource as _DataSource,
     FieldSpec,
     FileSource,
+    MediaArchive,
+    MediaService as _MediaService,
     MergePolicy,
     OnError,
+    ReleaseAdapter,
     Table as _Table,
     TableSet as _TableSet,
 )
 from eco_pipeline.rawstore import RawLoad, RawStore, ensure_schema
+from eco_pipeline.runlog import RunLog
 
 _VALID_MERGE = ("first_version_wins", "latest_version_wins", "append_only")
 _VALID_ON_ERROR = ("fail", "quarantine")
@@ -52,12 +60,12 @@ class TableSet(_TableSet):
         self,
         name: str,
         db_id: str,
-        handle,
+        handle: ReleaseAdapter,
         *,
-        clock,
-        log,
+        clock: Clock,
+        log: RunLog,
         code_commit: str | None = None,
-        media_archive=None,
+        media_archive: MediaArchive | None = None,
     ) -> None:
         self._name = name
         self._db_id = db_id
@@ -87,23 +95,28 @@ class TableSet(_TableSet):
         """Declare a SQL view, recreated around every table build."""
         if name in self._views:
             raise ValueError(f"tableset {self._name!r} already has view {name!r}")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""):
+            raise ValueError(
+                f"tableset {self._name!r} view {name!r} must match"
+                " [A-Za-z_][A-Za-z0-9_]* (view names are interpolated; fail fast here)"
+            )
         if not sql or not isinstance(sql, str):
             raise ValueError(f"tableset {self._name!r} view {name!r} needs SQL text")
         self._views[name] = sql
 
-    def open_db(self) -> AbstractContextManager:
+    def open_db(self) -> AbstractContextManager[Path]:
         """Sanctioned read path: the factory handle's ``read_path``."""
         return self._handle.read_path()
 
-    def write_connection(self) -> AbstractContextManager:
+    def write_connection(self) -> AbstractContextManager[sqlite3.Connection]:
         """Managed-write escape hatch: raw connection, receipted writes."""
         return self._WriteConnection(self)
 
-    class _WriteConnection(AbstractContextManager):
+    class _WriteConnection(AbstractContextManager[sqlite3.Connection]):
         def __init__(self, tableset: TableSet) -> None:
             self._tableset = tableset
-            self._stack = None
-            self._conn = None
+            self._stack: AbstractContextManager[Path] | None = None
+            self._conn: sqlite3.Connection | None = None
 
         def __enter__(self) -> sqlite3.Connection:
             self._stack = self._tableset._handle.write_path()
@@ -113,16 +126,22 @@ class TableSet(_TableSet):
             ensure_schema(self._conn)
             return self._conn
 
-        def __exit__(self, *exc: Any) -> None:
-            assert self._conn is not None and self._stack is not None
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_value: BaseException | None,
+            traceback: TracebackType | None,
+        ) -> None:
+            if self._conn is None or self._stack is None:
+                raise RuntimeError("write_connection used outside its context")
             try:
-                if exc[0] is None:
+                if exc_type is None:
                     self._conn.commit()
                 else:
                     self._conn.rollback()
             finally:
                 self._conn.close()
-                self._stack.__exit__(*exc)
+                self._stack.__exit__(exc_type, exc_value, traceback)
 
     def _validate_managed(self, conn: sqlite3.Connection, table_id: str) -> None:
         table = self._tables.get(table_id)
@@ -130,7 +149,7 @@ class TableSet(_TableSet):
             return
         names = [f.name for f in table.spec]
         rows = conn.execute(
-            f'SELECT {", ".join(f"""\"{n}\"""" for n in names)} FROM "{table_id}"'
+            f'SELECT {", ".join(f"""\"{n}\"""" for n in names)} FROM "{table_id}"'  # noqa: S608 - allowlisted
         ).fetchall()
         seen: set[tuple] = set()
         pk_fields = [f.name for f in table.spec if f.pk]
@@ -177,7 +196,8 @@ class TableSet(_TableSet):
                 " detail_json) VALUES ('transform', 1, ?, ?, ?, ?)",
                 (self._code_commit, now, now, json.dumps(merged)),
             ).lastrowid
-            assert batch_id is not None
+            if batch_id is None:
+                raise RuntimeError("managed-write batch INSERT produced no rowid")
             conn.execute(
                 "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
                 (batch_id, table_id),
@@ -219,7 +239,7 @@ class TableSet(_TableSet):
                     report = store.load(rawloads, _commit=False)
                     for name in self._views:
                         conn.execute(f'DROP VIEW IF EXISTS "{name}"')
-                    transform_report = orchestrator.run_table_transform(
+                    orchestrator.run_table_transform(
                         conn,
                         table_id=table.name,
                         spec=table.spec,
@@ -232,7 +252,6 @@ class TableSet(_TableSet):
                         ingest_batch_id=report.batch_id,
                         code_commit=self._code_commit,
                     )
-                    assert transform_report is not None
                     for view_name, sql in self._views.items():
                         conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
                         conn.execute(f'CREATE VIEW "{view_name}" AS {sql}')
@@ -285,7 +304,7 @@ class TableSet(_TableSet):
         """Explicit publish (production handles publish via ``write_path``)."""
 
     @property
-    def media(self):
+    def media(self) -> _MediaService:
         """Read side for this DB: ``serve`` / ``retry`` (serve lands Slice 3)."""
         from eco_pipeline.media import MediaService
 
@@ -369,7 +388,11 @@ class Table(_Table):
 
     def data_source_load_order(self, *sources: _DataSource) -> None:
         """Pin the load order: exactly the registered set, no silent subsets."""
-        ordered = [s._bound for s in sources]
+        ordered: list[_BoundSource] = []
+        for s in sources:
+            if not isinstance(s, DataSource):
+                raise ValueError(f"table {self._name!r} load order takes DataSources of this table")
+            ordered.append(s._bound)
         if {id(b) for b in ordered} != {id(b) for b in self._sources} or len(ordered) != len(
             self._sources
         ):
