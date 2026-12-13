@@ -51,7 +51,8 @@ assumed knowledge, every decision recorded on the issue.
 
 ## Gates
 
-- `make lint` — ruff, zero errors AND warnings.
+- `make lint` — ruff (incl. `S` security rules), zero errors AND warnings.
+- `make mypy` — strict types, zero errors.
 - `make test` — pytest, verbose OK, zero skipped. Never touches the
   network (E2E lives in `make e2e`, opt-in with a token).
 - `make coverage-gate` — 80%+ (day-1 bar; raise when the suite matures).
