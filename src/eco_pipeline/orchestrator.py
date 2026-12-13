@@ -240,12 +240,30 @@ def read_standard_rows(
     ]
 
 
+def _resolve_quarantine_batch(
+    conn: sqlite3.Connection, table_id: str, ingest_batch_id: int | None
+) -> int:
+    if ingest_batch_id is not None:
+        return ingest_batch_id
+    row = conn.execute(
+        "SELECT MAX(bt.batch_id) FROM batch_tables bt JOIN batches b"
+        " ON b.batch_id = bt.batch_id"
+        " WHERE bt.table_id = ? AND b.kind = 'ingest' AND b.ok = 1",
+        (table_id,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise ValueError(
+            f"cannot quarantine transform rows for table {table_id!r}: no ingest batch"
+        )
+    return int(row[0])
+
+
 def run_table_transform(
     conn: sqlite3.Connection,
     *,
     table_id: str,
     spec: Sequence[FieldSpec],
-    plans: Sequence[tuple[str, Callable]],
+    plans: Sequence[tuple[str, Callable, str]],
     clock_now: str,
     log,
     ingest_batch_id: int | None,
@@ -255,7 +273,9 @@ def run_table_transform(
 
     Writes a ``transform`` receipt when this run reconciled a newer ingest
     (``ingest_batch_id`` covers the table) or the rows changed; pure no-ops
-    skip with ``batch_id=None``.
+    skip with ``batch_id=None``. Per-source ``on_error='quarantine'`` ALSO
+    applies here (Slice-1 trap (c)): bad values quarantine with payload +
+    error while valid rows proceed; ``'fail'`` (default) fails the run.
     """
     ensure_standard_table(conn, table_id, spec)
     field_by_name = {field.name: field for field in spec}
@@ -265,13 +285,55 @@ def run_table_transform(
         writer(code, message, data or {})
 
     proposed: list[dict] = []
-    for version, map_fn in plans:
+    quarantined = 0
+    for version, map_fn, on_error in plans:
         staged = conn.execute(
             "SELECT source_pk, payload FROM raw WHERE table_id = ? AND version_id = ?"
             " ORDER BY raw_id",
             (table_id, version),
         ).fetchall()
         inputs = [{**json.loads(payload), "__source_pk__": spk} for (spk, payload) in staged]
+
+        def _trap(
+            index: int,
+            message: str,
+            offender: Any,
+            *,
+            _staged: list = staged,
+            _version: str = version,
+        ) -> None:
+            """Quarantine one mapped row (trap (c)); the caller skips it."""
+            nonlocal quarantined
+            if index < len(_staged):
+                payload = _staged[index][1]
+                offender_spk: str | None = _staged[index][0]
+            else:
+                payload = json.dumps(
+                    offender,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    default=str,
+                )
+                offender_spk = None
+            batch = _resolve_quarantine_batch(conn, table_id, ingest_batch_id)
+            conn.execute(
+                "INSERT INTO raw_quarantine (batch_id, table_id, version_id, source_pk,"
+                " payload, error_code, error_detail, quarantined_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    batch,
+                    table_id,
+                    _version,
+                    offender_spk,
+                    payload,
+                    "TRANSFORM_VALIDATION_FAILED",
+                    message,
+                    clock_now,
+                ),
+            )
+            quarantined += 1
+
         try:
             outputs = _call_map_fn(map_fn, inputs, _emit)
         except Exception as exc:
@@ -288,24 +350,28 @@ def run_table_transform(
             )
         for index, out in enumerate(outputs):
             if not isinstance(out, dict):
-                _fail(
-                    log,
-                    "TRANSFORM_VALIDATION_FAILED",
+                message = (
                     f"table {table_id!r} version {version!r} ordinal {index}:"
-                    " mapped row is not a dict",
+                    " mapped row is not a dict"
                 )
+                if on_error == "quarantine":
+                    _trap(index, message, out)
+                    continue
+                _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
             spk = out.pop("__source_pk__", None)
             label = f"ordinal {index}" if spk is None else f"ordinal {index} (source_pk {spk!r})"
             unknown = [k for k in out if k not in field_by_name]
             if unknown:
-                _fail(
-                    log,
-                    "TRANSFORM_VALIDATION_FAILED",
-                    f"table {table_id!r} version {version!r} {label}: unknown columns {unknown}",
+                message = (
+                    f"table {table_id!r} version {version!r} {label}: unknown columns {unknown}"
                 )
+                if on_error == "quarantine":
+                    _trap(index, message, out)
+                    continue
+                _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
             row: dict[str, Any] = {}
-            for field in spec:
-                try:
+            try:
+                for field in spec:
                     row[field.name] = _validate_value(
                         field,
                         out.get(field.name),
@@ -314,9 +380,19 @@ def run_table_transform(
                         ordinal=index,
                         label=label,
                     )
-                except ValueError as exc:
-                    _fail(log, "TRANSFORM_VALIDATION_FAILED", str(exc))
+            except ValueError as exc:
+                if on_error == "quarantine":
+                    _trap(index, str(exc), out)
+                    continue
+                _fail(log, "TRANSFORM_VALIDATION_FAILED", str(exc))
             proposed.append(row)
+
+    if quarantined:
+        log.warn(
+            "QUARANTINE_ROW",
+            f"{quarantined} transform rows quarantined",
+            {"table": table_id, "quarantined": quarantined, "batch_id": ingest_batch_id},
+        )
 
     for row in proposed:
         for field in spec:

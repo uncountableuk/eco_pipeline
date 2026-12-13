@@ -409,6 +409,61 @@ def test_media_ref_allocates_pending_index_rows(tmp_path):
             conn.close()
 
 
+def test_transform_quarantine_triages_bad_values(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "d": r["d"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("d", "date")],
+        rows=[{"id": "A", "d": "2026-05-17"}, {"id": "B", "d": "not-a-date"}],
+        map_fn=_passthrough,
+        on_error="quarantine",
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM items").fetchall() == [("A",)]
+            quarantined = conn.execute(
+                "SELECT source_pk, error_code, payload FROM raw_quarantine"
+            ).fetchall()
+            assert len(quarantined) == 1
+            assert quarantined[0][0] == "B"
+            assert quarantined[0][1] == "TRANSFORM_VALIDATION_FAILED"
+            assert json.loads(quarantined[0][2])["d"] == "not-a-date"
+        finally:
+            conn.close()
+    codes = [
+        line
+        for line in pipe.log.path.read_text(encoding="utf-8").splitlines()
+        if "QUARANTINE_ROW" in line
+    ]
+    assert len(codes) == 1
+    assert json.loads(codes[0])["data"]["quarantined"] == 1
+    assert tableset.is_consumable() is True
+
+
+def test_transform_fail_mode_still_fails_run(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "d": r["d"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("d", "date")],
+        rows=[{"id": "A", "d": "2026-05-17"}, {"id": "B", "d": "not-a-date"}],
+        map_fn=_passthrough,
+    )
+    with pytest.raises(RunLogError, match="TRANSFORM_VALIDATION_FAILED"):
+        tableset.load_all()
+
+
 def test_decoder_expands_non_record_members(tmp_path):
     from eco_pipeline.rawstore import RawLoad, RawStore
     from tests.fakes import ManualClock

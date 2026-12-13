@@ -220,7 +220,10 @@ class TableSet(_TableSet):
                         conn,
                         table_id=table.name,
                         spec=table.spec,
-                        plans=[(src.version, src.map_fn) for src in table.ordered_sources()],
+                        plans=[
+                            (src.version, src.map_fn, src.on_error)
+                            for src in table.ordered_sources()
+                        ],
                         clock_now=self._clock.utcnow().isoformat(),
                         log=self._log,
                         ingest_batch_id=report.batch_id,
