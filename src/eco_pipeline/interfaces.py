@@ -338,7 +338,15 @@ class ReleaseAdapter(Protocol):
     def write_path(self) -> AbstractContextManager[Path]: ...
 
 
-ReleaseAdapterFactory = Callable[[str], ReleaseAdapter]
+class ReleaseAdapterFactory(Protocol):
+    """Builds per-db handles; `exists` is side-effect-free local presence.
+
+    Probing (media rebuild discovery) uses `exists` — it must never create
+    files or touch the network, unlike `__call__` which resolves/creates.
+    """
+
+    def __call__(self, db_id: str) -> ReleaseAdapter: ...
+    def exists(self, db_id: str) -> bool: ...
 
 
 class Clock(Protocol):

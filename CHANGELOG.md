@@ -36,6 +36,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Rebuild probing no longer materialises shards: `MediaArchive.archive_exists`
+  probes via the factory's side-effect-free `exists` (no creation, no network)
+  instead of handle construction, which resolve-or-creates. The first real
+  staging run looped forever creating thousands of empty shards without
+  storing a single photo. `ReleaseAdapterFactory` is now a Protocol with
+  `__call__` + `exists`; production and local factories implement both.
+
 - Media archives share the tableset handle fallback: without an injected
   factory, shards resolve via the same connect/local rule (publish needs
   repo + token, else local) instead of failing at first backfill with a

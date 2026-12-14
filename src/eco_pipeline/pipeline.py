@@ -58,6 +58,72 @@ def _git_head(code_repo_path: str | Path | None) -> str | None:
     return None
 
 
+class _ConnectFactory:
+    """Production factory: resolve-or-create per db; presence is local-only."""
+
+    def __init__(
+        self,
+        data_root: Path,
+        github_repo: str,
+        github_token: str,
+        code_repo_path: Path | str,
+        dev_mode: bool,
+    ) -> None:
+        self._data_root = data_root
+        self._github_repo = github_repo
+        self._github_token = github_token
+        self._code_repo_path = code_repo_path
+        self._dev_mode = dev_mode
+
+    def _db_path(self, db_id: str) -> Path:
+        return self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite"
+
+    def __call__(self, db_id: str) -> ReleaseAdapter:
+        from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+        return SQLiteReleaseAdapter.connect(
+            self._db_path(db_id),
+            self._github_repo,
+            db_id,
+            github_token=self._github_token,
+            code_repo_path=self._code_repo_path or ".",
+            dev_mode=self._dev_mode,
+            create_if_missing=True,
+        )  # pragma: no cover - network path, covered by make e2e
+
+    def exists(self, db_id: str) -> bool:
+        """Local presence only: never creates files, never touches the network."""
+        from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+        probe = SQLiteReleaseAdapter(
+            db_path=self._db_path(db_id),
+            github_repo=self._github_repo,
+            db_id=db_id,
+            github_token=self._github_token,
+            code_repo_path=self._code_repo_path or ".",
+            dev_mode=self._dev_mode,
+        )
+        if self._dev_mode:
+            return probe.sandbox_path.exists() or probe.db_path.exists()
+        return probe.db_path.exists()
+
+
+class _LocalFactory:
+    """Local-only factory: plain files under the data root."""
+
+    def __init__(self, data_root: Path) -> None:
+        self._data_root = data_root
+
+    def _db_path(self, db_id: str) -> Path:
+        return self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite"
+
+    def __call__(self, db_id: str) -> ReleaseAdapter:
+        return LocalReleaseAdapter(self._db_path(db_id), db_id=db_id)
+
+    def exists(self, db_id: str) -> bool:
+        return self._db_path(db_id).exists()
+
+
 class Pipeline(_Pipeline):
     """Rooted object graph: register tablesets, archives, folders; run."""
 
@@ -164,28 +230,10 @@ class Pipeline(_Pipeline):
                     f"{owner} sets publish_to_github=True: github_repo"
                     " and github_token are required"
                 )
-
-            def _connect(db_id: str) -> ReleaseAdapter:
-                from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
-
-                return SQLiteReleaseAdapter.connect(
-                    self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite",
-                    github_repo,
-                    db_id,
-                    github_token=github_token,
-                    code_repo_path=code_repo_path or ".",
-                    dev_mode=self._dev_mode,
-                    create_if_missing=True,
-                )  # pragma: no cover - network path, covered by make e2e
-
-            return _connect
-
-        def _local(db_id: str) -> ReleaseAdapter:
-            return LocalReleaseAdapter(
-                self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite", db_id=db_id
+            return _ConnectFactory(
+                self._data_root, github_repo, github_token, code_repo_path or ".", self._dev_mode
             )
-
-        return _local
+        return _LocalFactory(self._data_root)
 
     def _build_handle(
         self,

@@ -1,6 +1,8 @@
 """Media backfill/serve/retry (Slice 3): shards, re-attach, placeholders, receipts."""
 
 import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -239,3 +241,81 @@ def test_archive_publish_without_credentials_fails_loudly(tmp_path):
     pipe = _dev_pipe(tmp_path)
     with pytest.raises(ValueError, match="github_repo"):
         pipe.register_media_archive("survey-media", publish_to_github=True)
+
+
+class _CreatingHandle:
+    """Handle whose construction materialises the file, like the real connect."""
+
+    def __init__(self, path):
+        self._path = Path(path)
+
+    @contextmanager
+    def read_path(self):
+        yield self._path
+
+    @contextmanager
+    def write_path(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        yield self._path
+
+
+class _CreatingFactory:
+    """Mimics resolve-or-create handles: `__call__` creates, `exists` only checks."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.calls = []
+
+    def __call__(self, db_id):
+        self.calls.append(db_id)
+        path = self.root / f"{db_id}.sqlite"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(path))
+            conn.close()
+        return _CreatingHandle(path)
+
+    def exists(self, db_id):
+        return (self.root / f"{db_id}.sqlite").exists()
+
+
+def test_rebuild_probing_never_creates_shards(tmp_path):
+    """Regression: blank-index probing must terminate without materialising shards.
+
+    The first real staging run created thousands of empty shards and never
+    stored a photo: probing went through handle construction, which
+    resolve-or-creates, so the probe kept finding what it had just made.
+    """
+    from eco_pipeline.interfaces import FieldSpec
+    from eco_pipeline.pipeline import Pipeline
+
+    factory = _CreatingFactory(tmp_path / "shards")
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="media-probe",
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    placeholders = tmp_path / "placeholders"
+    placeholders.mkdir()
+    (placeholders / "image_not_uploaded.jpg").write_bytes(b"default")
+    archive = pipe.register_media_archive(
+        "survey-media",
+        source_adapter=_StubMedia(blobs={"a.jpg": b"a-bytes"}),
+        placeholders_dir=placeholders,
+        default_placeholder="image_not_uploaded.jpg",
+    )
+    tableset = pipe.register_tableset("ts", db_id="ts-db", media_archive=archive)
+    tableset.register_table(
+        "photos", schema=[FieldSpec("name", "str", pk=True), FieldSpec("shot", "media_ref")]
+    )
+    with tableset.write_connection() as conn:
+        conn.execute("INSERT INTO media_index (name, status) VALUES ('a.jpg', 'pending')")
+    report = tableset.media.backfill()
+    assert report.kind == "media"
+    assert tableset.media.serve("a.jpg").data == b"a-bytes"
+    written = sorted(p.name for p in (tmp_path / "shards").glob("survey-media-*.sqlite"))
+    assert written == ["survey-media-0001.sqlite"], written
+    shard_calls = [c for c in factory.calls if c.startswith("survey-media-")]
+    assert shard_calls and set(shard_calls) == {"survey-media-0001"}, shard_calls

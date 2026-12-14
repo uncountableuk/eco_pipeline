@@ -78,6 +78,25 @@ class MediaArchive(_MediaArchive):
             )
         return self._factory(self.shard_db_id(seq))
 
+    def archive_exists(self, seq: int) -> bool:
+        """Side-effect-free shard presence for rebuild probing.
+
+        Handle construction can create (resolve-or-create) and read can cost
+        a network round-trip, so probing must never go through them: the
+        factory's `exists` answers from local presence alone. Factories
+        without `exists` fall back to the legacy construct-and-check probe.
+        """
+        if self._factory is None:
+            raise RuntimeError(
+                f"media archive {self.archive_id!r} has no release_adapter_factory:"
+                " pass Pipeline's factory at register_media_archive"
+            )
+        exists = getattr(self._factory, "exists", None)
+        if exists is None:
+            with self.archive_handle(seq).read_path() as path:
+                return Path(path).exists()
+        return bool(exists(self.shard_db_id(seq)))
+
 
 class MediaService(_MediaService):
     """Read side + backfill against one tableset DB (Slice 3).
@@ -129,17 +148,14 @@ class MediaService(_MediaService):
         A blank index with shipped archives (fresh-machine rebuild) probes
         ``0001, 0002, …`` until the first missing handle. Probing stops at
         the first gap, so a populated index never triggers extra probes.
+        Probing goes through `archive_exists` (side-effect-free): handle
+        construction can resolve-or-create, which would otherwise make the
+        probe loop create what it looks for, forever.
         """
         seqs = set(self._known_seqs(conn, archive))
         if not seqs:
             probe = 1
-            while True:
-                try:
-                    with archive.archive_handle(probe).read_path() as path:
-                        if not Path(path).exists():
-                            break
-                except Exception:
-                    break
+            while archive.archive_exists(probe):
                 seqs.add(probe)
                 probe += 1
         return sorted(seqs)

@@ -137,7 +137,10 @@ class SyncRunner(Protocol):
 class ReleaseAdapter(Protocol):   # wraps the real SQLiteReleaseAdapter API verbatim
     def read_path(self) -> AbstractContextManager[Path]: ...
     def write_path(self) -> AbstractContextManager[Path]: ...
-ReleaseAdapterFactory = Callable[[str], ReleaseAdapter]
+class ReleaseAdapterFactory(Protocol):
+    def __call__(self, db_id: str) -> ReleaseAdapter: ...
+    def exists(self, db_id: str) -> bool: ...   # side-effect-free local presence;
+        # probing uses this — never file creation, never network
 # factory("main"), factory("media-current"), factory("media-0001"), ...
 
 class Clock(Protocol):
@@ -235,6 +238,7 @@ class DataSource:
     def source(self) -> FileSource: ...      # .load_records() directly callable
 
 class MediaArchive: ...    # handle from register_media_archive; shards derived via factory
+    # archive_exists(seq): side-effect-free probe (factory `exists`, no create, no net)
 class CloudFolder: ...     # handle; .sync() per sync_type (deferred_subdirs only on publish)
 class RunLog: ...          # info/warn/error + span(); central redaction; engine + <PROJECT>_* codes
 ```

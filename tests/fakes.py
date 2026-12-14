@@ -116,6 +116,9 @@ class FakeReleaseAdapterFactory:
             self.handles[db_id] = FakeReleaseAdapter(self.root / f"{db_id}.sqlite", self.events)
         return self.handles[db_id]
 
+    def exists(self, db_id: str) -> bool:
+        return (self.root / f"{db_id}.sqlite").exists()
+
 
 class FakeSyncRunner:
     """Records sync calls; optional local-dir copy to mimic convergence."""

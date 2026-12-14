@@ -1,5 +1,7 @@
 """Tests for adapter wiring: validation, derived paths, no-I/O construction."""
 
+from pathlib import Path
+
 import pytest
 
 from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
@@ -121,3 +123,34 @@ def test_fetch_db_to_stages_beside_dest_same_filesystem(tmp_path, monkeypatch):
     adapter._fetch_db_to(dest, _FakeClient(), release, metadata)
     assert dest.read_bytes() == payload
     assert staged_dirs and all(d == dest.parent for d in staged_dirs)
+
+
+def test_connect_factory_exists_is_local_only(tmp_path):
+    from eco_pipeline.pipeline import _ConnectFactory, _LocalFactory
+
+    local = _LocalFactory(tmp_path / "data")
+    assert local.exists("master") is False
+    with local("master").write_path() as path:
+        Path(path).touch()
+    assert local.exists("master") is True
+
+    prod = _ConnectFactory(tmp_path / "data", "o/r", "tok", tmp_path, dev_mode=False)
+    assert prod.exists("unmade") is False  # no network, no creation
+    assert not (tmp_path / "data" / "db" / "unmade.sqlite").exists()
+
+    dev = _ConnectFactory(tmp_path / "data", "o/r", "tok", tmp_path, dev_mode=True)
+    assert dev.exists("unmade") is False
+
+
+def test_media_publish_without_repo_or_token_fails_loudly(tmp_path):
+    from eco_pipeline.pipeline import Pipeline
+    from tests.fakes import FakeSyncRunner, ManualClock
+
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="media-guard",
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    with pytest.raises(ValueError, match="github_repo"):
+        pipe.register_media_archive("x", publish_to_github=True, github_repo="o/r")
