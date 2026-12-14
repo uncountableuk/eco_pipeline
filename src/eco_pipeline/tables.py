@@ -236,7 +236,8 @@ class TableSet(_TableSet):
                         )
                         for src in table.ordered_sources()
                     ]
-                    report = store.load(rawloads, _commit=False)
+                    table_order = {table.name: [src.version for src in table.ordered_sources()]}
+                    report = store.load(rawloads, _commit=False, table_order=table_order)
                     for name in self._views:
                         conn.execute(f'DROP VIEW IF EXISTS "{name}"')
                     orchestrator.run_table_transform(
@@ -244,7 +245,12 @@ class TableSet(_TableSet):
                         table_id=table.name,
                         spec=table.spec,
                         plans=[
-                            (src.version, src.map_fn, src.on_error)
+                            orchestrator._VersionPlan(
+                                version=src.version,
+                                map_fn=src.map_fn,
+                                on_error=src.on_error,
+                                merge_policy=src.merge_policy,
+                            )
                             for src in table.ordered_sources()
                         ],
                         clock_now=self._clock.utcnow().isoformat(),

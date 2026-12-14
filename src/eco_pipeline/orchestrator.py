@@ -16,6 +16,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, NoReturn
 
@@ -279,12 +280,20 @@ def _resolve_quarantine_batch(
     return int(row[0])
 
 
+@dataclass(frozen=True)
+class _VersionPlan:
+    version: str
+    map_fn: Callable[..., list[dict[str, Any]]]
+    on_error: str
+    merge_policy: str
+
+
 def run_table_transform(
     conn: sqlite3.Connection,
     *,
     table_id: str,
     spec: Sequence[FieldSpec],
-    plans: Sequence[tuple[str, Callable, str]],
+    plans: Sequence[_VersionPlan],
     clock_now: str,
     log: RunLog,
     ingest_batch_id: int | None,
@@ -297,6 +306,9 @@ def run_table_transform(
     skip with ``batch_id=None``. Per-source ``on_error='quarantine'`` ALSO
     applies here (Slice-1 trap (c)): bad values quarantine with payload +
     error while valid rows proceed; ``'fail'`` (default) fails the run.
+    ``latest_version_wins`` sources skip ``source_pk``s superseded by a
+    later version; ``append_only`` stages every row (history preserved) and
+    duplicate target PKs fail loudly — the mapping is expected to aggregate.
     """
     ensure_standard_table(conn, table_id, spec)
     field_by_name = {field.name: field for field in spec}
@@ -307,27 +319,51 @@ def run_table_transform(
 
     proposed: list[dict] = []
     quarantined = 0
-    for version, map_fn, on_error in plans:
-        staged = conn.execute(
-            "SELECT source_pk, payload FROM raw WHERE table_id = ? AND version_id = ?"
-            " ORDER BY raw_id",
-            (table_id, version),
-        ).fetchall()
+    pk_fields = [field.name for field in spec if field.pk]
+    seen_target_pks: set[tuple] = set()
+    staged_by_version: dict[str, list[tuple[str, str]]] = {}
+    for plan in plans:
+        staged_by_version[plan.version] = [
+            (spk, payload)
+            for (spk, payload) in conn.execute(
+                "SELECT source_pk, payload FROM raw WHERE table_id = ? AND version_id = ?"
+                " ORDER BY raw_id",
+                (table_id, plan.version),
+            ).fetchall()
+        ]
+    for plan_index, plan in enumerate(plans):
+        version, map_fn, on_error = plan.version, plan.map_fn, plan.on_error
+        staged = staged_by_version[version]
+        # A row is superseded when a LATER version claims it under
+        # latest_version_wins (that claim is authoritative regardless of
+        # this version's own policy). first_version_wins relies on ingest
+        # ballast; append_only keeps history in raw, so neither suppresses.
+        superseded: set[str] = set()
+        for later in plans[plan_index + 1 :]:
+            if later.merge_policy == "latest_version_wins":
+                superseded.update(spk for (spk, _) in staged_by_version[later.version])
+        staged = [(spk, payload) for (spk, payload) in staged if spk not in superseded]
+        staged_by_spk = {spk: payload for (spk, payload) in staged}
         inputs = [{**json.loads(payload), "__source_pk__": spk} for (spk, payload) in staged]
 
         def _trap(
             index: int,
+            spk: str | None,
             message: str,
             offender: Any,
             *,
-            _staged: list[tuple[Any, ...]] = staged,
+            _staged: list[tuple[str, str]] = staged,
+            _by_spk: dict[str, str] = staged_by_spk,
             _version: str = version,
         ) -> None:
             """Quarantine one mapped row (trap (c)); the caller skips it."""
             nonlocal quarantined
-            if index < len(_staged):
+            if spk is not None and spk in _by_spk:
+                payload = _by_spk[spk]
+                offender_spk: str | None = spk
+            elif index < len(_staged):
                 payload = _staged[index][1]
-                offender_spk: str | None = _staged[index][0]
+                offender_spk = _staged[index][0]
             else:
                 payload = json.dumps(
                     offender,
@@ -382,10 +418,12 @@ def run_table_transform(
                     " mapped row is not a dict"
                 )
                 if on_error == "quarantine":
-                    _trap(index, message, out)
+                    _trap(index, None, message, out)
                     continue
                 _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
             spk = out.pop("__source_pk__", None)
+            if not isinstance(spk, str):
+                spk = None
             label = f"ordinal {index}" if spk is None else f"ordinal {index} (source_pk {spk!r})"
             unknown = [k for k in out if k not in field_by_name]
             if unknown:
@@ -393,7 +431,7 @@ def run_table_transform(
                     f"table {table_id!r} version {version!r} {label}: unknown columns {unknown}"
                 )
                 if on_error == "quarantine":
-                    _trap(index, message, out)
+                    _trap(index, spk, message, out)
                     continue
                 _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
             row: dict[str, Any] = {}
@@ -407,9 +445,17 @@ def run_table_transform(
                         ordinal=index,
                         label=label,
                     )
+                if pk_fields:
+                    target_key = tuple(row[name] for name in pk_fields)
+                    if target_key in seen_target_pks:
+                        raise ValueError(
+                            f"table {table_id!r} version {version!r} {label}:"
+                            f" duplicate target primary key {target_key!r}"
+                        )
+                    seen_target_pks.add(target_key)
             except ValueError as exc:
                 if on_error == "quarantine":
-                    _trap(index, str(exc), out)
+                    _trap(index, spk, str(exc), out)
                     continue
                 _fail(log, "TRANSFORM_VALIDATION_FAILED", str(exc))
             proposed.append(row)

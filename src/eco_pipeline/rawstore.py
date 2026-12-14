@@ -155,13 +155,20 @@ class RawStore:
         self._log = log
 
     def load(
-        self, sources: Sequence[RawLoad], batch_detail: dict | None = None, _commit: bool = True
+        self,
+        sources: Sequence[RawLoad],
+        batch_detail: dict | None = None,
+        _commit: bool = True,
+        table_order: dict[str, list[str]] | None = None,
     ) -> BatchReport:
         """Stream + decode rows per the normative load rule.
 
         One transaction: with ``_commit`` (standalone use) this call commits
         or rolls back; with ``_commit=False`` the caller owns the outer
         transaction (tableset handoff: ingest + transform commit together).
+        ``table_order`` carries full per-table registration order so ballast
+        skips only *earlier-registered* versions; without it (standalone/dev
+        partial loads) the call-scope order is used as the fallback.
         """
         conn = self._conn
         ensure_schema(conn)
@@ -180,11 +187,32 @@ class RawStore:
         quarantined_rows: list[dict] = []
         tables: list[str] = []
         active: set[str] = set()
+        scope_order: dict[str, list[str]] = {}
+        for src in sources:
+            scope_order.setdefault(src.table, []).append(src.version)
+        scope_index: dict[str, int] = {}
         try:
             for src in sources:
                 if src.table not in tables:
                     tables.append(src.table)
-                counts = self._load_source(src, batch_id)
+                order = (table_order or {}).get(src.table)
+                if order is not None and src.version in order:
+                    later = tuple(order[order.index(src.version) + 1 :])
+                else:
+                    # Standalone/dev partial load: fall back to call-scope order.
+                    # TableSet always passes full registration order, so this
+                    # fallback never applies on the production path.
+                    scope_versions = scope_order[src.table]
+                    at = scope_index.get(src.table, 0)
+                    scope_index[src.table] = at + 1
+                    later = tuple(scope_versions[at + 1 :])
+                counts = self._load_source(src, batch_id, later)
+                if counts.get("skipped_frozen") and self._log is not None:
+                    self._log.info(
+                        "HASH_IDENTICAL_SKIP",
+                        f"already frozen: {src.table}/{src.version}",
+                        {"table": src.table, "version": src.version, "reason": "already_frozen"},
+                    )
                 inserted += counts["inserted"]
                 updated += counts["updated"]
                 skipped_ballast += counts["skipped_ballast"]
@@ -273,7 +301,9 @@ class RawStore:
             )
         counts["quarantined"] += 1
 
-    def _load_source(self, src: RawLoad, batch_id: int) -> dict:
+    def _load_source(
+        self, src: RawLoad, batch_id: int, later_versions: tuple[str, ...] = ()
+    ) -> dict:
         conn = self._conn
         now = self._clock.utcnow().isoformat()
         frozen_row = conn.execute(
@@ -314,14 +344,6 @@ class RawStore:
             " merge_policy = excluded.merge_policy, on_error = excluded.on_error",
             (src.table, src.version, src.member, exclude_json, src.merge_policy, src.on_error),
         )
-
-        ballast = {
-            r[0]
-            for r in conn.execute(
-                "SELECT DISTINCT source_pk FROM raw WHERE table_id = ? AND version_id != ?",
-                (src.table, src.version),
-            )
-        }
         counts: dict[str, Any] = {
             "inserted": 0,
             "updated": 0,
@@ -329,8 +351,26 @@ class RawStore:
             "skipped_identical": 0,
             "rejected_frozen": 0,
             "quarantined": 0,
+            "skipped_frozen": False,
             "overwrote": [],
             "quarantined_rows": [],
+        }
+        if frozen == 1 and src.frozen:
+            # Already-frozen package under a frozen scope: skip without
+            # unzipping/streaming a single row (row-level rejected_frozen
+            # counting stays for the mistaken frozen=False scope below).
+            counts["skipped_frozen"] = True
+            return counts
+
+        ballast_exclude: list[str] = [src.version, *later_versions]
+        placeholders = ", ".join(["?"] * len(ballast_exclude))
+        ballast = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT source_pk FROM raw WHERE table_id = ?"  # noqa: S608 - allowlisted
+                f" AND version_id NOT IN ({placeholders})",
+                (src.table, *ballast_exclude),
+            )
         }
         seen: set[str] = set()
         pending: list[tuple] = []

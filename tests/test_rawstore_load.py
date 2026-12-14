@@ -197,3 +197,104 @@ def test_batch_and_batch_tables_receipts(conn):
         "SELECT table_id FROM batch_tables WHERE batch_id = ?", (batch_id,)
     ).fetchall()
     assert tables == [("surveys",)]
+
+
+def test_ballast_ignores_later_versions_with_table_order(conn):
+    # Out-of-order repair flow: v2 staged first, then v1 arrives.
+    # first_version_wins keys on *registered* order, so v1 (earlier) wins.
+    order = {"surveys": ["v1", "v2"]}
+    store = RawStore(conn, clock=ManualClock())
+    store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v2",
+                source=DictSource([{"id": "A"}]),
+                pk_rule=ID,
+                member="v2.csv",
+            )
+        ],
+        table_order=order,
+    )
+    report = store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=DictSource([{"id": "A"}]),
+                pk_rule=ID,
+                member="v1.csv",
+            )
+        ],
+        table_order=order,
+    )
+    assert (report.inserted, report.skipped_ballast) == (1, 0)
+    assert conn.execute("SELECT COUNT(*) FROM raw").fetchone() == (2,)
+
+
+def test_ballast_still_skips_earlier_versions(conn):
+    order = {"surveys": ["v1", "v2"]}
+    store = RawStore(conn, clock=ManualClock())
+    store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=DictSource([{"id": "A"}]),
+                pk_rule=ID,
+                member="v1.csv",
+            )
+        ],
+        table_order=order,
+    )
+    report = store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v2",
+                source=DictSource([{"id": "A"}, {"id": "B"}]),
+                pk_rule=ID,
+                member="v2.csv",
+            )
+        ],
+        table_order=order,
+    )
+    assert (report.inserted, report.skipped_ballast) == (1, 1)
+
+
+def test_frozen_replay_skips_without_streaming(conn):
+    from tests.fakes import FakeLog
+
+    log = FakeLog()
+    store = RawStore(conn, clock=ManualClock(), log=log)
+    store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=DictSource([{"id": "A"}]),
+                pk_rule=ID,
+                member="v1.csv",
+                frozen=True,
+            )
+        ]
+    )
+    batches_before = len(_batches(conn))
+
+    pulled = CountingSource(iter([{"id": "A"}]))
+    report = store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=pulled,
+                pk_rule=ID,
+                member="v1.csv",
+                frozen=True,
+            )
+        ]
+    )
+    assert pulled.pulls == 0  # zip never opened, no rows decoded
+    assert (report.inserted, report.updated, report.skipped_identical) == (0, 0, 0)
+    assert len(_batches(conn)) == batches_before  # pure skip writes no receipt
+    assert log.codes("INFO") == ["HASH_IDENTICAL_SKIP"]

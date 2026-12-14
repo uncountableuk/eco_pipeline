@@ -491,3 +491,132 @@ def test_decoder_expands_non_record_members(tmp_path):
         ]
     )
     assert report.inserted == 1
+
+
+def test_transform_quarantine_attributes_by_spk_not_ordinal(tmp_path):
+    # map_fn drops the first input row: the quarantined payload must be the
+    # BAD row's (B), not whatever sits at the output ordinal.
+    import json as _json
+
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _filter_first(rows):
+        out = []
+        for i, r in enumerate(rows):
+            if i == 0:
+                continue
+            out.append({"id": r["id"], "d": r["d"], "__source_pk__": r["__source_pk__"]})
+        return out
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("d", "date")],
+        rows=[{"id": "DROP"}, {"id": "B", "d": "not-a-date"}, {"id": "C", "d": "2026-05-17"}],
+        map_fn=_filter_first,
+        on_error="quarantine",
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM items ORDER BY id").fetchall() == [("C",)]
+            (quarantined,) = conn.execute(
+                "SELECT source_pk, payload FROM raw_quarantine"
+            ).fetchall()
+            assert quarantined[0] == "B"
+            assert _json.loads(quarantined[1])["d"] == "not-a-date"
+        finally:
+            conn.close()
+
+
+def test_latest_version_wins_transform_supersedes(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("v", "str")]
+    )
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "v": r["v"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    v1 = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "v": "old"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=False,
+    )
+    v2 = table.register_data_source(
+        version="v2",
+        source=DictSource([{"id": "A", "v": "new"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        merge_policy="latest_version_wins",
+        frozen=False,
+    )
+    table.data_source_load_order(v1, v2)
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id, v FROM items").fetchall() == [("A", "new")]
+        finally:
+            conn.close()
+
+
+def test_duplicate_target_pk_fails_loudly(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _fanout(rows):
+        out = []
+        for r in rows:
+            out.append({"id": "SAME", "__source_pk__": r["__source_pk__"]})
+            out.append({"id": "SAME", "__source_pk__": r["__source_pk__"]})
+        return out
+
+    _wired_table(tableset, rows=[{"id": "A"}], map_fn=_fanout)
+    with pytest.raises(RunLogError, match="duplicate target primary key"):
+        tableset.load_all()
+
+
+def test_append_only_duplicate_target_pk_quarantines(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    v1 = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=False,
+    )
+    v2 = table.register_data_source(
+        version="v2",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        merge_policy="append_only",
+        on_error="quarantine",
+        frozen=False,
+    )
+    table.data_source_load_order(v1, v2)
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM items").fetchall() == [("A",)]
+            (quarantined,) = conn.execute(
+                "SELECT source_pk, error_code FROM raw_quarantine"
+            ).fetchall()
+            assert quarantined[0] == "A"
+            assert quarantined[1] == "TRANSFORM_VALIDATION_FAILED"
+        finally:
+            conn.close()
