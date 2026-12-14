@@ -145,8 +145,61 @@ def ensure_standard_table(
     if live != _spec_signature(table_id, spec):
         raise ValueError(
             f"table {table_id!r} schema drift: registered spec differs from the live"
-            " table (migration lands in Slice 2)"
+            " table (opt in with Table(register_table(evolve=True)) to migrate)"
         )
+
+
+def migrate_standard_table(
+    conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
+) -> dict[str, Any]:
+    """Atomic additive-only schema swap via ``<table>__new``.
+
+    Creates the new shape, copies common columns, drops the old table and
+    renames — all inside the caller's transaction. Returns a detail dict
+    (``migrated`` False when the live table already matches). Dropped or
+    altered columns refuse loudly: migration is additive-only, data is
+    never silently lost or coerced.
+    """
+    live = _live_signature(conn, table_id)
+    if live is None:
+        conn.execute(ddl_for_table(table_id, spec))
+        return {"migrated": False, "added": [], "reason": "created"}
+    if live == _spec_signature(table_id, spec):
+        return {"migrated": False, "added": [], "reason": "already_current"}
+    live_columns, _live_fks = live
+    want_columns, _want_fks = _spec_signature(table_id, spec)
+    live_names = set(live_columns)
+    want_names = {field.name for field in spec}
+    dropped = sorted(live_names - want_names)
+    if dropped:
+        raise ValueError(
+            f"table {table_id!r} migration refuses to drop columns {dropped}:"
+            " additive evolution only"
+        )
+    altered = sorted(
+        name for name in live_names & want_names if live_columns[name] != want_columns[name]
+    )
+    if altered:
+        raise ValueError(
+            f"table {table_id!r} migration refuses to alter columns {altered}:"
+            " additive evolution only (additive renames: add the new column,"
+            " backfill, then drop in a later issue)"
+        )
+    added = sorted(want_names - live_names)
+    if not added:  # pragma: no cover - signatures differ only by columns here
+        raise ValueError(
+            f"table {table_id!r} schema drift is not column-additive:"
+            f" {sorted(live_names)} != {sorted(want_names)}"
+        )
+    staging = f"{table_id}__new"
+    conn.execute(ddl_for_table(staging, spec))
+    common = ", ".join(f'"{name}"' for name in sorted(live_names & want_names))
+    conn.execute(
+        f'INSERT INTO "{staging}" ({common}) SELECT {common} FROM "{table_id}"'  # noqa: S608 - allowlisted
+    )
+    conn.execute(f'DROP TABLE "{table_id}"')
+    conn.execute(f'ALTER TABLE "{staging}" RENAME TO "{table_id}"')
+    return {"migrated": True, "added": added, "reason": "columns_added"}
 
 
 def _allocate_media(conn: sqlite3.Connection, name: str) -> int:
@@ -332,6 +385,7 @@ def run_table_transform(
     log: RunLog,
     ingest_batch_id: int | None,
     code_commit: str | None = None,
+    on_schema_drift: str = "fail",
 ) -> BatchReport:
     """Full-table transform: map every version, validate, replace, receipt.
 
@@ -347,8 +401,34 @@ def run_table_transform(
     ``on_orphan``: ``fail`` (default) fails the run, ``quarantine`` trips
     the trap path, ``drop`` skips with an ``ORPHAN_ROW_DROPPED`` summary.
     NULL FK values carry no parent link and always pass.
+    With ``on_schema_drift='migrate'`` an additive spec drift swaps the
+    table via ``<table>__new`` plus a ``migration`` receipt; ``'fail'``
+    (default) raises loudly instead.
     """
-    ensure_standard_table(conn, table_id, spec)
+    if on_schema_drift not in ("fail", "migrate"):
+        raise ValueError(f"unknown on_schema_drift {on_schema_drift!r}")
+    if on_schema_drift == "migrate":
+        migration = migrate_standard_table(conn, table_id, spec)
+    else:
+        ensure_standard_table(conn, table_id, spec)
+        migration = {"migrated": False}
+    if migration.get("migrated"):
+        log.warn(
+            "SCHEMA_MIGRATION",
+            f"table {table_id!r} migrated: added {migration.get('added')}",
+            {"table": table_id, **migration},
+        )
+        migration_id = conn.execute(
+            "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
+            " detail_json) VALUES ('migration', 1, ?, ?, ?, ?)",
+            (code_commit, clock_now, clock_now, json.dumps({"table": table_id, **migration})),
+        ).lastrowid
+        if migration_id is None:
+            raise RuntimeError("migration batch INSERT produced no rowid")
+        conn.execute(
+            "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
+            (migration_id, table_id),
+        )
     field_by_name = {field.name: field for field in spec}
     fk_checks: list[tuple[str, str, str]] = [
         (field.name, field.fk[0], field.fk[1]) for field in spec if field.fk is not None

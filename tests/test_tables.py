@@ -971,3 +971,68 @@ def test_json_type_validates_and_canonicalises(tmp_path):
         _validate_value(field, "{nope", **where)
     with pytest.raises(ValueError, match="json columns cannot"):
         check_spec_supported("t", [FieldSpec("j", "json", fk=("p", "id"))])
+
+
+def test_migration_adds_columns_preserving_rows(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items",
+        schema=[FieldSpec("id", "str", nullable=False, pk=True)],
+        evolve=True,
+    )
+    src = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows],
+        frozen=False,
+    )
+    table.data_source_load_order(src)
+    tableset.load_all()
+    table._spec.append(FieldSpec("note", "str"))
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id, note FROM items").fetchall() == [("A", None)]
+            kinds = [
+                r[0] for r in conn.execute("SELECT kind FROM batches ORDER BY batch_id").fetchall()
+            ]
+            assert "migration" in kinds and "transform" in kinds
+        finally:
+            conn.close()
+    codes = [
+        line["code"]
+        for line in (
+            __import__("json").loads(line)
+            for line in pipe.log.path.read_text(encoding="utf-8").splitlines()
+        )
+    ]
+    assert "SCHEMA_MIGRATION" in codes
+
+
+def test_migration_refuses_without_opt_in_and_on_drop(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+    src = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows],
+        frozen=False,
+    )
+    table.data_source_load_order(src)
+    tableset.load_all()
+    table._spec.append(FieldSpec("note", "str"))
+    with pytest.raises(ValueError, match="schema drift"):
+        tableset.load_all()
+    # Same drift with opt-in: the note column lands, then removing it refuses.
+    table._evolve = True
+    tableset.load_all()
+    table._spec.pop()
+    with pytest.raises(ValueError, match="refuses to drop"):
+        tableset.load_all()

@@ -86,12 +86,17 @@ class TableSet(_TableSet):
         """Tableset name (registration handle)."""
         return self._name
 
-    def register_table(self, name: str, schema: list[FieldSpec]) -> Table:
-        """Register a standard table; duplicates and Slice-2 types fail."""
+    def register_table(self, name: str, schema: list[FieldSpec], *, evolve: bool = False) -> Table:
+        """Register a standard table; duplicates and unsupported types fail.
+
+        ``evolve=True`` opts into additive-only schema migration (Slice 2):
+        a drifted spec swaps the table via ``<table>__new`` with a
+        ``migration`` receipt instead of failing loudly.
+        """
         if name in self._tables:
             raise ValueError(f"tableset {self._name!r} already has table {name!r}")
         orchestrator.check_spec_supported(name, schema)
-        table = Table(name, list(schema), self)
+        table = Table(name, list(schema), self, evolve=evolve)
         self._tables[name] = table
         return table
 
@@ -279,6 +284,7 @@ class TableSet(_TableSet):
                         log=self._log,
                         ingest_batch_id=report.batch_id,
                         code_commit=self._code_commit,
+                        on_schema_drift="migrate" if table._evolve else "fail",
                     )
                     for view_name, sql in self._views.items():
                         conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
@@ -389,10 +395,13 @@ class TableSet(_TableSet):
 class Table(_Table):
     """Versioned sources, explicit order, free-form mapping (concrete)."""
 
-    def __init__(self, name: str, spec: list[FieldSpec], tableset: TableSet) -> None:
+    def __init__(
+        self, name: str, spec: list[FieldSpec], tableset: TableSet, evolve: bool = False
+    ) -> None:
         self._name = name
         self._spec = spec
         self._tableset = tableset
+        self._evolve = evolve
         self._sources: list[_BoundSource] = []
         self._order: list[_BoundSource] | None = None
 
