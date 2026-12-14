@@ -36,6 +36,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Media archives share the tableset handle fallback: without an injected
+  factory, shards resolve via the same connect/local rule (publish needs
+  repo + token, else local) instead of failing at first backfill with a
+  missing factory. New explicit per-archive `release_adapter_factory`
+  override; first real staging run exposed the gap.
+
 - Release-DB download staging now lives beside the destination (same
   filesystem), so the atomic install rename works when the data root is a
   different volume from system temp (first real staging run failed with

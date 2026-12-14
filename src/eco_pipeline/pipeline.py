@@ -142,6 +142,51 @@ class Pipeline(_Pipeline):
         """Dev routing switch (local-only everywhere when True)."""
         return self._dev_mode
 
+    def _factory_for(
+        self,
+        *,
+        publish: bool,
+        github_repo: str | None,
+        github_token: str | None,
+        code_repo_path: str | Path | None,
+        owner: str,
+    ) -> ReleaseAdapterFactory:
+        """Factory for one lifecycle: injected seam wins, else the production fallback.
+
+        Mirrors the tableset rule so media shards behave identically: publishing
+        needs repo + token (fail loudly otherwise), non-publishing stays local.
+        """
+        if self._factory is not None:
+            return self._factory
+        if publish:
+            if not github_repo or not github_token:
+                raise ValueError(
+                    f"{owner} sets publish_to_github=True: github_repo"
+                    " and github_token are required"
+                )
+
+            def _connect(db_id: str) -> ReleaseAdapter:
+                from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+                return SQLiteReleaseAdapter.connect(
+                    self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite",
+                    github_repo,
+                    db_id,
+                    github_token=github_token,
+                    code_repo_path=code_repo_path or ".",
+                    dev_mode=self._dev_mode,
+                    create_if_missing=True,
+                )  # pragma: no cover - network path, covered by make e2e
+
+            return _connect
+
+        def _local(db_id: str) -> ReleaseAdapter:
+            return LocalReleaseAdapter(
+                self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite", db_id=db_id
+            )
+
+        return _local
+
     def _build_handle(
         self,
         db_id: str,
@@ -153,28 +198,13 @@ class Pipeline(_Pipeline):
     ) -> ReleaseAdapter:
         if not _DB_ID_RE.match(db_id):
             raise ValueError(f"invalid db_id {db_id!r}: use lowercase letters, digits, dashes")
-        if self._factory is not None:
-            return self._factory(db_id)
-        if publish:
-            if not github_repo or not github_token:
-                raise ValueError(
-                    f"tableset db_id {db_id!r} sets publish_to_github=True: github_repo"
-                    " and github_token are required"
-                )
-            from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
-
-            return SQLiteReleaseAdapter.connect(
-                self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite",
-                github_repo,
-                db_id,
-                github_token=github_token,
-                code_repo_path=code_repo_path or ".",
-                dev_mode=self._dev_mode,
-                create_if_missing=True,
-            )  # pragma: no cover - network path, covered by make e2e
-        return LocalReleaseAdapter(
-            self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite", db_id=db_id
-        )
+        return self._factory_for(
+            publish=publish,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            owner=f"tableset db_id {db_id!r}",
+        )(db_id)
 
     def register_tableset(
         self,
@@ -219,6 +249,10 @@ class Pipeline(_Pipeline):
         placeholders_dir: str | Path | None = None,
         default_placeholder: str | None = None,
         max_archive_bytes: int = 1_000_000_000,
+        github_repo: str | None = None,
+        github_token: str | None = None,
+        code_repo_path: str | Path | None = None,
+        release_adapter_factory: ReleaseAdapterFactory | None = None,
     ) -> _media.MediaArchive:
         """Declare a size-rolling blob archive (flows land in Slice 3)."""
         if archive_id in self._archives:
@@ -229,6 +263,14 @@ class Pipeline(_Pipeline):
             )
         if placeholders_dir is not None and not Path(placeholders_dir).is_absolute():
             placeholders_dir = self._data_root / placeholders_dir
+        if release_adapter_factory is None:
+            release_adapter_factory = self._factory_for(
+                publish=publish_to_github,
+                github_repo=github_repo,
+                github_token=github_token,
+                code_repo_path=code_repo_path,
+                owner=f"media archive {archive_id!r}",
+            )
         archive = _media.MediaArchive(
             archive_id,
             publish_to_github=publish_to_github,
@@ -236,7 +278,7 @@ class Pipeline(_Pipeline):
             placeholders_dir=placeholders_dir,
             default_placeholder=default_placeholder,
             max_archive_bytes=max_archive_bytes,
-            release_adapter_factory=self._factory,
+            release_adapter_factory=release_adapter_factory,
         )
         self._archives[archive_id] = archive
         return archive

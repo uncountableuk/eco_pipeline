@@ -180,7 +180,14 @@ class Pipeline:
                                source_adapter: MediaSourceAdapter | None = None,
                                placeholders_dir: str | Path | None = None,
                                default_placeholder: str | None = None,
-                               max_archive_bytes: int = 1_000_000_000) -> "MediaArchive": ...
+                               max_archive_bytes: int = 1_000_000_000,
+                               github_repo: str | None = None,
+                               github_token: str | None = None,
+                               code_repo_path: str | Path | None = None,
+                               release_adapter_factory: ReleaseAdapterFactory | None = None,
+                               ) -> "MediaArchive": ...
+        # Shard handles mirror the tableset rule: explicit factory wins, else the
+        # pipeline-wide factory, else the connect/local fallback (publish needs creds).
     def register_cloud_folder(self, provider: CloudProvider, local_dir: str | Path,
                               remote_id: str, *, sync_type: SyncType = "twoway",
                               dev_remote_id: str | None = None,

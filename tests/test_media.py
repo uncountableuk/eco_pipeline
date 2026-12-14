@@ -199,3 +199,43 @@ def test_backfill_needs_adapter_and_known_names(tmp_path):
     tableset._media_archive.source_adapter = adapter  # type: ignore[union-attr]
     with pytest.raises(ValueError, match="unknown media names"):
         tableset.media.backfill(names=["ghost.jpg"])
+
+
+def _dev_pipe(tmp_path, **kwargs):
+    """Pipeline without an injected factory: production fallback applies."""
+    from eco_pipeline.pipeline import Pipeline
+
+    kwargs.setdefault("sync_runner", FakeSyncRunner())
+    kwargs.setdefault("clock", ManualClock())
+    return Pipeline(tmp_path / "data", run_label="media-fallback", **kwargs)
+
+
+def test_archive_without_factory_falls_back_to_local(tmp_path):
+    pipe = _dev_pipe(tmp_path)
+    placeholders = tmp_path / "placeholders"
+    placeholders.mkdir()
+    (placeholders / "image_not_uploaded.jpg").write_bytes(b"default")
+    archive = pipe.register_media_archive(
+        "survey-media",
+        source_adapter=_StubMedia(blobs={"a.jpg": b"a-bytes"}),
+        placeholders_dir=placeholders,
+        default_placeholder="image_not_uploaded.jpg",
+    )
+    tableset = pipe.register_tableset("ts", db_id="ts-db", media_archive=archive)
+    from eco_pipeline.interfaces import FieldSpec
+
+    tableset.register_table(
+        "photos", schema=[FieldSpec("name", "str", pk=True), FieldSpec("shot", "media_ref")]
+    )
+    with tableset.write_connection() as conn:
+        conn.execute("INSERT INTO media_index (name, status) VALUES ('a.jpg', 'pending')")
+    report = tableset.media.backfill()
+    assert report.kind == "media"
+    served = tableset.media.serve("a.jpg")
+    assert served.data == b"a-bytes" and not served.is_placeholder
+
+
+def test_archive_publish_without_credentials_fails_loudly(tmp_path):
+    pipe = _dev_pipe(tmp_path)
+    with pytest.raises(ValueError, match="github_repo"):
+        pipe.register_media_archive("survey-media", publish_to_github=True)
