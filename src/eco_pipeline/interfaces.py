@@ -250,7 +250,11 @@ class ZippedCSV(LiveFileSource):
         return self.zip_api_src.get_zip(dest_path)
 
     def load_records(self) -> Iterable[dict[str, Any]]:
-        """Resolve the zip (fetching when live), then stream the CSV member."""
+        """Resolve the zip (fetching when live), then stream the CSV member.
+
+        Constant memory: the binary zip member streams through
+        ``TextIOWrapper`` row by row — never materialised whole.
+        """
         if not self.csv_file:
             raise ValueError("ZippedCSV needs csv_file (inner member)")
         if self.zip_dir is not None:
@@ -258,14 +262,17 @@ class ZippedCSV(LiveFileSource):
         else:
             zip_path = self._local_path(self._base_dir())
         try:
-            with zipfile.ZipFile(zip_path) as archive, archive.open(self.csv_file) as member:
-                text = member.read().decode("utf-8-sig")
-        except KeyError:
-            raise ValueError(f"{zip_path}: member {self.csv_file!r} not in zip") from None
+            archive = zipfile.ZipFile(zip_path)
         except FileNotFoundError:
             raise ValueError(f"zip not found: {zip_path}") from None
-        for row in csv.DictReader(io.StringIO(text)):
-            yield {key: ("" if value is None else value) for key, value in row.items()}
+        try:
+            member = archive.open(self.csv_file)
+        except KeyError:
+            archive.close()
+            raise ValueError(f"{zip_path}: member {self.csv_file!r} not in zip") from None
+        with archive, member, io.TextIOWrapper(member, encoding="utf-8-sig", newline="") as text:
+            for row in csv.DictReader(text):
+                yield {key: ("" if value is None else value) for key, value in row.items()}
 
 
 class CSVFile(FileSource):

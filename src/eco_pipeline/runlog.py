@@ -107,7 +107,7 @@ class RunLog(_ContractRunLog):
         self._stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         self._stream.flush()
         if self.render != "off":
-            print(f"[{level}] {code} {message}")
+            print(f"[{level}] {code} {record['message']}")
 
     def info(self, code: str, message: str = "", data: dict | None = None, **ctx: Any) -> None:
         """Log at INFO (routine; thousands of ballast skips must not alarm)."""

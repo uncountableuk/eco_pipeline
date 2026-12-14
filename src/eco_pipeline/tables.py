@@ -156,7 +156,20 @@ class TableSet(_TableSet):
                     if not self._internal:
                         # Committed client write: predicate-unreceipted until
                         # a receipt lands (rollbacks change nothing on disk).
+                        # The in-memory flag guards this process; the ok=0
+                        # marker row guards every other process.
                         self._tableset._unreceipted_write = True
+                        self._conn.execute(
+                            "INSERT INTO batches (kind, ok, code_commit, started_at,"
+                            " finished_at, detail_json) VALUES ('transform', 0, ?, ?, ?, ?)",
+                            (
+                                self._tableset._code_commit,
+                                self._tableset._clock.utcnow().isoformat(),
+                                self._tableset._clock.utcnow().isoformat(),
+                                json.dumps({"origin": "managed-unreceipted"}),
+                            ),
+                        )
+                        self._conn.commit()
                 else:
                     self._conn.rollback()
             finally:
@@ -221,6 +234,10 @@ class TableSet(_TableSet):
             conn.execute(
                 "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
                 (batch_id, table_id),
+            )
+            conn.execute(
+                "DELETE FROM batches WHERE kind = 'transform' AND ok = 0"
+                " AND detail_json LIKE '%managed-unreceipted%'",
             )
             self._unreceipted_write = False
             return BatchReport(
@@ -437,18 +454,25 @@ class TableSet(_TableSet):
         (managed writes land without registration). Empty knowledge is
         never consumable: there is nothing to consume, so publishing
         must refuse loudly. A direct ``write_connection`` without a
-        follow-up ``record_managed_write`` is likewise never consumable.
+        follow-up ``record_managed_write`` is likewise never consumable —
+        enforced in-memory and durably via ``ok = 0`` marker batches
+        (a second process sees the same verdict).
         """
         from eco_pipeline.rawstore import consumable
 
         if self._unreceipted_write:
             return False
-
         with self._handle.read_path() as db_path:
             if not db_path.exists():
                 return False
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             try:
+                marker = conn.execute(
+                    "SELECT 1 FROM batches WHERE kind = 'transform' AND ok = 0"
+                    " AND detail_json LIKE '%managed-unreceipted%' LIMIT 1"
+                ).fetchone()
+                if marker is not None:
+                    return False
                 receipted = {
                     r[0] for r in conn.execute("SELECT DISTINCT table_id FROM batch_tables")
                 }

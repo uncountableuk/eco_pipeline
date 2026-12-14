@@ -1209,3 +1209,36 @@ def test_duplicate_version_branch_rejected(tmp_path):
             map_fn=lambda rows: rows,
             frozen=False,
         )
+
+
+def test_unreceipted_write_is_durable_across_instances(tmp_path):
+    from eco_pipeline.pipeline import Pipeline as _ConcretePipeline
+
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    kwargs = dict(
+        run_label="durable",
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    pipe1 = _ConcretePipeline(tmp_path / "data", **kwargs)
+    tableset1 = pipe1.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset1, rows=[{"id": "A"}])
+    tableset1.load_all()
+    assert tableset1.is_consumable() is True
+    with tableset1.write_connection() as conn:
+        conn.execute("INSERT INTO items (id) VALUES ('B')")
+    assert tableset1.is_consumable() is False
+    # A second process (fresh objects, same DB) sees the same verdict.
+    pipe2 = _ConcretePipeline(tmp_path / "data", **kwargs)
+    tableset2 = pipe2.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset2, rows=[{"id": "A"}])
+    assert tableset2.is_consumable() is False
+    tableset2.record_managed_write("items", inserted=1)
+    assert tableset2.is_consumable() is True
+    # A third process sees the cleared marker too; the stale first
+    # instance keeps its own in-memory verdict (it did the raw write).
+    pipe3 = _ConcretePipeline(tmp_path / "data", **kwargs)
+    tableset3 = pipe3.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset3, rows=[{"id": "A"}])
+    assert tableset3.is_consumable() is True

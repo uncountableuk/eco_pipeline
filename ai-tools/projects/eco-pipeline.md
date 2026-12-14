@@ -29,7 +29,7 @@ assumed knowledge, every decision recorded on the issue.
   adapter, future services beside it). Stdlib only at runtime.
 - `ai-tools/` — canonical skills library, this profile, opencode config.
 - `scripts/ai-tools/` — skill sync tooling + its tests (stdlib-only).
-- `doc/` — operator docs; `doc/design_blueprints/` holds the specs
+- `doc/` — operator docs; engine contracts live in `doc/elt/`
   (spec, not target — never implement by editing the blueprint).
 - `tests/` — unit suites (fake in-process doubles for network);
   `tests/e2e/` — live GitHub proof, excluded from `make test`.

@@ -144,3 +144,11 @@ def test_clock_threads_stamp_ts_and_prune(tmp_path):
     old.write_text("{}\n", encoding="utf-8")
     log.prune()
     assert not old.exists()
+
+
+def test_console_output_is_redacted_like_the_file(tmp_path, capsys):
+    log = RunLog(tmp_path / "logs", "canary", secrets=("hunter2",))
+    log.info("load.complete", message="token hunter2 here")
+    out = capsys.readouterr().out
+    assert "hunter2" not in out
+    assert "[REDACTED]" in out
