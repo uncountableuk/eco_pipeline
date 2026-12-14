@@ -1323,3 +1323,56 @@ def test_live_unparseable_values_still_quarantine_or_fail(tmp_path):
                     assert row[0] == "A"
                 finally:
                     conn.close()
+
+
+def test_media_ref_blank_names_stay_null_on_frozen(tmp_path):
+    """Frozen blanks must not mint phantom index rows (staging found one).
+
+    Frozen history rides through validation verbatim, so ''/whitespace photo
+    cells used to reach allocation as strings and mint a '' index row that
+    400s on every backfill forever. Live sources never hit this (validation
+    nulls blanks first — see test_media_ref_allocates_pending_index_rows).
+    """
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _map(rows):
+        return [
+            {"id": r["id"], "photo": r.get("photo"), "__source_pk__": r["__source_pk__"]}
+            for r in rows
+        ]
+
+    from tests.fakes import DictSource
+
+    table = tableset.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("photo", "media_ref"),
+        ],
+    )
+    table.register_data_source(
+        version="v1",
+        source=DictSource(
+            [
+                {"id": "A", "photo": "plot.jpg"},
+                {"id": "B", "photo": ""},
+                {"id": "C", "photo": "   "},
+            ]
+        ),
+        pk_rule=lambda r: r["id"],
+        map_fn=_map,
+        frozen=True,
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            photos = dict(conn.execute("SELECT id, photo FROM items").fetchall())
+            assert isinstance(photos["A"], int)
+            assert photos["B"] is None
+            assert photos["C"] is None
+            index = conn.execute("SELECT name, status FROM media_index").fetchall()
+            assert index == [("plot.jpg", "pending")]
+        finally:
+            conn.close()

@@ -691,8 +691,14 @@ def run_table_transform(
 
     for row in proposed:
         for field in spec:
-            if field.type == "media_ref" and isinstance(row[field.name], str):
-                row[field.name] = _allocate_media(conn, row[field.name])
+            value = row[field.name]
+            if field.type == "media_ref" and isinstance(value, str):
+                # Blank names are absent photos, not index entries: validation
+                # nulls them on live sources, but frozen history rides through
+                # verbatim — normalise here so no consumer can mint a phantom
+                # '' row that 400s forever. (Nullable columns hold NULL; a
+                # non-nullable blank fails loudly at insert instead.)
+                row[field.name] = _allocate_media(conn, value) if value.strip() else None
 
     if not replace:
         return _write_upsert(
