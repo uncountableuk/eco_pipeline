@@ -123,8 +123,9 @@ class FakeReleaseAdapterFactory:
 class FakeSyncRunner:
     """Records sync calls; optional local-dir copy to mimic convergence."""
 
-    def __init__(self) -> None:
+    def __init__(self, remote_files: dict[str, list[str]] | None = None) -> None:
         self.calls: list[tuple[str, ...]] = []
+        self.remote_files: dict[str, list[str]] = dict(remote_files or {})
 
     def copy_from_remote(self, remote_id: str, local_root: Path, excludes=(), subdirs=()) -> None:
         self.calls.append(("from", remote_id, str(local_root), tuple(excludes)))
@@ -134,6 +135,10 @@ class FakeSyncRunner:
 
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         self.calls.append(("delete", remote_id, rel_path))
+
+    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
+        self.calls.append(("list", remote_id, rel_dir))
+        return list(self.remote_files.get(rel_dir.strip().strip("/"), []))
 
 
 class FakeProvider(CloudProvider):
@@ -152,6 +157,10 @@ class FakeProvider(CloudProvider):
 
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         self.runner.delete_remote(remote_id, rel_path)
+
+    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
+        result: list[str] = self.runner.list_remote_files(remote_id, rel_dir)
+        return result
 
 
 class ScriptedLiveAdapter:

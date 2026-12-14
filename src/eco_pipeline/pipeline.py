@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from eco_pipeline import media as _media
 from eco_pipeline.folders import CloudFolder
@@ -447,6 +448,46 @@ class Pipeline(_Pipeline):
             deleted.append(rel)
         if deleted:
             self._log.info("LOG_PRUNED", f"pruned {len(deleted)} remote logs", {"deleted": deleted})
+        return deleted
+
+    def prune_remote_dir(self, folder: Any, rel_subdir: str, keep: Sequence[str]) -> list[str]:
+        """Prune a published output subdir to match local (copy never deletes).
+
+        ``rel_subdir`` is folder-relative (e.g. ``output/record_office_data``);
+        ``keep`` holds posix rel paths under it (basenames for flat dirs).
+        Returns folder-relative deleted paths. Never touches local files.
+        """
+        cleaned = (rel_subdir or "").strip().strip("/")
+        if not cleaned or cleaned in (".", "/"):
+            raise ValueError(f"refusing to prune drive root: {rel_subdir!r}")
+        parts = cleaned.split("/")
+        if not all(part not in ("", ".", "..") for part in parts):
+            raise ValueError(f"refusing to prune unsafe subdir: {rel_subdir!r}")
+        resolved = (Path(folder.local_dir) / cleaned).resolve()
+        try:
+            resolved.relative_to(Path(folder.local_dir).resolve())
+        except ValueError:
+            raise ValueError(
+                f"cannot prune {rel_subdir!r}: escapes folder {folder.local_dir}"
+            ) from None
+        keep_set = {k.strip().lstrip("./").replace("\\", "/") for k in keep if k.strip()}
+        if any(not k or k in (".", "/") or ".." in k.split("/") for k in keep_set):
+            raise ValueError("refusing to prune with unsafe keep entry")
+        remote = folder.provider.list_remote_files(folder.remote_id, cleaned)
+        victims = sorted(n for n in remote if n not in keep_set)
+        deleted = []
+        for victim in victims:
+            if not victim or victim in (".", "/") or ".." in victim.split("/"):
+                continue
+            rel = f"{cleaned}/{victim}"
+            folder.provider.delete_remote(folder.remote_id, rel)
+            deleted.append(rel)
+        if deleted:
+            self._log.info(
+                "PRUNE_REMOTE",
+                f"pruned {len(deleted)} stale files from {cleaned}",
+                {"deleted": deleted},
+            )
         return deleted
 
     def is_consumable(self) -> bool:

@@ -333,6 +333,7 @@ class SyncRunner(Protocol):
         subdirs: Sequence[str] = ...,
     ) -> None: ...
     def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
+    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]: ...
 
 
 class ReleaseAdapter(Protocol):
@@ -376,6 +377,11 @@ class CloudProvider(EmitsRunLog, ABC):
     @abstractmethod
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         """Explicit remote delete (freeze collapse, log pruning)."""
+        raise NotImplementedError("eco#8 Phase 6: provider transports")
+
+    @abstractmethod
+    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
+        """List remote files under ``rel_dir`` (posix rel paths, files only)."""
         raise NotImplementedError("eco#8 Phase 6: provider transports")
 
 
@@ -467,6 +473,11 @@ class Pipeline:
 
     def prune_remote_logs(
         self, *, retention_days: int | None = None, retention_runs: int | None = None
+    ) -> list[str]:
+        raise NotImplementedError(_STUB)
+
+    def prune_remote_dir(
+        self, folder: CloudFolder, rel_subdir: str, keep: Sequence[str]
     ) -> list[str]:
         raise NotImplementedError(_STUB)
 

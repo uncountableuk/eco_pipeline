@@ -22,7 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   `LOG_PRUNED`, `MEDIA_*` log codes).
 - Slice 4: freeze ceremony (`freeze_collapse`, `unfreeze` with reason,
   `delete_today_package`, `kind='freeze'` receipts) + remote log pruning
-  (`Pipeline.prune_remote_logs`, shared retention rule).
+  (`Pipeline.prune_remote_logs`, shared retention rule) + generic published-output
+  pruning (`Pipeline.prune_remote_dir` over `SyncRunner.list_remote_files`
+  / `rclone lsf --files-only --recursive`, guarded to a named subdir).
 - Frozen verbatim pass-through for legacy-faithful historic values
   (unparseable strings ride through on frozen sources; live sources still
   quarantine/fail).

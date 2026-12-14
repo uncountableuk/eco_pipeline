@@ -237,5 +237,12 @@ class GoogleDrive(_CloudProvider):
             self._ensure_configured()
         self._runner_or_raise().delete_remote(remote_id, rel_path)
 
+    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
+        """List remote files under ``rel_dir`` (posix rel paths, files only)."""
+        if self._needs_config_file():
+            self._ensure_configured()
+        result: list[str] = self._runner_or_raise().list_remote_files(remote_id, rel_dir)
+        return result
+
 
 __all__ = ["CloudFolder", "GoogleDrive"]

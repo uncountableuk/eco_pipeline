@@ -70,6 +70,24 @@ def test_delete_remote_uses_deletefile():
     assert "folder-1" in cmd
 
 
+def test_list_remote_files_builds_lsf_command():
+    rec = _Recorder(_ok(stdout="a.csv\nsub/b.csv\n\n"))
+    runner = RcloneSyncRunner(run=rec)
+    names = runner.list_remote_files("folder-1", "output/record_office_data")
+    ((cmd, _),) = rec.calls
+    assert cmd[0] == "rclone" and "lsf" in cmd
+    assert "gdrive:output/record_office_data" in cmd
+    assert "--files-only" in cmd and "--recursive" in cmd
+    assert "folder-1" in cmd
+    assert names == ["a.csv", "sub/b.csv"]
+
+
+def test_list_remote_files_missing_dir_returns_empty():
+    rec = _Recorder(SimpleNamespace(returncode=2, stdout="", stderr="directory not found"))
+    runner = RcloneSyncRunner(run=rec)
+    assert runner.list_remote_files("folder-1", "output/record_office_data") == []
+
+
 def test_every_command_names_its_config_file(tmp_path):
     conf = tmp_path / "custom.conf"
     rec = _Recorder()

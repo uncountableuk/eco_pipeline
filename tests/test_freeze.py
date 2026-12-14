@@ -209,3 +209,30 @@ def test_prune_remote_logs_needs_synced_tree(tmp_path):
     pipe, _, _ = _pipe(tmp_path)
     with pytest.raises(ValueError, match="under no registered cloud folder"):
         pipe.prune_remote_logs()
+
+
+def test_prune_remote_dir_deletes_only_stale(tmp_path):
+    runner = FakeSyncRunner(
+        remote_files={
+            "output/record_office_data": ["keep.csv", "stale_2025-01-01_to_2025-12-31.csv"],
+        }
+    )
+    provider = FakeProvider(runner, "unused")
+    pipe, _, _ = _pipe(tmp_path)
+    folder = pipe.register_cloud_folder(provider, "gdrive", "prod", dev_remote_id="dev")
+    deleted = pipe.prune_remote_dir(folder, "output/record_office_data", ["keep.csv"])
+    assert deleted == ["output/record_office_data/stale_2025-01-01_to_2025-12-31.csv"]
+    assert ("delete", "prod", deleted[0]) in runner.calls
+    assert ("list", "prod", "output/record_office_data") in runner.calls
+
+
+def test_prune_remote_dir_guards_root_and_escape(tmp_path):
+    runner = FakeSyncRunner(remote_files={})
+    provider = FakeProvider(runner, "unused")
+    pipe, _, _ = _pipe(tmp_path)
+    folder = pipe.register_cloud_folder(provider, "gdrive", "prod", dev_remote_id="dev")
+    with pytest.raises(ValueError, match="drive root"):
+        pipe.prune_remote_dir(folder, "", ["a.csv"])
+    with pytest.raises(ValueError, match="unsafe"):
+        pipe.prune_remote_dir(folder, "output/../db", ["a.csv"])
+    assert [c for c in runner.calls if c[0] == "delete"] == []

@@ -77,6 +77,20 @@ class RcloneSyncRunner:
                 f"rclone {what} failed (exit {completed.returncode}):\n{log[-2000:]}"
             )
 
+    def _query(self, cmd: list[str], what: str, timeout: int | None = None) -> str:
+        try:
+            completed = self._run(cmd, timeout if timeout is not None else self.timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"rclone {what} timed out: {exc}") from exc
+        log = (completed.stdout or "") + (completed.stderr or "")
+        if completed.returncode != 0:
+            if "directory not found" in log:
+                return ""
+            raise RuntimeError(
+                f"rclone {what} failed (exit {completed.returncode}):\n{log[-2000:]}"
+            )
+        return completed.stdout or ""
+
     def copy_from_remote(
         self,
         remote_id: str,
@@ -137,6 +151,23 @@ class RcloneSyncRunner:
         flags, target = self._address(str(remote_id), rel_path)
         cmd = [self.rclone_bin, *self._config_flag(), "deletefile", target, *flags, *self._flags()]
         self._execute(cmd, f"delete {target}", DELETE_TIMEOUT)
+
+    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
+        """List remote files under ``rel_dir`` (``rclone lsf``, files only, recursive)."""
+        cleaned = (rel_dir or "").strip().strip("/")
+        flags, target = self._address(str(remote_id), cleaned)
+        cmd = [
+            self.rclone_bin,
+            *self._config_flag(),
+            "lsf",
+            target,
+            *flags,
+            *self._flags(),
+            "--files-only",
+            "--recursive",
+        ]
+        out = self._query(cmd, f"list {target}", DELETE_TIMEOUT)
+        return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 __all__ = [
