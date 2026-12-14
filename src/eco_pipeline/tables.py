@@ -76,6 +76,7 @@ class TableSet(_TableSet):
         self._media_archive = media_archive
         self._tables: dict[str, Table] = {}
         self._views: dict[str, str] = {}
+        self._unreceipted_write = False
 
     @property
     def name(self) -> str:
@@ -113,8 +114,9 @@ class TableSet(_TableSet):
         return self._WriteConnection(self)
 
     class _WriteConnection(AbstractContextManager[sqlite3.Connection]):
-        def __init__(self, tableset: TableSet) -> None:
+        def __init__(self, tableset: TableSet, *, internal: bool = False) -> None:
             self._tableset = tableset
+            self._internal = internal
             self._stack: AbstractContextManager[Path] | None = None
             self._conn: sqlite3.Connection | None = None
 
@@ -124,6 +126,14 @@ class TableSet(_TableSet):
             self._conn = sqlite3.connect(str(path))
             self._conn.execute("PRAGMA foreign_keys = ON")
             ensure_schema(self._conn)
+            if not self._internal:
+                # Direct client write: predicate-unreceipted until a receipt lands.
+                self._tableset._unreceipted_write = True
+            for table in self._tableset._tables.values():
+                if not table.ordered_sources():
+                    # Managed-only table: create from its spec so clients never
+                    # hand-duplicate DDL (drift-guarded, idempotent).
+                    orchestrator.ensure_standard_table(self._conn, table.name, table.spec)
             return self._conn
 
         def __exit__(
@@ -181,7 +191,7 @@ class TableSet(_TableSet):
         for label, value in (("inserted", inserted), ("updated", updated), ("deleted", deleted)):
             if not isinstance(value, int) or value < 0:
                 raise ValueError(f"record_managed_write: {label} must be a non-negative int")
-        with self._WriteConnection(self) as conn:
+        with self._WriteConnection(self, internal=True) as conn:
             self._validate_managed(conn, table_id)
             now = self._clock.utcnow().isoformat()
             merged = {
@@ -202,6 +212,7 @@ class TableSet(_TableSet):
                 "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
                 (batch_id, table_id),
             )
+            self._unreceipted_write = False
             return BatchReport(
                 batch_id=batch_id,
                 kind="transform",
@@ -289,9 +300,13 @@ class TableSet(_TableSet):
         Known tables = registered tables plus any table with receipts
         (managed writes land without registration). Empty knowledge is
         never consumable: there is nothing to consume, so publishing
-        must refuse loudly.
+        must refuse loudly. A direct ``write_connection`` without a
+        follow-up ``record_managed_write`` is likewise never consumable.
         """
         from eco_pipeline.rawstore import consumable
+
+        if self._unreceipted_write:
+            return False
 
         with self._handle.read_path() as db_path:
             if not db_path.exists():

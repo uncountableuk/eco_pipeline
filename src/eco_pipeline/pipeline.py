@@ -102,6 +102,35 @@ class Pipeline(_Pipeline):
         """This run's log (the AI reads its JSONL, never the DB)."""
         return self._log
 
+    def tableset(self, name: str) -> TableSet:
+        """Public lookup: the registered tableset (fail-loud on unknown)."""
+        try:
+            return self._tablesets[name]
+        except KeyError:
+            known = sorted(self._tablesets) or ["<none registered>"]
+            raise ValueError(f"unknown tableset {name!r}: registered: {known}") from None
+
+    def media_archive(self, archive_id: str) -> _media.MediaArchive:
+        """Public lookup: the registered media archive (fail-loud on unknown)."""
+        try:
+            return self._archives[archive_id]
+        except KeyError:
+            known = sorted(self._archives) or ["<none registered>"]
+            raise ValueError(f"unknown media archive {archive_id!r}: registered: {known}") from None
+
+    @property
+    def cloud_folders(self) -> list[CloudFolder]:
+        """Registered folders in registration order (read-only snapshot)."""
+        return list(self._folders)
+
+    def cloud_folder(self, local_name: str) -> CloudFolder:
+        """Public lookup by folder dir name (dev-aware, e.g. ``gdrive-dev``)."""
+        for folder in self._folders:
+            if Path(folder.local_dir).name == local_name:
+                return folder
+        known = [Path(f.local_dir).name for f in self._folders] or ["<none registered>"]
+        raise ValueError(f"unknown cloud folder {local_name!r}: registered: {known}")
+
     @property
     def dev_mode(self) -> bool:
         """Dev routing switch (local-only everywhere when True)."""

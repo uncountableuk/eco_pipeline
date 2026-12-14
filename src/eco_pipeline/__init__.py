@@ -1,5 +1,22 @@
-"""eco_pipeline — generic engine for ecologist workflow pipelines."""
+"""eco_pipeline — generic engine for ecologist workflow pipelines.
 
+Concrete entry points are re-exported here so clients never import the
+contract stubs in ``eco_pipeline.interfaces`` (whose ``Pipeline``,
+``TableSet`` … raise ``NotImplementedError`` by design).
+"""
+
+from .folders import GoogleDrive
+from .interfaces import (
+    BatchReport,
+    CSVFile,
+    FieldSpec,
+    JSONFile,
+    MediaResult,
+    TableSpec,
+    ZippedCSV,
+)
+from .media import MediaArchive
+from .pipeline import Pipeline
 from .sqlite_release import (
     AdapterStatus,
     ChecksumMismatchError,
@@ -18,16 +35,26 @@ from .sqlite_release import (
 
 __all__ = [
     "AdapterStatus",
+    "BatchReport",
+    "CSVFile",
     "ChecksumMismatchError",
     "DatabaseNotFoundError",
     "DevModeError",
     "DevModeRequiredError",
     "DirtyGitRepoError",
+    "FieldSpec",
     "GitHubAPIError",
+    "GoogleDrive",
+    "JSONFile",
+    "MediaArchive",
+    "MediaResult",
+    "Pipeline",
     "ReleaseInfo",
     "ReleaseMetadata",
     "RemoteConflictError",
     "SQLiteAdapterError",
     "SQLiteReleaseAdapter",
     "StaleCodeError",
+    "TableSpec",
+    "ZippedCSV",
 ]

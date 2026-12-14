@@ -177,15 +177,24 @@ def test_code_change_without_ingest_updates_and_receipts(tmp_path):
 def test_managed_write_validation_and_receipt(tmp_path):
     pipe, _, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("obs", db_id="obs-db")
-    tableset.register_table(
+    # Sourced tables skip write_connection auto-DDL (the transform owns
+    # them), so a loose hand-made DDL still reaches row validation.
+    table = tableset.register_table(
         "counts",
         schema=[
             FieldSpec("id", "str", nullable=False, pk=True),
             FieldSpec("n", "int", nullable=False),
         ],
     )
+    table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "n": 1}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: rows,
+        frozen=True,
+    )
     with tableset.write_connection() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS counts (id TEXT PRIMARY KEY, n INTEGER)")
+        conn.execute("CREATE TABLE counts (id TEXT PRIMARY KEY, n INTEGER)")
         conn.execute("INSERT INTO counts VALUES ('A', NULL)")
     with pytest.raises(ValueError, match="NULL"):
         tableset.record_managed_write("counts", inserted=1)
@@ -686,3 +695,73 @@ def test_pipeline_threads_clock_into_runlog(tmp_path):
 
     (line,) = [_json.loads(line) for line in pipe.log.path.read_text(encoding="utf-8").splitlines()]
     assert line["ts"] == clock.iso()
+
+
+def test_pipeline_accessors_look_up_registered_handles(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    archive = pipe.register_media_archive("arc")
+    from tests.fakes import FakeProvider, FakeSyncRunner
+
+    runner = FakeSyncRunner()
+    pipe.register_cloud_folder(FakeProvider(runner, "r"), "gdrive", "prod", dev_remote_id="dev")
+    assert pipe.tableset("ts") is tableset
+    assert pipe.media_archive("arc") is archive
+    assert pipe.cloud_folders[0].local_dir == tmp_path / "data" / "gdrive"
+    assert pipe.cloud_folder("gdrive").local_dir == tmp_path / "data" / "gdrive"
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="unknown tableset"):
+        pipe.tableset("nope")
+    with _pytest.raises(ValueError, match="unknown media archive"):
+        pipe.media_archive("nope")
+    with _pytest.raises(ValueError, match="unknown cloud folder"):
+        pipe.cloud_folder("nope")
+
+
+def test_pipeline_accessors_are_dev_aware(tmp_path):
+    from tests.fakes import FakeProvider, FakeSyncRunner
+
+    pipe, _, _, _ = _pipe(tmp_path, dev_mode=True)
+    pipe.register_tableset("ts", db_id="ts-db")
+    pipe.register_cloud_folder(
+        FakeProvider(FakeSyncRunner(), "r"), "gdrive", "prod", dev_remote_id="dev"
+    )
+    assert pipe.cloud_folder("gdrive-dev").remote_id == "dev"
+    assert pipe.tableset("ts").name == "ts"
+
+
+def test_write_connection_auto_creates_managed_tables(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    tableset.register_table(
+        "load_stats",
+        schema=[
+            FieldSpec("version", "str", nullable=False, pk=True),
+            FieldSpec("n", "int"),
+        ],
+    )
+    with tableset.write_connection() as conn:
+        # No hand-written DDL: the spec creates the table.
+        conn.execute("INSERT INTO load_stats VALUES ('v1', 3)")
+    receipt = tableset.record_managed_write("load_stats", inserted=1)
+    assert receipt.kind == "transform"
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT version, n FROM load_stats").fetchall() == [("v1", 3)]
+        finally:
+            conn.close()
+
+
+def test_unrecorded_write_breaks_consumability_until_receipt(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset, rows=[{"id": "A"}])
+    tableset.load_all()
+    assert tableset.is_consumable() is True
+    with tableset.write_connection() as conn:
+        conn.execute("CREATE TABLE rogue (id TEXT)")
+    assert tableset.is_consumable() is False
+    tableset.record_managed_write("rogue", inserted=0)
+    assert tableset.is_consumable() is True

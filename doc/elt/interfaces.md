@@ -144,6 +144,11 @@ class Pipeline:
     # NOTE: no dev_drive_folder_id, no data-root layout opinions — dev remotes live per-folder.
     @property
     def log(self) -> "RunLog": ...
+    def tableset(self, name: str) -> "TableSet": ...   # public lookup; fail-loud
+    def media_archive(self, archive_id: str) -> "MediaArchive": ...  # public lookup
+    @property
+    def cloud_folders(self) -> list["CloudFolder"]: ...  # registration order snapshot
+    def cloud_folder(self, local_name: str) -> "CloudFolder": ...  # by dir name, dev-aware
     def register_tableset(self, name: str, *, db_id: str,
                           publish_to_github: bool = False,   # explicit opt-in; dev forces local
                           github_repo: str | None = None, github_token: str | None = None,
@@ -169,9 +174,11 @@ class TableSet:
     def register_table(self, name: str, schema: list[FieldSpec]) -> "Table": ...
     def register_view(self, name: str, sql: str) -> None: ...   # re-created around swaps
     def open_db(self) -> AbstractContextManager[Path]: ...  # read-only downstream access
-    def write_connection(self) -> AbstractContextManager: ...  # managed-write escape hatch
+    def write_connection(self) -> AbstractContextManager: ...  # managed-write escape hatch;
+        # auto-creates sourceless (managed-only) tables from spec; marks predicate unreceipted
     def record_managed_write(self, table_id: str, *,
                              inserted=0, updated=0, deleted=0, detail=None) -> BatchReport: ...
+        # validates against spec, writes kind='transform' receipt, clears the unreceipted mark
     def publish(self) -> None: ...
     def is_consumable(self) -> bool: ...
     def load_all(self) -> None: ...
