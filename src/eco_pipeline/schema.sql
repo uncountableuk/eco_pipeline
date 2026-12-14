@@ -5,15 +5,18 @@
 --   archive — applied per media archive database by the media module (Phase 5)
 --
 -- Per-table freeze lifecycles: the same version string may be frozen for
--- one table and live for another, hence versions PK (table_id, version_id)
--- and the three triggers matching both columns.
+-- one table and live for another, hence versions PK
+-- (table_id, version_id, branch_id) and the three triggers matching all
+-- three columns. Branches (Slice 2.5) share a version string: one zip may
+-- fan into several CSV members (e.g. lcg/lm quadrats), each an independent
+-- stream with its own ballast, frozen flag, and binding.
 --
--- Raw business key: UNIQUE (table_id, version_id, source_pk, last_batch_id).
--- SQLite cannot conditionally widen the key per merge policy, so the DDL
--- carries the widened key and Python enforces latest-only for
--- first_version_wins / latest_version_wins (hash-gated overwrite in place,
--- never a second row); append_only inserts new rows and reads latest as
--- max(ingested_at), computed not stored.
+-- Raw business key: UNIQUE (table_id, version_id, branch_id, source_pk,
+-- last_batch_id). SQLite cannot conditionally widen the key per merge
+-- policy, so the DDL carries the widened key and Python enforces
+-- latest-only for first_version_wins / latest_version_wins (hash-gated
+-- overwrite in place, never a second row); append_only inserts new rows
+-- and reads latest as max(ingested_at), computed not stored.
 
 -- -- section: main --
 
@@ -22,20 +25,23 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS versions (
     table_id      TEXT NOT NULL,
     version_id    TEXT NOT NULL,
+    branch_id     TEXT NOT NULL DEFAULT '',
     frozen        INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),
     frozen_at     TEXT,
-    PRIMARY KEY (table_id, version_id)
+    PRIMARY KEY (table_id, version_id, branch_id)
 );
 
 CREATE TABLE IF NOT EXISTS bindings (
     table_id          TEXT NOT NULL,
     version_id        TEXT NOT NULL,
+    branch_id         TEXT NOT NULL DEFAULT '',
     member            TEXT NOT NULL,
     hash_exclude_json TEXT NOT NULL DEFAULT '[]',
     merge_policy      TEXT NOT NULL DEFAULT 'first_version_wins'
                       CHECK (merge_policy IN ('first_version_wins','latest_version_wins','append_only')),
     on_error          TEXT NOT NULL DEFAULT 'fail' CHECK (on_error IN ('fail','quarantine')),
-    PRIMARY KEY (table_id, version_id)
+    on_orphan         TEXT NOT NULL DEFAULT 'fail' CHECK (on_orphan IN ('fail','quarantine','drop')),
+    PRIMARY KEY (table_id, version_id, branch_id)
 );
 
 CREATE TABLE IF NOT EXISTS batches (
@@ -58,12 +64,13 @@ CREATE TABLE IF NOT EXISTS raw (
     raw_id         INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id       TEXT NOT NULL,
     version_id     TEXT NOT NULL,
+    branch_id      TEXT NOT NULL DEFAULT '',
     source_pk      TEXT NOT NULL,
     payload        TEXT NOT NULL,
     payload_hash   TEXT NOT NULL,
     ingested_at    TEXT NOT NULL,
     last_batch_id  INTEGER NOT NULL REFERENCES batches(batch_id),
-    UNIQUE (table_id, version_id, source_pk, last_batch_id)
+    UNIQUE (table_id, version_id, branch_id, source_pk, last_batch_id)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_table_spk ON raw (table_id, source_pk);
 
@@ -72,6 +79,7 @@ CREATE TABLE IF NOT EXISTS raw_quarantine (
     batch_id      INTEGER NOT NULL REFERENCES batches(batch_id),
     table_id      TEXT NOT NULL,
     version_id    TEXT NOT NULL,
+    branch_id     TEXT NOT NULL DEFAULT '',
     source_pk     TEXT,
     payload       TEXT NOT NULL,
     error_code    TEXT NOT NULL,
@@ -80,13 +88,13 @@ CREATE TABLE IF NOT EXISTS raw_quarantine (
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_raw_no_insert_frozen BEFORE INSERT ON raw
-WHEN (SELECT frozen FROM versions WHERE table_id = NEW.table_id AND version_id = NEW.version_id) = 1
+WHEN (SELECT frozen FROM versions WHERE table_id = NEW.table_id AND version_id = NEW.version_id AND branch_id = NEW.branch_id) = 1
 BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot insert into frozen version'); END;
 CREATE TRIGGER IF NOT EXISTS trg_raw_no_update_frozen BEFORE UPDATE ON raw
-WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id) = 1
+WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id AND branch_id = OLD.branch_id) = 1
 BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot update frozen version'); END;
 CREATE TRIGGER IF NOT EXISTS trg_raw_no_delete_frozen BEFORE DELETE ON raw
-WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id) = 1
+WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id AND branch_id = OLD.branch_id) = 1
 BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot delete from frozen version'); END;
 
 CREATE TABLE IF NOT EXISTS media_placeholders (

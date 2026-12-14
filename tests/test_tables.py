@@ -1099,3 +1099,113 @@ def test_scoped_transform_rejects_unknown_version_and_pks(tmp_path):
         table.transform_scoped("v9")
     with pytest.raises(ValueError, match="not staged"):
         table.transform_scoped("v1", pks=["GHOST"])
+
+
+def test_branches_share_a_version_and_transform_independently(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    lcg = table.register_data_source(
+        version="v8",
+        branch="lcg",
+        source=DictSource([{"id": "Q1"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=False,
+    )
+    lm = table.register_data_source(
+        version="v8",
+        branch="lm",
+        source=DictSource([{"id": "Q2"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=False,
+    )
+    table.data_source_load_order(lcg, lm)
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM items ORDER BY id").fetchall() == [
+                ("Q1",),
+                ("Q2",),
+            ]
+            assert conn.execute(
+                "SELECT DISTINCT version_id, branch_id FROM raw ORDER BY branch_id"
+            ).fetchall() == [("v8", "lcg"), ("v8", "lm")]
+        finally:
+            conn.close()
+
+
+def test_branch_quarantine_does_not_cross_branches(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items",
+        schema=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("d", "date")],
+    )
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "d": r["d"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    lcg = table.register_data_source(
+        version="v8",
+        branch="lcg",
+        source=DictSource([{"id": "Q1", "d": "not-a-date"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        on_error="quarantine",
+        frozen=False,
+    )
+    lm = table.register_data_source(
+        version="v8",
+        branch="lm",
+        source=DictSource([{"id": "Q2", "d": "2026-05-17"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        on_error="quarantine",
+        frozen=False,
+    )
+    table.data_source_load_order(lcg, lm)
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM items").fetchall() == [("Q2",)]
+            (quarantined,) = conn.execute(
+                "SELECT version_id, branch_id, source_pk FROM raw_quarantine"
+            ).fetchall()
+            assert quarantined == ("v8", "lcg", "Q1")
+        finally:
+            conn.close()
+
+
+def test_duplicate_version_branch_rejected(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+    table.register_data_source(
+        version="v8",
+        branch="lcg",
+        source=DictSource([{"id": "Q1"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: rows,
+        frozen=False,
+    )
+    with pytest.raises(ValueError, match="already has version"):
+        table.register_data_source(
+            version="v8",
+            branch="lcg",
+            source=DictSource([{"id": "Q2"}]),
+            pk_rule=lambda r: r["id"],
+            map_fn=lambda rows: rows,
+            frozen=False,
+        )

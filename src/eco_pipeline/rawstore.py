@@ -18,7 +18,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from eco_pipeline.interfaces import BatchReport, Clock, FileSource, MergePolicy, OnError
+from eco_pipeline.interfaces import (
+    BatchReport,
+    Clock,
+    FileSource,
+    MergePolicy,
+    OnError,
+    OnOrphan,
+)
 from eco_pipeline.runlog import RunLog
 
 INGEST_BATCH_ROWS = 5000
@@ -38,6 +45,8 @@ class RawLoad:
     member: str = ""
     merge_policy: MergePolicy = "first_version_wins"
     on_error: OnError = "fail"
+    on_orphan: OnOrphan = "fail"
+    branch: str = ""
     hash_exclude: Sequence[str] = field(default_factory=tuple)
     decoder: Callable[[Any], list[dict[str, Any]]] | None = None
     frozen: bool = False
@@ -89,15 +98,15 @@ def ensure_schema_sql(conn: sqlite3.Connection, sql: str) -> None:
 def logical_state_hash(conn: sqlite3.Connection) -> str:
     """Canonical sorted-row hash of staged state (rebuild equivalence).
 
-    Covers ``(table_id, version_id, source_pk, payload)`` only — ingest
-    metadata (timestamps, batch ids) moves between replays and must not.
+    Covers ``(table_id, version_id, branch_id, source_pk, payload)`` only —
+    ingest metadata (timestamps, batch ids) moves between replays and must not.
     """
     rows = conn.execute(
-        "SELECT table_id, version_id, source_pk, payload FROM raw ORDER BY"
-        " table_id, version_id, source_pk, raw_id"
+        "SELECT table_id, version_id, branch_id, source_pk, payload FROM raw ORDER BY"
+        " table_id, version_id, branch_id, source_pk, raw_id"
     ).fetchall()
     canonical = json.dumps(
-        [[t, v, spk, p] for (t, v, spk, p) in rows],
+        [[t, v, b, spk, p] for (t, v, b, spk, p) in rows],
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -159,16 +168,17 @@ class RawStore:
         sources: Sequence[RawLoad],
         batch_detail: dict | None = None,
         _commit: bool = True,
-        table_order: dict[str, list[str]] | None = None,
+        table_order: dict[str, list[tuple[str, str]]] | None = None,
     ) -> BatchReport:
         """Stream + decode rows per the normative load rule.
 
         One transaction: with ``_commit`` (standalone use) this call commits
         or rolls back; with ``_commit=False`` the caller owns the outer
         transaction (tableset handoff: ingest + transform commit together).
-        ``table_order`` carries full per-table registration order so ballast
-        skips only *earlier-registered* versions; without it (standalone/dev
-        partial loads) the call-scope order is used as the fallback.
+        ``table_order`` carries full per-table registration order as
+        ``(version, branch)`` pairs so ballast skips only *earlier-registered*
+        versions of the same branch; without it (standalone/dev partial
+        loads) the call-scope order is used as the fallback.
         """
         conn = self._conn
         ensure_schema(conn)
@@ -187,17 +197,21 @@ class RawStore:
         quarantined_rows: list[dict] = []
         tables: list[str] = []
         active: set[str] = set()
-        scope_order: dict[str, list[str]] = {}
+        scope_order: dict[str, list[tuple[str, str]]] = {}
         for src in sources:
-            scope_order.setdefault(src.table, []).append(src.version)
+            scope_order.setdefault(src.table, []).append((src.version, src.branch))
         scope_index: dict[str, int] = {}
         try:
             for src in sources:
                 if src.table not in tables:
                     tables.append(src.table)
                 order = (table_order or {}).get(src.table)
-                if order is not None and src.version in order:
-                    later = tuple(order[order.index(src.version) + 1 :])
+                if order is not None and (src.version, src.branch) in order:
+                    later = tuple(
+                        ver
+                        for (ver, br) in order[order.index((src.version, src.branch)) + 1 :]
+                        if br == src.branch
+                    )
                 else:
                     # Standalone/dev partial load: fall back to call-scope order.
                     # TableSet always passes full registration order, so this
@@ -205,13 +219,18 @@ class RawStore:
                     scope_versions = scope_order[src.table]
                     at = scope_index.get(src.table, 0)
                     scope_index[src.table] = at + 1
-                    later = tuple(scope_versions[at + 1 :])
+                    later = tuple(ver for (ver, br) in scope_versions[at + 1 :] if br == src.branch)
                 counts = self._load_source(src, batch_id, later)
                 if counts.get("skipped_frozen") and self._log is not None:
                     self._log.info(
                         "HASH_IDENTICAL_SKIP",
-                        f"already frozen: {src.table}/{src.version}",
-                        {"table": src.table, "version": src.version, "reason": "already_frozen"},
+                        f"already frozen: {src.table}/{src.version}/{src.branch or '-'}",
+                        {
+                            "table": src.table,
+                            "version": src.version,
+                            "branch": src.branch,
+                            "reason": "already_frozen",
+                        },
                     )
                 inserted += counts["inserted"]
                 updated += counts["updated"]
@@ -274,6 +293,7 @@ class RawStore:
         batch_id: int,
         table: str,
         version: str,
+        branch: str,
         source_pk: str | None,
         payload: str,
         error_code: str,
@@ -289,15 +309,25 @@ class RawStore:
         """
         known = conn.execute(
             "SELECT 1 FROM raw_quarantine WHERE table_id = ? AND version_id = ?"
-            " AND source_pk IS ? AND payload = ? AND error_code = ?",
-            (table, version, source_pk, payload, error_code),
+            " AND branch_id = ? AND source_pk IS ? AND payload = ? AND error_code = ?",
+            (table, version, branch, source_pk, payload, error_code),
         ).fetchone()
         if known is None:
             conn.execute(
-                "INSERT INTO raw_quarantine (batch_id, table_id, version_id,"
+                "INSERT INTO raw_quarantine (batch_id, table_id, version_id, branch_id,"
                 " source_pk, payload, error_code, error_detail, quarantined_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (batch_id, table, version, source_pk, payload, error_code, error_detail, now),
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    batch_id,
+                    table,
+                    version,
+                    branch,
+                    source_pk,
+                    payload,
+                    error_code,
+                    error_detail,
+                    now,
+                ),
             )
         counts["quarantined"] += 1
 
@@ -307,42 +337,55 @@ class RawStore:
         conn = self._conn
         now = self._clock.utcnow().isoformat()
         frozen_row = conn.execute(
-            "SELECT frozen FROM versions WHERE table_id = ? AND version_id = ?",
-            (src.table, src.version),
+            "SELECT frozen FROM versions WHERE table_id = ? AND version_id = ? AND branch_id = ?",
+            (src.table, src.version, src.branch),
         ).fetchone()
         if frozen_row is None:
             conn.execute(
-                "INSERT INTO versions (table_id, version_id, frozen) VALUES (?, ?, 0)",
-                (src.table, src.version),
+                "INSERT INTO versions (table_id, version_id, branch_id, frozen)"
+                " VALUES (?, ?, ?, 0)",
+                (src.table, src.version, src.branch),
             )
             frozen = 0
         else:
             frozen = frozen_row[0]
 
         binding = conn.execute(
-            "SELECT member, hash_exclude_json, merge_policy, on_error FROM bindings"
-            " WHERE table_id = ? AND version_id = ?",
-            (src.table, src.version),
+            "SELECT member, hash_exclude_json, merge_policy, on_error, on_orphan FROM bindings"
+            " WHERE table_id = ? AND version_id = ? AND branch_id = ?",
+            (src.table, src.version, src.branch),
         ).fetchone()
         exclude_json = json.dumps(list(src.hash_exclude))
         if binding is not None and frozen == 1:
-            _, stored_exclude, stored_policy, stored_on_error = binding
+            _, stored_exclude, stored_policy, stored_on_error, stored_on_orphan = binding
             if (
                 stored_exclude != exclude_json
                 or stored_policy != src.merge_policy
                 or stored_on_error != src.on_error
+                or stored_on_orphan != src.on_orphan
             ):
                 raise ValueError(
                     f"frozen contract drift on table {src.table!r} version"
-                    f" {src.version!r}: bindings changed after freeze"
+                    f" {src.version!r} branch {src.branch!r}: bindings changed after freeze"
                 )
         conn.execute(
-            "INSERT INTO bindings (table_id, version_id, member, hash_exclude_json,"
-            " merge_policy, on_error) VALUES (?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT (table_id, version_id) DO UPDATE SET member = excluded.member,"
+            "INSERT INTO bindings (table_id, version_id, branch_id, member, hash_exclude_json,"
+            " merge_policy, on_error, on_orphan) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (table_id, version_id, branch_id) DO UPDATE SET"
+            " member = excluded.member,"
             " hash_exclude_json = excluded.hash_exclude_json,"
-            " merge_policy = excluded.merge_policy, on_error = excluded.on_error",
-            (src.table, src.version, src.member, exclude_json, src.merge_policy, src.on_error),
+            " merge_policy = excluded.merge_policy, on_error = excluded.on_error,"
+            " on_orphan = excluded.on_orphan",
+            (
+                src.table,
+                src.version,
+                src.branch,
+                src.member,
+                exclude_json,
+                src.merge_policy,
+                src.on_error,
+                src.on_orphan,
+            ),
         )
         counts: dict[str, Any] = {
             "inserted": 0,
@@ -371,8 +414,9 @@ class RawStore:
             r[0]
             for r in conn.execute(
                 "SELECT DISTINCT source_pk FROM raw WHERE table_id = ?"  # noqa: S608 - allowlisted
+                " AND branch_id = ?"
                 f" AND version_id NOT IN ({placeholders})",
-                (src.table, *ballast_exclude),
+                (src.table, src.branch, *ballast_exclude),
             )
         }
         seen: set[str] = set()
@@ -382,9 +426,9 @@ class RawStore:
         def _flush() -> None:
             if pending:
                 conn.executemany(
-                    "INSERT INTO raw (table_id, version_id, source_pk, payload,"
+                    "INSERT INTO raw (table_id, version_id, branch_id, source_pk, payload,"
                     " payload_hash, ingested_at, last_batch_id)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     pending,
                 )
                 pending.clear()
@@ -410,6 +454,7 @@ class RawStore:
                         batch_id,
                         src.table,
                         src.version,
+                        src.branch,
                         None,
                         payload,
                         "null source_pk",
@@ -424,7 +469,7 @@ class RawStore:
                 _flush()
                 raise ValueError(
                     f"duplicate source_pk {spk!r} in table {src.table!r}"
-                    f" version {src.version!r} member {src.member!r}"
+                    f" version {src.version!r} branch {src.branch!r} member {src.member!r}"
                 )
             seen.add(spk)
             if frozen == 1:
@@ -436,7 +481,12 @@ class RawStore:
                     self._log.info(
                         "BALLAST_SKIP",
                         f"ballast skip {spk!r}",
-                        {"table": src.table, "version": src.version, "source_pk": spk},
+                        {
+                            "table": src.table,
+                            "version": src.version,
+                            "branch": src.branch,
+                            "source_pk": spk,
+                        },
                     )
                 continue
             digest = payload_hash(record, src.hash_exclude)
@@ -445,6 +495,7 @@ class RawStore:
                     (
                         src.table,
                         src.version,
+                        src.branch,
                         spk,
                         canonical_json(dict(record)),
                         digest,
@@ -458,15 +509,16 @@ class RawStore:
                 continue
             existing = conn.execute(
                 "SELECT raw_id, payload, payload_hash FROM raw WHERE table_id = ?"
-                " AND version_id = ? AND source_pk = ? ORDER BY ingested_at DESC,"
-                " raw_id DESC LIMIT 1",
-                (src.table, src.version, spk),
+                " AND version_id = ? AND branch_id = ? AND source_pk = ?"
+                " ORDER BY ingested_at DESC, raw_id DESC LIMIT 1",
+                (src.table, src.version, src.branch, spk),
             ).fetchone()
             if existing is None:
                 pending.append(
                     (
                         src.table,
                         src.version,
+                        src.branch,
                         spk,
                         canonical_json(dict(record)),
                         digest,
@@ -507,10 +559,12 @@ class RawStore:
         if frozen == 1 and counts["rejected_frozen"] and self._log is not None:
             self._log.warn(
                 "FROZEN_WRITE_REJECTED",
-                f"rejected {counts['rejected_frozen']} rows for frozen {src.table}/{src.version}",
+                f"rejected {counts['rejected_frozen']} rows for frozen"
+                f" {src.table}/{src.version}/{src.branch or '-'}",
                 {
                     "table": src.table,
                     "version": src.version,
+                    "branch": src.branch,
                     "rejected": counts["rejected_frozen"],
                 },
             )
@@ -518,13 +572,18 @@ class RawStore:
             self._log.info(
                 "HASH_IDENTICAL_SKIP",
                 "already frozen",
-                {"table": src.table, "version": src.version, "reason": "already_frozen"},
+                {
+                    "table": src.table,
+                    "version": src.version,
+                    "branch": src.branch,
+                    "reason": "already_frozen",
+                },
             )
         if src.frozen and frozen == 0:
             conn.execute(
                 "UPDATE versions SET frozen = 1, frozen_at = ? WHERE table_id = ?"
-                " AND version_id = ?",
-                (now, src.table, src.version),
+                " AND version_id = ? AND branch_id = ?",
+                (now, src.table, src.version, src.branch),
             )
         return counts
 

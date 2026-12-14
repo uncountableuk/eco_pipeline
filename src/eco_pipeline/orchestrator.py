@@ -373,6 +373,7 @@ class _VersionPlan:
     on_error: str
     merge_policy: str
     on_orphan: str = "fail"
+    branch: str = ""
 
 
 def run_table_transform(
@@ -459,7 +460,7 @@ def run_table_transform(
     dropped_orphans = 0
     pk_fields = [field.name for field in spec if field.pk]
     seen_target_pks: set[tuple] = set()
-    staged_by_version: dict[str, list[tuple[str, str]]] = {}
+    staged_by_version: dict[tuple[str, str], list[tuple[str, str]]] = {}
     wanted_versions = set(only_versions) if only_versions is not None else None
     if wanted_versions is not None:
         unknown_versions = wanted_versions - {plan.version for plan in plans}
@@ -470,12 +471,12 @@ def run_table_transform(
     for plan in plans:
         if wanted_versions is not None and plan.version not in wanted_versions:
             continue
-        staged_by_version[plan.version] = [
+        staged_by_version[(plan.version, plan.branch)] = [
             (spk, payload)
             for (spk, payload) in conn.execute(
                 "SELECT source_pk, payload FROM raw WHERE table_id = ? AND version_id = ?"
-                " ORDER BY raw_id",
-                (table_id, plan.version),
+                " AND branch_id = ? ORDER BY raw_id",
+                (table_id, plan.version, plan.branch),
             ).fetchall()
         ]
     for plan_index, plan in enumerate(plans):
@@ -483,7 +484,8 @@ def run_table_transform(
             continue
         version, map_fn, on_error = plan.version, plan.map_fn, plan.on_error
         on_orphan = plan.on_orphan
-        staged = staged_by_version[version]
+        branch = plan.branch
+        staged = staged_by_version[(version, branch)]
         if only_pks is not None:
             wanted_pks = set(only_pks)
             matched = {spk for (spk, _payload) in staged} & wanted_pks
@@ -498,10 +500,13 @@ def run_table_transform(
         # latest_version_wins (that claim is authoritative regardless of
         # this version's own policy). first_version_wins relies on ingest
         # ballast; append_only keeps history in raw, so neither suppresses.
+        # Branches are independent streams: only the same branch supersedes.
         superseded: set[str] = set()
         for later in plans[plan_index + 1 :]:
-            if later.merge_policy == "latest_version_wins":
-                superseded.update(spk for (spk, _) in staged_by_version[later.version])
+            if later.branch == branch and later.merge_policy == "latest_version_wins":
+                superseded.update(
+                    spk for (spk, _) in staged_by_version[(later.version, later.branch)]
+                )
         staged = [(spk, payload) for (spk, payload) in staged if spk not in superseded]
         staged_by_spk = {spk: payload for (spk, payload) in staged}
         inputs = [{**json.loads(payload), "__source_pk__": spk} for (spk, payload) in staged]
@@ -514,6 +519,7 @@ def run_table_transform(
             *,
             _by_spk: dict[str, str] = staged_by_spk,
             _version: str = version,
+            _branch: str = branch,
         ) -> None:
             """Quarantine one mapped row (trap (c)); the caller skips it.
 
@@ -539,19 +545,20 @@ def run_table_transform(
                 offender_spk = spk
             known = conn.execute(
                 "SELECT 1 FROM raw_quarantine WHERE table_id = ? AND version_id = ?"
-                " AND source_pk IS ? AND payload = ? AND error_code = ?",
-                (table_id, _version, offender_spk, payload, "TRANSFORM_VALIDATION_FAILED"),
+                " AND branch_id = ? AND source_pk IS ? AND payload = ? AND error_code = ?",
+                (table_id, _version, _branch, offender_spk, payload, "TRANSFORM_VALIDATION_FAILED"),
             ).fetchone()
             if known is None:
                 batch = _resolve_quarantine_batch(conn, table_id, ingest_batch_id)
                 conn.execute(
-                    "INSERT INTO raw_quarantine (batch_id, table_id, version_id, source_pk,"
-                    " payload, error_code, error_detail, quarantined_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO raw_quarantine (batch_id, table_id, version_id, branch_id,"
+                    " source_pk, payload, error_code, error_detail, quarantined_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         batch,
                         table_id,
                         _version,
+                        _branch,
                         offender_spk,
                         payload,
                         "TRANSFORM_VALIDATION_FAILED",

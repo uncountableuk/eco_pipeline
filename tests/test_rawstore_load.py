@@ -202,7 +202,7 @@ def test_batch_and_batch_tables_receipts(conn):
 def test_ballast_ignores_later_versions_with_table_order(conn):
     # Out-of-order repair flow: v2 staged first, then v1 arrives.
     # first_version_wins keys on *registered* order, so v1 (earlier) wins.
-    order = {"surveys": ["v1", "v2"]}
+    order = {"surveys": [("v1", ""), ("v2", "")]}
     store = RawStore(conn, clock=ManualClock())
     store.load(
         [
@@ -233,7 +233,7 @@ def test_ballast_ignores_later_versions_with_table_order(conn):
 
 
 def test_ballast_still_skips_earlier_versions(conn):
-    order = {"surveys": ["v1", "v2"]}
+    order = {"surveys": [("v1", ""), ("v2", "")]}
     store = RawStore(conn, clock=ManualClock())
     store.load(
         [
@@ -371,3 +371,87 @@ def test_mistaken_unfrozen_scope_warns_frozen_write_rejected(conn):
     )
     assert report.rejected_frozen == 1
     assert log.codes("WARN") == ["FROZEN_WRITE_REJECTED"]
+
+
+def test_branch_streams_are_independent(conn):
+    store = RawStore(conn, clock=ManualClock())
+    for branch in ("lcg", "lm"):
+        report = store.load(
+            [
+                RawLoad(
+                    table="quadrats",
+                    version="v8",
+                    branch=branch,
+                    source=DictSource([{"id": "Q1"}]),
+                    pk_rule=ID,
+                    member=f"{branch}.csv",
+                )
+            ],
+        )
+        assert (report.inserted, report.skipped_ballast) == (1, 0)
+    rows = conn.execute(
+        "SELECT version_id, branch_id, source_pk FROM raw ORDER BY branch_id"
+    ).fetchall()
+    assert rows == [("v8", "lcg", "Q1"), ("v8", "lm", "Q1")]
+    # Same source_pk resend on one branch dedupes; the other branch is untouched.
+    report = store.load(
+        [
+            RawLoad(
+                table="quadrats",
+                version="v8",
+                branch="lcg",
+                source=DictSource([{"id": "Q1"}]),
+                pk_rule=ID,
+                member="lcg.csv",
+            )
+        ],
+    )
+    assert (report.inserted, report.skipped_identical) == (0, 1)
+
+
+def test_branch_ballast_ignores_other_branch_versions(conn):
+    order = {"quadrats": [("v1", "lcg"), ("v2", "lcg"), ("v1", "lm"), ("v2", "lm")]}
+    store = RawStore(conn, clock=ManualClock())
+    store.load(
+        [
+            RawLoad(
+                table="quadrats",
+                version="v2",
+                branch="lcg",
+                source=DictSource([{"id": "Q1"}]),
+                pk_rule=ID,
+                member="lcg.csv",
+            )
+        ],
+        table_order=order,
+    )
+    # v1/lcg arrives out of order: v2/lcg must NOT ballast it (later version,
+    # same branch) — but a v1/lm resend of the same pk is a separate stream.
+    report = store.load(
+        [
+            RawLoad(
+                table="quadrats",
+                version="v1",
+                branch="lcg",
+                source=DictSource([{"id": "Q1"}]),
+                pk_rule=ID,
+                member="lcg.csv",
+            )
+        ],
+        table_order=order,
+    )
+    assert (report.inserted, report.skipped_ballast) == (1, 0)
+    report = store.load(
+        [
+            RawLoad(
+                table="quadrats",
+                version="v1",
+                branch="lm",
+                source=DictSource([{"id": "Q1"}]),
+                pk_rule=ID,
+                member="lm.csv",
+            )
+        ],
+        table_order=order,
+    )
+    assert (report.inserted, report.skipped_ballast) == (1, 0)

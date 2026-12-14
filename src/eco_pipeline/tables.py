@@ -51,6 +51,7 @@ class _BoundSource:
     merge_policy: MergePolicy = "first_version_wins"
     on_error: OnError = "fail"
     on_orphan: OnOrphan = "fail"
+    branch: str = ""
     hash_exclude: Sequence[str] = field(default_factory=tuple)
     decoder: Callable | None = None
     frozen: bool = False
@@ -257,12 +258,16 @@ class TableSet(_TableSet):
                             member=src.member,
                             merge_policy=src.merge_policy,
                             on_error=src.on_error,
+                            on_orphan=src.on_orphan,
+                            branch=src.branch,
                             hash_exclude=src.hash_exclude,
                             frozen=src.frozen,
                         )
                         for src in table.ordered_sources()
                     ]
-                    table_order = {table.name: [src.version for src in table.ordered_sources()]}
+                    table_order = {
+                        table.name: [(src.version, src.branch) for src in table.ordered_sources()]
+                    }
                     report = store.load(rawloads, _commit=False, table_order=table_order)
                     for name in self._views:
                         conn.execute(f'DROP VIEW IF EXISTS "{name}"')
@@ -277,6 +282,7 @@ class TableSet(_TableSet):
                                 on_error=src.on_error,
                                 merge_policy=src.merge_policy,
                                 on_orphan=src.on_orphan,
+                                branch=src.branch,
                             )
                             for src in table.ordered_sources()
                         ],
@@ -330,16 +336,14 @@ class TableSet(_TableSet):
     def _run_scoped(self, table: Table, version: str, pks: Sequence[str] | None) -> BatchReport:
         """One version's staged rows upserted by target PK (dev/diagnostic).
 
-        Ingests the version, maps + validates only its (optionally
-        pk-filtered) staged rows, and upserts — never deletes unmapped
-        rows. Unknown versions and unmatched pks fail loudly.
+        Ingests every branch registered under the version, maps + validates
+        only its (optionally pk-filtered) staged rows, and upserts — never
+        deletes unmapped rows. Unknown versions and unmatched pks fail
+        loudly.
         """
-        bound: _BoundSource | None = None
-        for src in table.ordered_sources():
-            if src.version == version:
-                bound = src
-        if bound is None:
-            known = [src.version for src in table.ordered_sources()]
+        bounds = [src for src in table.ordered_sources() if src.version == version]
+        if not bounds:
+            known = sorted({src.version for src in table.ordered_sources()})
             raise ValueError(
                 f"table {table.name!r} scoped transform: unknown version {version!r}"
                 f" (registered: {known})"
@@ -351,9 +355,10 @@ class TableSet(_TableSet):
                 ensure_schema(conn)
                 self._check_registration(conn, [table])
                 store = RawStore(conn, clock=self._clock, log=self._log)
-                bound.source.bind_log(self._log)
-                if self._clock is not None:
-                    bound.source.bind_clock(self._clock)
+                for bound in bounds:
+                    bound.source.bind_log(self._log)
+                    if self._clock is not None:
+                        bound.source.bind_clock(self._clock)
                 rawloads = [
                     RawLoad(
                         table=table.name,
@@ -363,11 +368,16 @@ class TableSet(_TableSet):
                         member=bound.member,
                         merge_policy=bound.merge_policy,
                         on_error=bound.on_error,
+                        on_orphan=bound.on_orphan,
+                        branch=bound.branch,
                         hash_exclude=bound.hash_exclude,
                         frozen=bound.frozen,
                     )
+                    for bound in bounds
                 ]
-                table_order = {table.name: [src.version for src in table.ordered_sources()]}
+                table_order = {
+                    table.name: [(src.version, src.branch) for src in table.ordered_sources()]
+                }
                 report = store.load(rawloads, _commit=False, table_order=table_order)
                 result = orchestrator.run_table_transform(
                     conn,
@@ -380,7 +390,9 @@ class TableSet(_TableSet):
                             on_error=bound.on_error,
                             merge_policy=bound.merge_policy,
                             on_orphan=bound.on_orphan,
+                            branch=bound.branch,
                         )
+                        for bound in bounds
                     ],
                     clock_now=self._clock.utcnow().isoformat(),
                     log=self._log,
@@ -399,13 +411,18 @@ class TableSet(_TableSet):
                 conn.close()
 
     def _check_registration(self, conn: sqlite3.Connection, tables: list[Table]) -> None:
-        known = {table.name: {src.version for src in table.ordered_sources()} for table in tables}
-        for table_id, version_id in conn.execute("SELECT table_id, version_id FROM versions"):
-            if table_id in known and version_id not in known[table_id]:
+        known = {
+            table.name: {(src.version, src.branch) for src in table.ordered_sources()}
+            for table in tables
+        }
+        for table_id, version_id, branch_id in conn.execute(
+            "SELECT table_id, version_id, branch_id FROM versions"
+        ):
+            if table_id in known and (version_id, branch_id) not in known[table_id]:
                 raise ValueError(
-                    f"version {version_id!r} staged for table {table_id!r} but missing"
-                    " from registration (append-only history: omitting a registered"
-                    " version is never silent)"
+                    f"version {version_id!r} branch {branch_id!r} staged for table"
+                    f" {table_id!r} but missing from registration (append-only"
+                    " history: omitting a registered version is never silent)"
                 )
 
     def load_all(self) -> None:
@@ -496,13 +513,20 @@ class Table(_Table):
         merge_policy: MergePolicy = "first_version_wins",
         on_error: OnError = "fail",
         on_orphan: OnOrphan = "fail",
+        branch: str = "",
         hash_exclude: Sequence[str] = (),
         decoder: Callable | None = None,
         frozen: bool,
     ) -> DataSource:
-        """Bind one version: validated, no silent defaults."""
+        """Bind one version: validated, no silent defaults.
+
+        ``branch`` shares a ``version`` across sibling streams of one zip
+        (e.g. ``lcg``/``lm`` quadrats): identity is ``(version, branch)``.
+        """
         if not version or not isinstance(version, str):
             raise ValueError("register_data_source needs a non-empty version string")
+        if not isinstance(branch, str):
+            raise ValueError("register_data_source needs a string branch")
         if not isinstance(source, FileSource):
             raise ValueError("register_data_source needs a FileSource")
         if not callable(pk_rule):
@@ -515,8 +539,10 @@ class Table(_Table):
             raise ValueError(f"unknown on_error {on_error!r}")
         if on_orphan not in _VALID_ON_ORPHAN:
             raise ValueError(f"unknown on_orphan {on_orphan!r}")
-        if any(s.version == version for s in self._sources):
-            raise ValueError(f"table {self._name!r} already has version {version!r}")
+        if any(s.version == version and s.branch == branch for s in self._sources):
+            raise ValueError(
+                f"table {self._name!r} already has version {version!r} branch {branch!r}"
+            )
         bound = _BoundSource(
             version=version,
             source=source,
@@ -525,6 +551,7 @@ class Table(_Table):
             merge_policy=merge_policy,
             on_error=on_error,
             on_orphan=on_orphan,
+            branch=branch,
             hash_exclude=tuple(hash_exclude),
             decoder=decoder,
             frozen=bool(frozen),
@@ -580,6 +607,11 @@ class DataSource(_DataSource):
     def version(self) -> str:
         """Registered version string."""
         return self._bound.version
+
+    @property
+    def branch(self) -> str:
+        """Registered branch string (``""`` when unbranched)."""
+        return self._bound.branch
 
     def is_frozen(self) -> bool:
         """Registration frozen flag (freeze ceremony flips it)."""

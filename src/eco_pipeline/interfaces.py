@@ -62,6 +62,8 @@ class TableBinding:
     map_fn: Callable[..., list[dict[str, Any]]]
     merge_policy: MergePolicy = "first_version_wins"
     on_error: OnError = "fail"
+    on_orphan: OnOrphan = "fail"
+    branch: str = ""
     hash_exclude: list[str] = field(default_factory=list)
     decoder: Callable[[Any], list[dict[str, Any]]] | None = None
 
@@ -510,6 +512,7 @@ class Table:
         merge_policy: MergePolicy = "first_version_wins",
         on_error: OnError = "fail",
         on_orphan: OnOrphan = "fail",
+        branch: str = "",
         hash_exclude: Sequence[str] = (),
         decoder: Callable | None = None,
         frozen: bool,
@@ -531,6 +534,10 @@ class DataSource:
 
     @property
     def version(self) -> str:
+        raise NotImplementedError(_STUB)
+
+    @property
+    def branch(self) -> str:
         raise NotImplementedError(_STUB)
 
     def is_frozen(self) -> bool:
