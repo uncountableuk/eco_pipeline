@@ -214,13 +214,27 @@ def _allocate_media(conn: sqlite3.Connection, name: str) -> int:
 
 
 def _validate_value(
-    field: FieldSpec, value: Any, *, table_id: str, version: str, ordinal: int, label: str
+    field: FieldSpec,
+    value: Any,
+    *,
+    table_id: str,
+    version: str,
+    ordinal: int,
+    label: str,
+    frozen_passthrough: bool = False,
 ) -> Any:
     where = f"table {table_id!r} version {version!r} {label}"
     if value is None:
         if field.pk or not field.nullable:
             raise ValueError(f"{where}: field {field.name!r} is not nullable")
         return None
+    if frozen_passthrough and isinstance(value, (str, int, float, bool)):
+        # Frozen history is immutable and must load legacy-faithfully:
+        # surveyors' free-text percentages ("20-30%", "30%+") and other
+        # unparseables ride through verbatim instead of failing the run.
+        # Live sources never take this path — their bad values quarantine
+        # (on_error='quarantine') or fail loudly (default).
+        return value
     kind = field.type
     if kind == "int":
         if isinstance(value, bool) or not isinstance(value, int):
@@ -374,6 +388,7 @@ class _VersionPlan:
     merge_policy: str
     on_orphan: str = "fail"
     branch: str = ""
+    frozen: bool = False
 
 
 def run_table_transform(
@@ -615,6 +630,7 @@ def run_table_transform(
                         version=version,
                         ordinal=index,
                         label=label,
+                        frozen_passthrough=plan.frozen,
                     )
             except ValueError as exc:
                 if on_error == "quarantine":

@@ -300,6 +300,7 @@ class TableSet(_TableSet):
                                 merge_policy=src.merge_policy,
                                 on_orphan=src.on_orphan,
                                 branch=src.branch,
+                                frozen=src.frozen,
                             )
                             for src in table.ordered_sources()
                         ],
@@ -408,6 +409,7 @@ class TableSet(_TableSet):
                             merge_policy=bound.merge_policy,
                             on_orphan=bound.on_orphan,
                             branch=bound.branch,
+                            frozen=bound.frozen,
                         )
                         for bound in bounds
                     ],

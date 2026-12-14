@@ -1242,3 +1242,84 @@ def test_unreceipted_write_is_durable_across_instances(tmp_path):
     tableset3 = pipe3.register_tableset("ts", db_id="ts-db")
     _wired_table(tableset3, rows=[{"id": "A"}])
     assert tableset3.is_consumable() is True
+
+
+def test_frozen_unparseable_values_pass_through_verbatim(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("pct", "float"),
+            FieldSpec("day", "date"),
+        ],
+    )
+
+    def _passthrough(rows):
+        return [
+            {
+                "id": r["id"],
+                "pct": r["pct"],
+                "day": r["day"],
+                "__source_pk__": r["__source_pk__"],
+            }
+            for r in rows
+        ]
+
+    v1 = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "pct": "20-30%", "day": "someday"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=True,
+    )
+    table.data_source_load_order(v1)
+    tableset.load_all()  # frozen history must load, never fail the run
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT pct, day FROM items").fetchall() == [("20-30%", "someday")]
+        finally:
+            conn.close()
+
+
+def test_live_unparseable_values_still_quarantine_or_fail(tmp_path):
+    for on_error, raises in (("quarantine", False), ("fail", True)):
+        pipe, _, _, _ = _pipe(tmp_path)
+        tableset = pipe.register_tableset("ts", db_id="ts-db")
+        table = tableset.register_table(
+            "items",
+            schema=[
+                FieldSpec("id", "str", nullable=False, pk=True),
+                FieldSpec("pct", "float"),
+            ],
+        )
+
+        def _passthrough(rows):
+            return [
+                {"id": r["id"], "pct": r["pct"], "__source_pk__": r["__source_pk__"]} for r in rows
+            ]
+
+        v1 = table.register_data_source(
+            version="v8",
+            source=DictSource([{"id": "A", "pct": "20-30%"}]),
+            pk_rule=lambda r: r["id"],
+            map_fn=_passthrough,
+            on_error=on_error,
+            frozen=False,
+        )
+        table.data_source_load_order(v1)
+        if raises:
+            with pytest.raises(RunLogError, match="wants finite float"):
+                tableset.load_all()
+        else:
+            tableset.load_all()
+            with tableset.open_db() as db_path:
+                conn = sqlite3.connect(db_path)
+                try:
+                    assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (0,)
+                    (row,) = conn.execute("SELECT source_pk FROM raw_quarantine").fetchall()
+                    assert row[0] == "A"
+                finally:
+                    conn.close()
