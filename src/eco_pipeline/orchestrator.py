@@ -352,18 +352,22 @@ def run_table_transform(
             message: str,
             offender: Any,
             *,
-            _staged: list[tuple[str, str]] = staged,
             _by_spk: dict[str, str] = staged_by_spk,
             _version: str = version,
         ) -> None:
-            """Quarantine one mapped row (trap (c)); the caller skips it."""
+            """Quarantine one mapped row (trap (c)); the caller skips it.
+
+            Attribution is strictly spk-keyed: only a surviving ``spk``
+            resolves to its staged payload. When ``map_fn`` dropped
+            ``__source_pk__`` (``spk is None``) — or minted a synthetic spk
+            with no staged row — output ordinals carry no correspondence to
+            staged rows (filter/fan-out), so the offender itself is
+            serialised instead of misattributing ``_staged[index]``.
+            """
             nonlocal quarantined
             if spk is not None and spk in _by_spk:
                 payload = _by_spk[spk]
                 offender_spk: str | None = spk
-            elif index < len(_staged):
-                payload = _staged[index][1]
-                offender_spk = _staged[index][0]
             else:
                 payload = json.dumps(
                     offender,
@@ -372,7 +376,7 @@ def run_table_transform(
                     ensure_ascii=False,
                     default=str,
                 )
-                offender_spk = None
+                offender_spk = spk
             known = conn.execute(
                 "SELECT 1 FROM raw_quarantine WHERE table_id = ? AND version_id = ?"
                 " AND source_pk IS ? AND payload = ? AND error_code = ?",

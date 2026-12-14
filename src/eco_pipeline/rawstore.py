@@ -356,9 +356,12 @@ class RawStore:
             "quarantined_rows": [],
         }
         if frozen == 1 and src.frozen:
-            # Already-frozen package under a frozen scope: skip without
-            # unzipping/streaming a single row (row-level rejected_frozen
-            # counting stays for the mistaken frozen=False scope below).
+            # Already-frozen package under a frozen scope: skip
+            # load_records() entirely — no unzip, no row streaming, and no
+            # ensure_fresh()/fetch_new() (a DB-frozen version must never hit
+            # the live API, even under fetch_rule="one_per_day" with a
+            # zip_dir). Row-level rejected_frozen counting stays for the
+            # mistaken frozen=False scope below.
             counts["skipped_frozen"] = True
             return counts
 

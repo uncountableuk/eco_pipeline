@@ -298,3 +298,42 @@ def test_frozen_replay_skips_without_streaming(conn):
     assert (report.inserted, report.updated, report.skipped_identical) == (0, 0, 0)
     assert len(_batches(conn)) == batches_before  # pure skip writes no receipt
     assert log.codes("INFO") == ["HASH_IDENTICAL_SKIP"]
+
+
+def test_frozen_replay_never_touches_live_fetch(conn):
+    # Sign-off edge 2: a DB-frozen version must never hit the live API —
+    # even with a zip_dir-style source whose load_records would fetch.
+    # The short-circuit returns before load_records() (hence before any
+    # ensure_fresh()/fetch_new()).
+    from eco_pipeline.interfaces import FileSource
+
+    class _ExplodingSource(FileSource):
+        def load_records(self):  # pragma: no cover - must never run
+            raise AssertionError("frozen replay must not stream rows")
+
+    store = RawStore(conn, clock=ManualClock())
+    store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=DictSource([{"id": "A"}]),
+                pk_rule=ID,
+                member="v1.csv",
+                frozen=True,
+            )
+        ]
+    )
+    report = store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=_ExplodingSource(None),
+                pk_rule=ID,
+                member="v1.csv",
+                frozen=True,
+            )
+        ]
+    )
+    assert (report.inserted, report.updated, report.rejected_frozen) == (0, 0, 0)

@@ -620,3 +620,37 @@ def test_append_only_duplicate_target_pk_quarantines(tmp_path):
             assert quarantined[1] == "TRANSFORM_VALIDATION_FAILED"
         finally:
             conn.close()
+
+
+def test_transform_quarantine_spk_dropped_serialises_offender(tmp_path):
+    # map_fn drops __source_pk__: output ordinals have no correspondence to
+    # staged rows, so quarantine must serialise the offender (source_pk NULL)
+    # rather than misattributing _staged[0].
+    import json as _json
+
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+
+    def _drop_spk(rows):
+        return [{"id": "not-an-int-but-str-ok", "d": "not-a-date"} for _ in rows]
+
+    _wired_table(
+        tableset,
+        spec=[FieldSpec("id", "str", nullable=False, pk=True), FieldSpec("d", "date")],
+        rows=[{"id": "A", "d": "2026-05-17"}],
+        map_fn=_drop_spk,
+        on_error="quarantine",
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (0,)
+            (quarantined,) = conn.execute(
+                "SELECT source_pk, payload, error_detail FROM raw_quarantine"
+            ).fetchall()
+            assert quarantined[0] is None
+            assert _json.loads(quarantined[1])["d"] == "not-a-date"
+            assert "ordinal 0" in quarantined[2]
+        finally:
+            conn.close()
