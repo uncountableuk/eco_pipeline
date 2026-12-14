@@ -5,6 +5,13 @@ contract stubs in ``eco_pipeline.interfaces`` (whose ``Pipeline``,
 ``TableSet`` … raise ``NotImplementedError`` by design).
 """
 
+from .epicollect import (
+    EpicollectCredentials,
+    EpicollectExport,
+    EpicollectProject,
+    EpicollectPullAdapter,
+    EpicollectPullSpec,
+)
 from .folders import GoogleDrive
 from .interfaces import (
     BatchReport,
@@ -42,6 +49,11 @@ __all__ = [
     "DevModeError",
     "DevModeRequiredError",
     "DirtyGitRepoError",
+    "EpicollectCredentials",
+    "EpicollectExport",
+    "EpicollectProject",
+    "EpicollectPullAdapter",
+    "EpicollectPullSpec",
     "FieldSpec",
     "GitHubAPIError",
     "GoogleDrive",

@@ -108,6 +108,27 @@ class MediaSourceAdapter(Protocol):
     def download(self, name: str, dest: Path) -> bool: ...  # True=bytes, False=404/missing;
         # transient failures raise (status kept, retried later) — never fail the run
 
+# --- Framework-owned Epicollect transport (epicollect.py; Slice 5) ---
+# One shared object per run implements both seams above off one injected session
+# + one token cache. Consumers supply credentials + a declarative pull spec —
+# no consumer domain (no windows, filenames, ref discovery) lives here.
+
+class EpicollectCredentials:   # frozen dataclass: client_id, client_secret, project_slug
+    ...                        # secret validated lazily at first fetch, never at build
+class EpicollectExport:        # frozen dataclass: ref_type ("form"|"branch"), ref, filename
+    ...
+class EpicollectPullSpec:      # frozen dataclass: entries + from_date/end_date
+    ...
+class EpicollectProject:       # constructed once per run: (credentials, session=None)
+    def fetch_forms(self) -> list[dict]: ...            # project structure for caller-side mapping
+    def export_csv(self, entry: EpicollectExport, from_date: str, end_date: str) -> str: ...
+    def pull_adapter(self, spec: EpicollectPullSpec) -> EpicollectPullAdapter: ...  # shares token
+    def download(self, name: str, dest: Path) -> bool: ...  # MediaSourceAdapter, 401-refresh-once
+class EpicollectPullAdapter:   # LiveSourceAdapter bound to one spec
+    @property
+    def spec(self) -> EpicollectPullSpec: ...
+    def get_zip(self, dest_path: Path) -> Path: ...     # exports each entry, packs the zip
+
 class SyncRunner(Protocol):
     def copy_from_remote(self, remote_id, local_root, excludes=(), subdirs=()) -> None: ...
     def copy_to_remote(self, local_root, remote_id, excludes=(), subdirs=()) -> None: ...

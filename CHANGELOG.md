@@ -26,6 +26,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Frozen verbatim pass-through for legacy-faithful historic values
   (unparseable strings ride through on frozen sources; live sources still
   quarantine/fail).
+- Framework-owned Epicollect transport (`epicollect.py`, Slice 5):
+  `EpicollectProject` (one instance per run — credentials + injected
+  session + shared token) implementing `MediaSourceAdapter.download` and
+  minting per-spec `LiveSourceAdapter`s via `pull_adapter(spec)`;
+  explicit `EpicollectPullSpec` (entries + date range, zero consumer
+  rules in eco); stdlib-only (session duck-typed/injected, never
+  imported); offline-safe construction, loud first fetch.
 
 ### Fixed
 - RunLog console redaction leak (stdout now prints the redacted record).

@@ -1,0 +1,247 @@
+"""Epicollect transport (framework-owned HTTP skin).
+
+One shared object per run implements both engine seams: ``pull_adapter(spec)``
+mints per-package ``LiveSourceAdapter``s (``get_zip``) and the project itself
+implements ``MediaSourceAdapter`` (``download``) off a single session + token
+cache. Consumers provide credentials plus a declarative ``EpicollectPullSpec``
+(explicit export entries + date range) — no consumer domain knowledge lives
+here: no package windows, no filenames, no form/branch discovery defaults.
+Callers that discover refs dynamically (e.g. GG's 1-main-2-branch layout) do
+so with ``fetch_forms()`` in their own mapping code.
+
+Session is duck-typed and injected (``get``/``post``): production passes a
+``requests.Session``, tests pass stubs. The engine never imports ``requests``
+— not even lazily — so the stdlib-only import surface (pinned by
+``test_stdlib_guard``) holds; a missing session fails loudly with a message
+telling the caller what to pass. Construction is offline-safe (missing
+secret fails at first fetch, never at build).
+"""
+
+from __future__ import annotations
+
+import time
+import urllib.parse
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+TOKEN_URL = "https://five.epicollect.net/api/oauth/token"  # noqa: S105 - endpoint URL, not a credential
+PROJECT_URL_TEMPLATE = "https://five.epicollect.net/api/export/project/{slug}"
+ENTRIES_URL_TEMPLATE = (
+    "https://five.epicollect.net/api/export/entries/{slug}?format=csv{date_filter}"
+)
+MEDIA_URL_TEMPLATE = (
+    "https://five.epicollect.net/api/export/media/{slug}"
+    "?type=photo&format=entry_original&name={name}"
+)
+_MAX_PAGES_PER_FETCH = 500
+_MAX_ATTEMPTS = 5
+
+
+@dataclass(frozen=True)
+class EpicollectCredentials:
+    """Who to authenticate as; secret validated lazily at first fetch."""
+
+    client_id: str
+    client_secret: str
+    project_slug: str
+
+
+@dataclass(frozen=True)
+class EpicollectExport:
+    """One CSV export inside a pull: ref addressing + member filename."""
+
+    ref_type: Literal["form", "branch"]
+    ref: str
+    filename: str
+
+
+@dataclass(frozen=True)
+class EpicollectPullSpec:
+    """Declarative pull: explicit entries over a closed date range."""
+
+    entries: tuple[EpicollectExport, ...]
+    from_date: str
+    end_date: str
+
+
+def _fetch_all_pages(base_url: str, headers: dict[str, str], session: Any) -> str:
+    """Fetch every page of a CSV export with 429 backoff (5 attempts/page)."""
+    all_rows: list[str] = []
+    header_line: str | None = None
+    page = 1
+    while True:
+        url = f"{base_url}&per_page=500&page={page}"
+        response: Any = None
+        for attempt in range(_MAX_ATTEMPTS):
+            response = session.get(url, headers=headers, timeout=30)
+            if response.status_code == 200:
+                break
+            if response.status_code == 429:
+                time.sleep((attempt + 1) * 6)
+            else:
+                raise RuntimeError(f"API request failed on {url}: {response.status_code}")
+        if response is None or response.status_code != 200:
+            raise RuntimeError(f"API request exceeded max retries on {url}.")
+        lines = response.text.strip().splitlines()
+        if not lines:
+            break
+        if header_line is None:
+            header_line = lines[0]
+            data_lines = lines[1:]
+        else:
+            data_lines = lines[1:] if lines[0] == header_line else lines
+        if not data_lines:
+            break
+        all_rows.extend(data_lines)
+        if len(data_lines) < _MAX_PAGES_PER_FETCH:
+            break
+        page += 1
+    return (header_line if header_line else "") + ("\n" + "\n".join(all_rows) if all_rows else "\n")
+
+
+class EpicollectProject:
+    """Shared Epicollect home: one session, one cached token, both seams.
+
+    Construct once per run from credentials; mint per-package pull adapters
+    for records and pass the project itself (or a seeder wrapping it) as the
+    media archive's ``source_adapter``.
+    """
+
+    def __init__(self, credentials: EpicollectCredentials, session: Any = None) -> None:
+        self.credentials = credentials
+        self._session = session
+        self._token: str | None = None
+
+    def _require_secret(self) -> str:
+        if not self.credentials.client_secret:
+            raise RuntimeError(
+                "Epicollect needs a client secret before fetching"
+                " (provide credentials with a non-empty client_secret)"
+            )
+        return self.credentials.client_secret
+
+    def _live_session(self) -> Any:
+        if self._session is None:
+            raise RuntimeError(
+                "EpicollectProject needs a session (e.g. requests.Session) — "
+                "the engine stays dependency-free and never builds one itself"
+            )
+        return self._session
+
+    def _token_once(self, session: Any) -> str:
+        if self._token is None:
+            response = session.post(
+                TOKEN_URL,
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": self.credentials.client_id,
+                    "client_secret": self._require_secret(),
+                },
+                timeout=30,
+            )
+            if response.status_code == 200:
+                token = response.json().get("access_token")
+                if isinstance(token, str):
+                    self._token = token
+                    return self._token
+                raise RuntimeError("Failed to get token: no access_token in response")
+            raise RuntimeError(f"Failed to get token: {response.status_code} - {response.text}")
+        return self._token
+
+    def fetch_forms(self) -> list[dict[str, Any]]:
+        """Return the project's form definitions for caller-side ref mapping."""
+        session = self._live_session()
+        url = PROJECT_URL_TEMPLATE.format(slug=self.credentials.project_slug)
+        response = session.get(
+            url,
+            headers={"Authorization": f"Bearer {self._token_once(session)}"},
+            timeout=30,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"Failed to fetch project structure: {response.status_code}")
+        data = response.json().get("data", {}).get("project", {}).get("forms", [])
+        if not data:
+            raise RuntimeError("No forms found in Epicollect project definition.")
+        return [dict(form) for form in data]
+
+    def export_csv(self, entry: EpicollectExport, from_date: str, end_date: str) -> str:
+        """Export one entry's CSV over the closed date range."""
+        session = self._live_session()
+        headers = {"Authorization": f"Bearer {self._token_once(session)}"}
+        date_filter = (
+            f"&filter_by=created_at&filter_from={from_date}T00:00:00.000Z"
+            f"&filter_to={end_date}T23:59:59.000Z"
+        )
+        base = ENTRIES_URL_TEMPLATE.format(
+            slug=self.credentials.project_slug, date_filter=date_filter
+        )
+        param = "form_ref" if entry.ref_type == "form" else "branch_ref"
+        return _fetch_all_pages(f"{base}&{param}={entry.ref}", headers, session)
+
+    def pull_adapter(self, spec: EpicollectPullSpec) -> EpicollectPullAdapter:
+        """Mint a ``LiveSourceAdapter`` bound to one pull spec (shares token)."""
+        return EpicollectPullAdapter(self, spec)
+
+    def download(self, name: str, dest: Path) -> bool:
+        """Fetch one photo; True=bytes written, False=404/missing, else raise."""
+        session = self._live_session()
+        quoted = urllib.parse.quote(name, safe="")
+        url = MEDIA_URL_TEMPLATE.format(slug=self.credentials.project_slug, name=quoted)
+        response = session.get(
+            url,
+            headers={"Authorization": f"Bearer {self._token_once(session)}"},
+            timeout=(10, 60),
+        )
+        if response.status_code == 401 and self._token is not None:
+            self._token = None
+            response = session.get(
+                url,
+                headers={"Authorization": f"Bearer {self._token_once(session)}"},
+                timeout=(10, 60),
+            )
+        if response.status_code == 200:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(response.content)
+            return True
+        if response.status_code == 404:
+            return False
+        raise RuntimeError(f"media fetch failed for {name!r}: {response.status_code}")
+
+
+class EpicollectPullAdapter:
+    """Per-package dated-pull adapter: exports each spec entry into one zip."""
+
+    def __init__(self, project: EpicollectProject, spec: EpicollectPullSpec) -> None:
+        self._project = project
+        self._spec = spec
+
+    @property
+    def spec(self) -> EpicollectPullSpec:
+        """The declarative pull this adapter replays."""
+        return self._spec
+
+    def get_zip(self, dest_path: Path) -> Path:
+        """Export every spec entry over the spec range and pack the zip."""
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dest_path, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for entry in self._spec.entries:
+                csv_text = self._project.export_csv(
+                    entry, self._spec.from_date, self._spec.end_date
+                )
+                bundle.writestr(entry.filename, csv_text.encode("utf-8"))
+        return dest_path
+
+
+__all__ = [
+    "ENTRIES_URL_TEMPLATE",
+    "MEDIA_URL_TEMPLATE",
+    "PROJECT_URL_TEMPLATE",
+    "TOKEN_URL",
+    "EpicollectCredentials",
+    "EpicollectExport",
+    "EpicollectProject",
+    "EpicollectPullAdapter",
+    "EpicollectPullSpec",
+]
