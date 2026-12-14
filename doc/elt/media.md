@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS media_index (
     status          TEXT NOT NULL CHECK (status IN ('pending','present','placeholder','missing')),
     archive_name    TEXT,                   -- e.g. 'media-current.sqlite' / 'media-0001.sqlite'
     blob_hash       TEXT,                   -- SHA-256 hex (archive blob or placeholder ref)
-    last_attempt_at TEXT
+    last_attempt_at TEXT,
+    captured_at     TEXT                    -- ISO capture date from the registering table's media_date_field (NULL when unknown)
 );
 
 -- Inside each archive (media-current.sqlite, media-000N.sqlite; db_ids use dashes to
@@ -70,6 +71,9 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
   Transient failures (5xx, timeouts, connection errors — anything that raises) leave the
   prior status untouched, stamp `last_attempt_at`, and log `MEDIA_FETCH_RETRYABLE (WARN)`;
   `retry()` picks them up later. Nothing in backfill fails the run.
+  With `max_media_age_days` on the archive, index rows whose `captured_at`
+  is older than the grace are skipped *before* any fetch (`MEDIA_SKIPPED_STALE`),
+  counted in the receipt — out-of-season rebuilds never touch the network.
   SHA-256 new bytes against the registered placeholder set: placeholder hit writes a
   **flag-only** entry (no blob); real bytes go to the current archive + `blob_names` +
   index entry (`present`).

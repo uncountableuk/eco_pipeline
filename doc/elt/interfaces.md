@@ -188,7 +188,9 @@ class Pipeline:
                                github_token: str | None = None,
                                code_repo_path: str | Path | None = None,
                                release_adapter_factory: ReleaseAdapterFactory | None = None,
+                               max_media_age_days: int | None = None,
                                ) -> "MediaArchive": ...
+        # max_media_age_days: skip backfill fetches older than the grace (MEDIA_SKIPPED_STALE).
         # Shard handles mirror the tableset rule: explicit factory wins, else the
         # pipeline-wide factory, else the connect/local fallback (publish needs creds).
     def register_cloud_folder(self, provider: CloudProvider, local_dir: str | Path,
@@ -202,7 +204,9 @@ class Pipeline:
     def is_consumable(self) -> bool: ...     # all tablesets consumable
 
 class TableSet:
-    def register_table(self, name: str, schema: list[FieldSpec]) -> "Table": ...
+    def register_table(self, name: str, schema: list[FieldSpec], *, evolve: bool = False,
+                       media_date_field: str | None = None) -> "Table": ...
+        # media_date_field: row field captured as media_index.captured_at for this table's media.
     def register_view(self, name: str, sql: str) -> None: ...   # re-created around swaps
     def open_db(self) -> AbstractContextManager[Path]: ...  # read-only downstream access
     def write_connection(self) -> AbstractContextManager: ...  # managed-write escape hatch;

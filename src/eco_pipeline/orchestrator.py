@@ -202,15 +202,46 @@ def migrate_standard_table(
     return {"migrated": True, "added": added, "reason": "columns_added"}
 
 
-def _allocate_media(conn: sqlite3.Connection, name: str) -> int:
+def _allocate_media(conn: sqlite3.Connection, name: str, captured_at: str | None = None) -> int:
     row = conn.execute("SELECT media_id FROM media_index WHERE name = ?", (name,)).fetchone()
     if row is not None:
         return int(row[0])
-    cursor = conn.execute("INSERT INTO media_index (name, status) VALUES (?, 'pending')", (name,))
+    cursor = conn.execute(
+        "INSERT INTO media_index (name, status, captured_at) VALUES (?, 'pending', ?)",
+        (name, captured_at),
+    )
     media_id = cursor.lastrowid
     if media_id is None:
         raise RuntimeError("media_index INSERT produced no rowid")
     return media_id
+
+
+def _media_captured_at(value: Any) -> str | None:
+    """Normalise a row's media date field to an ISO date, or None when unknown.
+
+    Accepts dates, datetimes, and ISO strings (date or datetime); anything
+    else (including blanks) means unknown — the caller treats unknown as
+    fresh, never as skippable.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return date.fromisoformat(text).isoformat()
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(text).date().isoformat()
+        except ValueError:
+            return None
+    return None
 
 
 def _validate_value(
@@ -405,6 +436,7 @@ def run_table_transform(
     only_versions: Sequence[str] | None = None,
     only_pks: Sequence[str] | None = None,
     replace: bool = True,
+    media_date_field: str | None = None,
 ) -> BatchReport:
     """Full-table transform: map every version, validate, replace, receipt.
 
@@ -698,7 +730,15 @@ def run_table_transform(
                 # verbatim — normalise here so no consumer can mint a phantom
                 # '' row that 400s forever. (Nullable columns hold NULL; a
                 # non-nullable blank fails loudly at insert instead.)
-                row[field.name] = _allocate_media(conn, value) if value.strip() else None
+                if not value.strip():
+                    row[field.name] = None
+                    continue
+                captured = (
+                    _media_captured_at(row.get(media_date_field))
+                    if media_date_field is not None
+                    else None
+                )
+                row[field.name] = _allocate_media(conn, value, captured)
 
     if not replace:
         return _write_upsert(

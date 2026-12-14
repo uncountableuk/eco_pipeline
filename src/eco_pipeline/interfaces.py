@@ -473,7 +473,14 @@ class Pipeline:
 class TableSet:
     """One database, one lifecycle: tables, managed writes, publish."""
 
-    def register_table(self, name: str, schema: list[FieldSpec], *, evolve: bool = False) -> Table:
+    def register_table(
+        self,
+        name: str,
+        schema: list[FieldSpec],
+        *,
+        evolve: bool = False,
+        media_date_field: str | None = None,
+    ) -> Table:
         raise NotImplementedError(_STUB)
 
     def register_view(self, name: str, sql: str) -> None:

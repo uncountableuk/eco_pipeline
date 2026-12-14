@@ -49,7 +49,8 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
   it derives from (lineage + error attribution). Where a mapping legitimately drops it,
   errors cite the input ordinal instead. It is stripped before writing in all cases.
 - Media names resolve to pending `media_index` PKs (allocate-or-lookup by name, local DB op,
-  zero network; `None`/blank → `NULL`).
+  zero network; `None`/blank → `NULL`). The row's `media_date_field` (when the table
+  declares one) is captured as `media_index.captured_at` for age-based backfill gating.
 - **Validation then write:** columns, types, nullability, PK uniqueness (multiple
   `FieldSpec(pk=True)` → table-level `PRIMARY KEY`). **Full-table runs** do a table-scoped
   full replace (`DELETE` all rows + `INSERT` every version's rows in registration order —

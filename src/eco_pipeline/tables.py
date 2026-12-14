@@ -87,17 +87,27 @@ class TableSet(_TableSet):
         """Tableset name (registration handle)."""
         return self._name
 
-    def register_table(self, name: str, schema: list[FieldSpec], *, evolve: bool = False) -> Table:
+    def register_table(
+        self,
+        name: str,
+        schema: list[FieldSpec],
+        *,
+        evolve: bool = False,
+        media_date_field: str | None = None,
+    ) -> Table:
         """Register a standard table; duplicates and unsupported types fail.
 
         ``evolve=True`` opts into additive-only schema migration (Slice 2):
         a drifted spec swaps the table via ``<table>__new`` with a
         ``migration`` receipt instead of failing loudly.
+        ``media_date_field`` names the row field whose value becomes the
+        ``media_index.captured_at`` date for media allocated from this
+        table (e.g. a survey date); without it captures stay NULL.
         """
         if name in self._tables:
             raise ValueError(f"tableset {self._name!r} already has table {name!r}")
         orchestrator.check_spec_supported(name, schema)
-        table = Table(name, list(schema), self, evolve=evolve)
+        table = Table(name, list(schema), self, evolve=evolve, media_date_field=media_date_field)
         self._tables[name] = table
         return table
 
@@ -292,6 +302,7 @@ class TableSet(_TableSet):
                         conn,
                         table_id=table.name,
                         spec=table.spec,
+                        media_date_field=table.media_date_field,
                         plans=[
                             orchestrator._VersionPlan(
                                 version=src.version,
@@ -729,14 +740,25 @@ class Table(_Table):
     """Versioned sources, explicit order, free-form mapping (concrete)."""
 
     def __init__(
-        self, name: str, spec: list[FieldSpec], tableset: TableSet, evolve: bool = False
+        self,
+        name: str,
+        spec: list[FieldSpec],
+        tableset: TableSet,
+        evolve: bool = False,
+        media_date_field: str | None = None,
     ) -> None:
         self._name = name
         self._spec = spec
         self._tableset = tableset
         self._evolve = evolve
+        self._media_date_field = media_date_field
         self._sources: list[_BoundSource] = []
         self._order: list[_BoundSource] | None = None
+
+    @property
+    def media_date_field(self) -> str | None:
+        """Row field captured as ``media_index.captured_at`` (or None)."""
+        return self._media_date_field
 
     @property
     def name(self) -> str:

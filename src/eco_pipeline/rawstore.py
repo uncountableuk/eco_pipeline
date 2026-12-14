@@ -88,6 +88,24 @@ def _section_sql(text: str, name: str) -> str:
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Apply the canonical main-database DDL (``schema.sql``) idempotently."""
     ensure_schema_sql(conn, _section_sql(SCHEMA_PATH.read_text(encoding="utf-8"), "main"))
+    _migrate_media_index(conn)
+
+
+def _migrate_media_index(conn: sqlite3.Connection) -> None:
+    """Additive migration: ``captured_at`` on pre-existing ``media_index`` tables.
+
+    Fresh databases get the column from the DDL; staged databases created
+    before it keep working, with ``captured_at`` NULL (treated as fresh)
+    until rows are re-allocated.
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_index'"
+    ).fetchone()
+    if not exists:
+        return
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(media_index)").fetchall()}
+    if "captured_at" not in cols:
+        conn.execute("ALTER TABLE media_index ADD COLUMN captured_at TEXT")
 
 
 def ensure_schema_sql(conn: sqlite3.Connection, sql: str) -> None:

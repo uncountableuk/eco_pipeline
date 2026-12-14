@@ -1376,3 +1376,81 @@ def test_media_ref_blank_names_stay_null_on_frozen(tmp_path):
             assert index == [("plot.jpg", "pending")]
         finally:
             conn.close()
+
+
+def test_media_captured_at_comes_from_declared_date_field(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "shots",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("taken", "date"),
+            FieldSpec("photo", "media_ref"),
+        ],
+        media_date_field="taken",
+    )
+    src = table.register_data_source(
+        version="v1",
+        source=DictSource(
+            [
+                {"id": "A", "taken": "2026-05-18", "photo": "a.jpg", "__source_pk__": "A"},
+                {"id": "B", "taken": "", "photo": "b.jpg", "__source_pk__": "B"},
+            ]
+        ),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: [
+            {k: v for k, v in r.items() if k != "__source_pk__"}
+            | {"__source_pk__": r["__source_pk__"]}
+            for r in rows
+        ],
+        frozen=True,
+    )
+    table.data_source_load_order(src)
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            got = dict(conn.execute("SELECT name, captured_at FROM media_index").fetchall())
+        finally:
+            conn.close()
+    assert got.get("a.jpg") == "2026-05-18"
+    assert got.get("b.jpg") is None
+
+
+def test_media_without_date_field_leaves_captured_null(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(
+        tableset,
+        spec=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("photo", "media_ref"),
+        ],
+        rows=[{"id": "A", "photo": "a.jpg", "__source_pk__": "A"}],
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            got = dict(conn.execute("SELECT name, captured_at FROM media_index").fetchall())
+        finally:
+            conn.close()
+    assert got == {"a.jpg": None}
+
+
+def test_media_index_gains_captured_at_on_old_databases(tmp_path):
+    from eco_pipeline.rawstore import ensure_schema
+
+    path = tmp_path / "old.sqlite"
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE media_index (media_id INTEGER PRIMARY KEY, name TEXT UNIQUE)")
+        conn.execute("INSERT INTO media_index (name) VALUES ('kept.jpg')")
+        conn.commit()
+        ensure_schema(conn)
+        cols = {r[1] for r in conn.execute('PRAGMA table_info("media_index")').fetchall()}
+        assert "captured_at" in cols
+        assert conn.execute("SELECT captured_at FROM media_index").fetchall() == [(None,)]
+    finally:
+        conn.close()

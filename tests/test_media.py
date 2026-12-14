@@ -57,7 +57,10 @@ def _pipe(tmp_path, adapter, placeholders, **kwargs):
         placeholders_dir=placeholders,
         default_placeholder="image_not_uploaded.jpg",
         max_archive_bytes=kwargs.pop("max_archive_bytes", 1_000_000_000),
+        max_media_age_days=kwargs.pop("max_media_age_days", None),
     )
+    if kwargs:
+        raise AssertionError(f"unexpected _pipe kwargs: {sorted(kwargs)}")
     tableset = pipe.register_tableset("ts", db_id="ts-db", media_archive=archive)
     return pipe, tableset, archive
 
@@ -319,3 +322,114 @@ def test_rebuild_probing_never_creates_shards(tmp_path):
     assert written == ["survey-media-0001.sqlite"], written
     shard_calls = [c for c in factory.calls if c.startswith("survey-media-")]
     assert shard_calls and set(shard_calls) == {"survey-media-0001"}, shard_calls
+
+
+def _dated_photo_table(tableset, rows):
+    table = tableset.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("taken", "date"),
+            FieldSpec("photo", "media_ref"),
+        ],
+        media_date_field="taken",
+    )
+
+    def _map(rows):
+        return [
+            {
+                "id": r["id"],
+                "taken": r["taken"],
+                "photo": r["photo"],
+                "__source_pk__": r["__source_pk__"],
+            }
+            for r in rows
+        ]
+
+    src = table.register_data_source(
+        version="v1",
+        source=DictSource(rows),
+        pk_rule=lambda r: r["id"],
+        map_fn=_map,
+        frozen=True,
+    )
+    table.data_source_load_order(src)
+    return table
+
+
+def test_backfill_skips_stale_captures_without_downloading(tmp_path):
+    adapter = _StubMedia(blobs={"fresh.jpg": b"fresh-bytes"})
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path), max_media_age_days=21)
+    _dated_photo_table(
+        tableset,
+        [
+            # ManualClock is fixed at 2026-01-01: June 2025 is stale, Dec 2025 fresh.
+            {"id": "O", "taken": "2025-06-01", "photo": "old.jpg"},
+            {"id": "F", "taken": "2025-12-20", "photo": "fresh.jpg"},
+            {"id": "U", "taken": "", "photo": "unknown.jpg"},
+        ],
+    )
+    tableset.load_all()
+    report = tableset.media.backfill()
+    assert report.kind == "media"
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT name, status, captured_at FROM media_index").fetchall()
+            got = {r[0]: r[1:] for r in rows}
+            detail = conn.execute(
+                "SELECT detail_json FROM batches ORDER BY batch_id DESC LIMIT 1"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    import json
+
+    assert got["old.jpg"][0] == "pending"  # skipped: never attempted, never fetched
+    assert got["old.jpg"][1] == "2025-06-01"
+    assert got["fresh.jpg"][0] == "present"  # within grace: fetched normally
+    assert got["unknown.jpg"][0] == "missing"  # no date: fail-open, adapter 404s
+    assert adapter.downloads == ["fresh.jpg", "unknown.jpg"]
+    assert json.loads(detail)["skipped_stale"] == 1
+
+
+def test_backfill_without_gate_fetches_everything(tmp_path):
+    adapter = _StubMedia(blobs={"old.jpg": b"old-bytes"})
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path))
+    _dated_photo_table(
+        tableset,
+        [{"id": "O", "taken": "2020-01-01", "photo": "old.jpg"}],
+    )
+    tableset.load_all()
+    tableset.media.backfill()
+    assert "old.jpg" in adapter.downloads
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            status = conn.execute(
+                "SELECT status FROM media_index WHERE name = 'old.jpg'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    assert status == "present"
+
+
+def test_backfill_stale_gate_applies_to_explicit_names(tmp_path):
+    adapter = _StubMedia()
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path), max_media_age_days=21)
+    _dated_photo_table(
+        tableset,
+        [{"id": "O", "taken": "2025-06-01", "photo": "old.jpg"}],
+    )
+    tableset.load_all()
+    report = tableset.media.backfill(names=["old.jpg"])
+    assert adapter.downloads == []
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            status = conn.execute(
+                "SELECT status FROM media_index WHERE name = 'old.jpg'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    assert status == "pending"
+    assert report.kind == "media"

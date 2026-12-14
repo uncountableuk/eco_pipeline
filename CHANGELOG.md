@@ -33,6 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   explicit `EpicollectPullSpec` (entries + date range, zero consumer
   rules in eco); stdlib-only (session duck-typed/injected, never
   imported); offline-safe construction, loud first fetch.
+- `media_index.captured_at` (ISO capture date from each table's declared
+  `media_date_field`, NULL when unknown) + archive-level
+  `max_media_age_days` backfill gate (`MEDIA_SKIPPED_STALE`, counted in the
+  receipt): out-of-season rebuilds never touch the network for stale photos.
 
 ### Fixed
 

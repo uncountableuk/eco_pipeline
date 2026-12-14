@@ -110,7 +110,11 @@ CREATE TABLE IF NOT EXISTS media_index (
     status          TEXT NOT NULL CHECK (status IN ('pending','present','placeholder','missing')),
     archive_name    TEXT,
     blob_hash       TEXT,
-    last_attempt_at TEXT
+    last_attempt_at TEXT,
+    -- captured_at is fully derived (re-allocated from survey rows on replay):
+    -- media schema changes deliberately have NO migration; wipe the tableset
+    -- DB and replay (see runbook rollback) instead of ALTER machinery.
+    captured_at     TEXT
 );
 
 -- -- section: archive --
