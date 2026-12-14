@@ -226,6 +226,8 @@ class Pipeline(_Pipeline):
             raise ValueError(
                 f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
             )
+        if placeholders_dir is not None and not Path(placeholders_dir).is_absolute():
+            placeholders_dir = self._data_root / placeholders_dir
         archive = _media.MediaArchive(
             archive_id,
             publish_to_github=publish_to_github,
@@ -233,6 +235,7 @@ class Pipeline(_Pipeline):
             placeholders_dir=placeholders_dir,
             default_placeholder=default_placeholder,
             max_archive_bytes=max_archive_bytes,
+            release_adapter_factory=self._factory,
         )
         self._archives[archive_id] = archive
         return archive

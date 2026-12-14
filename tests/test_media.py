@@ -1,0 +1,201 @@
+"""Media backfill/serve/retry (Slice 3): shards, re-attach, placeholders, receipts."""
+
+import sqlite3
+
+import pytest
+
+from eco_pipeline.interfaces import FieldSpec
+from eco_pipeline.pipeline import Pipeline
+from tests.fakes import (
+    DictSource,
+    FakeReleaseAdapterFactory,
+    FakeSyncRunner,
+    ManualClock,
+)
+
+
+class _StubMedia:
+    """Source adapter double: canned bytes, 404s, transients; counts downloads."""
+
+    def __init__(self, blobs=None, missing=(), raising=(), flaky=()):
+        self.blobs = dict(blobs or {})
+        self.missing = set(missing)
+        self.raising = set(raising)
+        self.flaky = dict(flaky)
+        self.downloads = []
+
+    def download(self, name, dest):
+        from pathlib import Path
+
+        self.downloads.append(name)
+        if name in self.flaky and self.flaky[name] > 0:
+            self.flaky[name] -= 1
+            raise ConnectionError("transient")
+        if name in self.raising:
+            raise ConnectionError("transient")
+        if name in self.blobs:
+            Path(dest).write_bytes(self.blobs[name])
+            return True
+        return False
+
+
+def _pipe(tmp_path, adapter, placeholders, **kwargs):
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    clock = ManualClock()
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="media",
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=clock,
+    )
+    archive = pipe.register_media_archive(
+        "survey-media",
+        source_adapter=adapter,
+        placeholders_dir=placeholders,
+        default_placeholder="image_not_uploaded.jpg",
+        max_archive_bytes=kwargs.pop("max_archive_bytes", 1_000_000_000),
+    )
+    tableset = pipe.register_tableset("ts", db_id="ts-db", media_archive=archive)
+    return pipe, tableset, archive
+
+
+def _photo_table(tableset, rows):
+    table = tableset.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("photo", "media_ref"),
+        ],
+    )
+
+    def _map(rows):
+        return [
+            {"id": r["id"], "photo": r["photo"], "__source_pk__": r["__source_pk__"]} for r in rows
+        ]
+
+    src = table.register_data_source(
+        version="v1", source=DictSource(rows), pk_rule=lambda r: r["id"], map_fn=_map, frozen=False
+    )
+    table.data_source_load_order(src)
+    return table
+
+
+def _placeholders(tmp_path):
+    d = tmp_path / "placeholders"
+    d.mkdir()
+    (d / "image_not_uploaded.jpg").write_bytes(b"default-bytes")
+    (d / "known.jpg").write_bytes(b"known-placeholder")
+    return d
+
+
+def _backfill_all(tableset, rows):
+    _photo_table(tableset, rows)
+    tableset.load_all()
+    return tableset.media.backfill()
+
+
+def test_backfill_downloads_serves_and_triages(tmp_path):
+    adapter = _StubMedia(
+        blobs={"a.jpg": b"a-bytes", "p.jpg": b"known-placeholder"},
+        missing={"m.jpg"},
+        raising={"t.jpg"},
+    )
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path))
+    report = _backfill_all(
+        tableset,
+        [
+            {"id": "A", "photo": "a.jpg"},
+            {"id": "P", "photo": "p.jpg"},
+            {"id": "M", "photo": "m.jpg"},
+            {"id": "T", "photo": "t.jpg"},
+        ],
+    )
+    assert report.kind == "media" and report.tables_affected == []
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            got = {r[0]: r[1] for r in conn.execute("SELECT name, status FROM media_index")}
+            assert got == {
+                "a.jpg": "present",
+                "p.jpg": "placeholder",
+                "m.jpg": "missing",
+                "t.jpg": "pending",
+            }
+        finally:
+            conn.close()
+    assert tableset.media.serve("a.jpg").data == b"a-bytes"
+    assert tableset.media.serve("a.jpg").is_placeholder is False
+    assert tableset.media.serve("p.jpg").data == b"known-placeholder"
+    assert tableset.media.serve("p.jpg").is_placeholder is True
+    assert tableset.media.serve("m.jpg").data == b"default-bytes"
+    assert tableset.media.serve("m.jpg").is_placeholder is True
+    with pytest.raises(KeyError, match="unknown media ref"):
+        tableset.media.serve("nope.jpg")
+    codes = [
+        line["code"]
+        for line in (
+            __import__("json").loads(line)
+            for line in tableset._log.path.read_text(encoding="utf-8").splitlines()
+        )
+    ]
+    assert "MEDIA_MISSING" in codes
+    assert "MEDIA_FETCH_RETRYABLE" in codes
+    assert "MEDIA_PLACEHOLDER_SUBSTITUTED" in codes
+
+
+def test_retry_picks_up_missing_and_placeholder(tmp_path):
+    adapter = _StubMedia(blobs={}, missing={"m.jpg"})
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path))
+    _backfill_all(tableset, [{"id": "M", "photo": "m.jpg"}])
+    adapter.blobs["m.jpg"] = b"late-bytes"
+    report = tableset.media.retry()
+    assert report.batch_id is not None
+    assert tableset.media.serve("m.jpg").data == b"late-bytes"
+
+
+def test_reattach_avoids_redownload(tmp_path):
+    adapter = _StubMedia(blobs={"a.jpg": b"a-bytes"})
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path))
+    _backfill_all(tableset, [{"id": "A", "photo": "a.jpg"}])
+    assert adapter.downloads == ["a.jpg"]
+    with tableset._handle.write_path() as db_path:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "UPDATE media_index SET status = 'pending', archive_name = NULL,"
+                " blob_hash = NULL WHERE name = 'a.jpg'"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    tableset.media.backfill()
+    assert adapter.downloads == ["a.jpg"]  # re-attached from the shard, not fetched
+    assert tableset.media.serve("a.jpg").data == b"a-bytes"
+
+
+def test_rolling_shards_past_max_bytes(tmp_path):
+    adapter = _StubMedia(blobs={"a.jpg": b"a" * 40, "b.jpg": b"b" * 40})
+    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path), max_archive_bytes=10)
+    _backfill_all(tableset, [{"id": "A", "photo": "a.jpg"}, {"id": "B", "photo": "b.jpg"}])
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            archives = {r[0] for r in conn.execute("SELECT DISTINCT archive_name FROM media_index")}
+            assert len(archives) == 2  # one blob per shard past the tiny budget
+            assert tableset.media.serve("a.jpg").data == b"a" * 40
+            assert tableset.media.serve("b.jpg").data == b"b" * 40
+        finally:
+            conn.close()
+
+
+def test_backfill_needs_adapter_and_known_names(tmp_path):
+    _, tableset, _ = _pipe(tmp_path, None, _placeholders(tmp_path))
+    _photo_table(tableset, [{"id": "A", "photo": "a.jpg"}])
+    tableset.load_all()
+    with pytest.raises(RuntimeError, match="no source_adapter"):
+        tableset.media.backfill()
+    adapter = _StubMedia(blobs={"a.jpg": b"a-bytes"})
+    tableset._media_archive.source_adapter = adapter  # type: ignore[union-attr]
+    with pytest.raises(ValueError, match="unknown media names"):
+        tableset.media.backfill(names=["ghost.jpg"])

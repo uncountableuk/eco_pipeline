@@ -571,6 +571,11 @@ class MediaService:
     def retry(self, names: Sequence[str] | None = None) -> BatchReport:
         raise NotImplementedError(_STUB)
 
+    def backfill(
+        self, names: Sequence[str] | None = None, only_statuses: tuple[str, ...] = ("pending",)
+    ) -> BatchReport:
+        raise NotImplementedError(_STUB)
+
 
 class CloudFolder:
     """Registered folder handle: sync per sync_type."""

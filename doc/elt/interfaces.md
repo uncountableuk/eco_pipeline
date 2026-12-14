@@ -186,7 +186,7 @@ class TableSet:
     def unfreeze(self, version: str, *, reason: str) -> None: ...   # all tables bound to it
     def delete_today_package(self, version: str) -> bool: ...
     @property
-    def media(self) -> "MediaService": ...   # serve(ref) / retry(...) against this DB's index
+    def media(self) -> "MediaService": ...   # serve(ref) / retry(...) / backfill(...) against this DB's index
 
 class Table:
     def register_data_source(self, *, version: str, source: FileSource,
