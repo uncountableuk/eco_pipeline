@@ -23,7 +23,7 @@ from typing import Any, NoReturn
 from eco_pipeline.interfaces import BatchReport, FieldSpec
 from eco_pipeline.runlog import RunLog
 
-SUPPORTED_TYPES = ("int", "float", "str", "bool", "date", "datetime", "media_ref")
+SUPPORTED_TYPES = ("int", "float", "str", "bool", "date", "datetime", "media_ref", "json")
 
 _TYPE_SQL = {
     "int": "INTEGER",
@@ -33,6 +33,7 @@ _TYPE_SQL = {
     "date": "TEXT",
     "datetime": "TEXT",
     "media_ref": "INTEGER",
+    "json": "TEXT",
 }
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -43,7 +44,7 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
-    """Fail loudly on not-yet-implemented types (``json``/``fk``)."""
+    """Fail loudly on not-yet-implemented types (``json`` landed in Slice 2)."""
     if not spec:
         raise ValueError(f"table {table_id!r} registered an empty schema")
     if not _IDENTIFIER_RE.match(table_id):
@@ -67,14 +68,32 @@ def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
         if field.type not in SUPPORTED_TYPES:
             raise ValueError(
                 f"table {table_id!r} field {field.name!r} uses type {field.type!r}:"
-                " not implemented yet (json/fk land in Slice 2)"
+                " not implemented yet"
             )
         if field.fk is not None:
-            raise ValueError(f"table {table_id!r} field {field.name!r} declares fk: Slice 2")
+            if field.type == "json":
+                raise ValueError(
+                    f"table {table_id!r} field {field.name!r}: json columns cannot"
+                    " declare fk (foreign keys reference scalar PKs)"
+                )
+            for part in field.fk:
+                if not isinstance(part, str) or not _IDENTIFIER_RE.match(part):
+                    raise ValueError(
+                        f"table {table_id!r} field {field.name!r} declares fk"
+                        f" {field.fk!r}: table and column must match"
+                        " [A-Za-z_][A-Za-z0-9_]*"
+                    )
 
 
 def ddl_for_table(table_id: str, spec: Sequence[FieldSpec]) -> str:
-    """Standard-table DDL: column types, nullability, PK, media FKs."""
+    """Standard-table DDL: column types, nullability, PK, media FKs.
+
+    Logical ``fk`` declarations stay out of the DDL (no SQLite ``REFERENCES``
+    enforcement): orphan rows must survive to the transform, where
+    ``on_orphan`` (fail/quarantine/drop) dispositions them explicitly.
+    A hard database FK would raise ``IntegrityError`` before the policy
+    could run.
+    """
     columns: list[str] = []
     for field in spec:
         parts = [f'"{field.name}"', _TYPE_SQL[field.type]]
@@ -82,8 +101,6 @@ def ddl_for_table(table_id: str, spec: Sequence[FieldSpec]) -> str:
             parts.append("NOT NULL")
         if field.type == "media_ref":
             parts.append('REFERENCES "media_index" ("media_id")')
-        elif field.fk is not None:  # pragma: no cover - rejected by check_spec_supported
-            parts.append(f'REFERENCES "{field.fk[0]}" ("{field.fk[1]}")')
         columns.append(" ".join(parts))
     pks = [f'"{field.name}"' for field in spec if field.pk]
     if pks:
@@ -208,6 +225,22 @@ def _validate_value(
         if not isinstance(value, str):
             raise ValueError(f"{where}: field {field.name!r} wants a filename, got {value!r}")
         return value
+    if kind == "json":
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                raise ValueError(
+                    f"{where}: field {field.name!r} wants JSON text, got unparsable string"
+                ) from None
+        # JSON-native values ride as canonical text (bool passes via int —
+        # unlike the int/float field guards, which reject bool to catch
+        # unconverted flags, JSON has native true/false).
+        if not isinstance(value, (dict, list, tuple, str, int, float)):
+            raise ValueError(f"{where}: field {field.name!r} wants JSON, got {value!r}")
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+        )
     raise ValueError(f"{where}: unsupported field type {kind!r}")
 
 
@@ -286,6 +319,7 @@ class _VersionPlan:
     map_fn: Callable[..., list[dict[str, Any]]]
     on_error: str
     merge_policy: str
+    on_orphan: str = "fail"
 
 
 def run_table_transform(
@@ -309,9 +343,26 @@ def run_table_transform(
     ``latest_version_wins`` sources skip ``source_pk``s superseded by a
     later version; ``append_only`` stages every row (history preserved) and
     duplicate target PKs fail loudly — the mapping is expected to aggregate.
+    Parent links declared via ``FieldSpec.fk`` are enforced per plan
+    ``on_orphan``: ``fail`` (default) fails the run, ``quarantine`` trips
+    the trap path, ``drop`` skips with an ``ORPHAN_ROW_DROPPED`` summary.
+    NULL FK values carry no parent link and always pass.
     """
     ensure_standard_table(conn, table_id, spec)
     field_by_name = {field.name: field for field in spec}
+    fk_checks: list[tuple[str, str, str]] = [
+        (field.name, field.fk[0], field.fk[1]) for field in spec if field.fk is not None
+    ]
+    for _child, parent_table, _parent_col in fk_checks:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (parent_table,),
+        ).fetchone()
+        if exists is None:
+            raise ValueError(
+                f"table {table_id!r} declares fk to unknown parent table"
+                f" {parent_table!r}: register the parent table first"
+            )
 
     def _emit(code: str, level: str, message: str, data: dict | None = None) -> None:
         writer = {"INFO": log.info, "WARN": log.warn, "ERROR": log.error}[level]
@@ -319,6 +370,7 @@ def run_table_transform(
 
     proposed: list[dict] = []
     quarantined = 0
+    dropped_orphans = 0
     pk_fields = [field.name for field in spec if field.pk]
     seen_target_pks: set[tuple] = set()
     staged_by_version: dict[str, list[tuple[str, str]]] = {}
@@ -333,6 +385,7 @@ def run_table_transform(
         ]
     for plan_index, plan in enumerate(plans):
         version, map_fn, on_error = plan.version, plan.map_fn, plan.on_error
+        on_orphan = plan.on_orphan
         staged = staged_by_version[version]
         # A row is superseded when a LATER version claims it under
         # latest_version_wins (that claim is authoritative regardless of
@@ -449,19 +502,48 @@ def run_table_transform(
                         ordinal=index,
                         label=label,
                     )
-                if pk_fields:
-                    target_key = tuple(row[name] for name in pk_fields)
-                    if target_key in seen_target_pks:
-                        raise ValueError(
-                            f"table {table_id!r} version {version!r} {label}:"
-                            f" duplicate target primary key {target_key!r}"
-                        )
-                    seen_target_pks.add(target_key)
             except ValueError as exc:
                 if on_error == "quarantine":
                     _trap(index, spk, str(exc), out)
                     continue
                 _fail(log, "TRANSFORM_VALIDATION_FAILED", str(exc))
+            orphan_message: str | None = None
+            for child_field, parent_table, parent_col in fk_checks:
+                parent_value = row[child_field]
+                if parent_value is None:
+                    continue
+                found = conn.execute(
+                    f'SELECT 1 FROM "{parent_table}" WHERE "{parent_col}" = ?'  # noqa: S608 - allowlisted
+                    " LIMIT 1",
+                    (parent_value,),
+                ).fetchone()
+                if found is None:
+                    orphan_message = (
+                        f"table {table_id!r} version {version!r} {label}: orphan"
+                        f" {child_field}={parent_value!r} (no"
+                        f" {parent_table}.{parent_col} row)"
+                    )
+                    break
+            if orphan_message is not None:
+                if on_orphan == "quarantine":
+                    _trap(index, spk, orphan_message, out)
+                    continue
+                if on_orphan == "drop":
+                    dropped_orphans += 1
+                    continue
+                _fail(log, "TRANSFORM_VALIDATION_FAILED", orphan_message)
+            if pk_fields:
+                target_key = tuple(row[name] for name in pk_fields)
+                if target_key in seen_target_pks:
+                    message = (
+                        f"table {table_id!r} version {version!r} {label}:"
+                        f" duplicate target primary key {target_key!r}"
+                    )
+                    if on_error == "quarantine":
+                        _trap(index, spk, message, out)
+                        continue
+                    _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
+                seen_target_pks.add(target_key)
             proposed.append(row)
 
     if quarantined:
@@ -469,6 +551,12 @@ def run_table_transform(
             "QUARANTINE_ROW",
             f"{quarantined} transform rows quarantined",
             {"table": table_id, "quarantined": quarantined, "batch_id": ingest_batch_id},
+        )
+    if dropped_orphans:
+        log.info(
+            "ORPHAN_ROW_DROPPED",
+            f"{dropped_orphans} orphan rows dropped",
+            {"table": table_id, "dropped": dropped_orphans},
         )
 
     for row in proposed:

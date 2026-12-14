@@ -234,13 +234,13 @@ def test_view_recreated_around_builds(tmp_path):
             conn.close()
 
 
-def test_not_yet_implemented_schema_types_rejected(tmp_path):
+def test_slice2_types_now_supported(tmp_path):
     pipe, _, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")
-    with pytest.raises(ValueError, match="not implemented yet"):
-        tableset.register_table("j", schema=[FieldSpec("doc", "json")])
-    with pytest.raises(ValueError, match="Slice 2"):
-        tableset.register_table("f", schema=[FieldSpec("ref", "str", fk=("items", "id"))])
+    tableset.register_table("j", schema=[FieldSpec("doc", "json")])
+    tableset.register_table("f", schema=[FieldSpec("ref", "str", fk=("j", "doc"))])
+    with pytest.raises(ValueError, match=r"json columns cannot.*fk"):
+        tableset.register_table("bad", schema=[FieldSpec("x", "json", fk=("j", "doc"))])
     with pytest.raises(ValueError, match="empty schema"):
         tableset.register_table("e", schema=[])
 
@@ -806,3 +806,168 @@ def test_rolled_back_write_keeps_consumability(tmp_path):
         conn.execute("CREATE TABLE rogue (id TEXT)")
         raise RuntimeError("boom")
     assert tableset.is_consumable() is True  # rollback changed nothing on disk
+
+
+def _parent_child_tables(tableset, on_orphan="fail", **kwargs):
+    parent = tableset.register_table(
+        "parents", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+    child = tableset.register_table(
+        "children",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("parent_id", "str", fk=("parents", "id")),
+        ],
+    )
+
+    def _id(rows):
+        return [
+            {k: v for k, v in r.items() if k != "__source_pk__"}
+            | {"__source_pk__": r["__source_pk__"]}
+            for r in rows
+        ]
+
+    p = parent.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "P1"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: _id(rows),
+        frozen=False,
+    )
+    c = child.register_data_source(
+        version="v1",
+        source=DictSource(kwargs.get("child_rows", [{"id": "C1", "parent_id": "P1"}])),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: _id(rows),
+        on_orphan=on_orphan,
+        frozen=False,
+    )
+    parent.data_source_load_order(p)
+    child.data_source_load_order(c)
+    return parent, child
+
+
+def test_fk_registers_and_orders_parent_first(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    parent, child = _parent_child_tables(tableset)
+    assert tableset._order_for_fk([child, parent]) == [parent, child]
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM children").fetchall() == [("C1",)]
+        finally:
+            conn.close()
+
+
+def test_orphan_fail_is_default_and_loud(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _parent_child_tables(tableset, child_rows=[{"id": "C9", "parent_id": "GHOST"}])
+    with pytest.raises(RunLogError, match="orphan"):
+        tableset.load_all()
+
+
+def test_orphan_quarantine_keeps_valid_rows(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _parent_child_tables(
+        tableset,
+        on_orphan="quarantine",
+        child_rows=[
+            {"id": "C1", "parent_id": "P1"},
+            {"id": "C9", "parent_id": "GHOST"},
+        ],
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM children").fetchall() == [("C1",)]
+            (row,) = conn.execute("SELECT source_pk, error_detail FROM raw_quarantine").fetchall()
+            assert row[0] == "C9" and "orphan" in row[1]
+        finally:
+            conn.close()
+
+
+def test_orphan_drop_skips_with_summary(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _parent_child_tables(
+        tableset,
+        on_orphan="drop",
+        child_rows=[
+            {"id": "C1", "parent_id": "P1"},
+            {"id": "C9", "parent_id": "GHOST"},
+        ],
+    )
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM children").fetchall() == [("C1",)]
+        finally:
+            conn.close()
+    codes = [
+        line["code"]
+        for line in (
+            __import__("json").loads(line)
+            for line in pipe.log.path.read_text(encoding="utf-8").splitlines()
+        )
+    ]
+    assert "ORPHAN_ROW_DROPPED" in codes
+
+
+def test_orphan_null_fk_passes_and_cycle_fails(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    a = tableset.register_table(
+        "a",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("b_id", "str", nullable=True, fk=("b", "id")),
+        ],
+    )
+    b = tableset.register_table(
+        "b",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("a_id", "str", nullable=True, fk=("a", "id")),
+        ],
+    )
+    with pytest.raises(ValueError, match="circular fk"):
+        tableset._order_for_fk([a, b])
+
+
+def test_orphan_unknown_parent_table_fails_fast(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(
+        tableset,
+        name="children",
+        spec=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("parent_id", "str", fk=("missing", "id")),
+        ],
+        rows=[{"id": "C1", "parent_id": "P1"}],
+    )
+    with pytest.raises(ValueError, match="unknown parent table"):
+        tableset.load_all()
+
+
+def test_json_type_validates_and_canonicalises(tmp_path):
+    from eco_pipeline.orchestrator import _validate_value, check_spec_supported
+
+    field = FieldSpec("meta", "json")
+    where = dict(table_id="t", version="v", ordinal=0, label="o")
+    assert _validate_value(field, {"b": 1, "a": [1, 2]}, **where) == '{"a":[1,2],"b":1}'
+    assert _validate_value(field, '{"x": 1}', **where) == '{"x":1}'
+    assert _validate_value(field, 3, **where) == "3"
+    assert _validate_value(field, None, **where) is None
+    with pytest.raises(ValueError, match="wants JSON"):
+        _validate_value(field, b"bytes", **where)
+    with pytest.raises(ValueError, match="unparsable"):
+        _validate_value(field, "{nope", **where)
+    with pytest.raises(ValueError, match="json columns cannot"):
+        check_spec_supported("t", [FieldSpec("j", "json", fk=("p", "id"))])

@@ -40,6 +40,7 @@ ENGINE_CODES: dict[str, str] = {
     "SCHEMA_MIGRATION": "WARN",
     "RUN_FAILED": "ERROR",
     "QUARANTINE_ROW": "WARN",
+    "ORPHAN_ROW_DROPPED": "INFO",
 }
 
 

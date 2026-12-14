@@ -31,6 +31,7 @@ SyncDirection = Literal["push", "pull"]
 SyncType = Literal["twoway", "push", "pull"]
 MergePolicy = Literal["first_version_wins", "latest_version_wins", "append_only"]
 OnError = Literal["fail", "quarantine"]
+OnOrphan = Literal["fail", "quarantine", "drop"]
 
 
 @dataclass(frozen=True)
@@ -508,6 +509,7 @@ class Table:
         map_fn: Callable,
         merge_policy: MergePolicy = "first_version_wins",
         on_error: OnError = "fail",
+        on_orphan: OnOrphan = "fail",
         hash_exclude: Sequence[str] = (),
         decoder: Callable | None = None,
         frozen: bool,
@@ -592,6 +594,7 @@ __all__ = [
     "MediaStatus",
     "MergePolicy",
     "OnError",
+    "OnOrphan",
     "Pipeline",
     "ReleaseAdapter",
     "ReleaseAdapterFactory",

@@ -28,6 +28,7 @@ from eco_pipeline.interfaces import (
     MediaService as _MediaService,
     MergePolicy,
     OnError,
+    OnOrphan,
     ReleaseAdapter,
     Table as _Table,
     TableSet as _TableSet,
@@ -37,6 +38,7 @@ from eco_pipeline.runlog import RunLog
 
 _VALID_MERGE = ("first_version_wins", "latest_version_wins", "append_only")
 _VALID_ON_ERROR = ("fail", "quarantine")
+_VALID_ON_ORPHAN = ("fail", "quarantine", "drop")
 
 
 @dataclass
@@ -48,6 +50,7 @@ class _BoundSource:
     member: str = ""
     merge_policy: MergePolicy = "first_version_wins"
     on_error: OnError = "fail"
+    on_orphan: OnOrphan = "fail"
     hash_exclude: Sequence[str] = field(default_factory=tuple)
     decoder: Callable | None = None
     frozen: bool = False
@@ -230,7 +233,8 @@ class TableSet(_TableSet):
                 ensure_schema(conn)
                 self._check_registration(conn, tables)
                 store = RawStore(conn, clock=self._clock, log=self._log)
-                for table in tables:
+                ordered = self._order_for_fk(tables)
+                for table in ordered:
                     for bound in table.ordered_sources():
                         bound.source.bind_log(self._log)
                         if self._clock is not None:
@@ -238,7 +242,7 @@ class TableSet(_TableSet):
                             # clock (e.g. ZippedCSV(clock=...)) survives
                             # clock-less runs.
                             bound.source.bind_clock(self._clock)
-                for table in tables:
+                for table in ordered:
                     rawloads = [
                         RawLoad(
                             table=table.name,
@@ -267,6 +271,7 @@ class TableSet(_TableSet):
                                 map_fn=src.map_fn,
                                 on_error=src.on_error,
                                 merge_policy=src.merge_policy,
+                                on_orphan=src.on_orphan,
                             )
                             for src in table.ordered_sources()
                         ],
@@ -284,6 +289,37 @@ class TableSet(_TableSet):
                 raise
             finally:
                 conn.close()
+
+    def _order_for_fk(self, tables: list[Table]) -> list[Table]:
+        """Parent-first table order (stable Kahn sort over fk deps).
+
+        A child transform reads its parents' standard tables in the same
+        transaction, so parents must build first. Deps on tables outside
+        this run resolve against their existing standard tables. Cycles
+        fail loudly — circular parentage can never stage.
+        """
+        names = {table.name for table in tables}
+        deps: dict[str, set[str]] = {
+            table.name: {
+                field.fk[0] for field in table.spec if field.fk is not None and field.fk[0] in names
+            }
+            for table in tables
+        }
+        ordered: list[Table] = []
+        emitted: set[str] = set()
+        pending = list(tables)
+        while pending:
+            progressed = False
+            for table in list(pending):
+                if deps[table.name] <= emitted:
+                    ordered.append(table)
+                    emitted.add(table.name)
+                    pending.remove(table)
+                    progressed = True
+            if not progressed:
+                cycle = sorted(table.name for table in pending)
+                raise ValueError(f"circular fk dependency between tables: {cycle}")
+        return ordered
 
     def _check_registration(self, conn: sqlite3.Connection, tables: list[Table]) -> None:
         known = {table.name: {src.version for src in table.ordered_sources()} for table in tables}
@@ -379,6 +415,7 @@ class Table(_Table):
         map_fn: Callable,
         merge_policy: MergePolicy = "first_version_wins",
         on_error: OnError = "fail",
+        on_orphan: OnOrphan = "fail",
         hash_exclude: Sequence[str] = (),
         decoder: Callable | None = None,
         frozen: bool,
@@ -396,6 +433,8 @@ class Table(_Table):
             raise ValueError(f"unknown merge_policy {merge_policy!r}")
         if on_error not in _VALID_ON_ERROR:
             raise ValueError(f"unknown on_error {on_error!r}")
+        if on_orphan not in _VALID_ON_ORPHAN:
+            raise ValueError(f"unknown on_orphan {on_orphan!r}")
         if any(s.version == version for s in self._sources):
             raise ValueError(f"table {self._name!r} already has version {version!r}")
         bound = _BoundSource(
@@ -405,6 +444,7 @@ class Table(_Table):
             map_fn=map_fn,
             merge_policy=merge_policy,
             on_error=on_error,
+            on_orphan=on_orphan,
             hash_exclude=tuple(hash_exclude),
             decoder=decoder,
             frozen=bool(frozen),
