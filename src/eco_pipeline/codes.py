@@ -42,6 +42,7 @@ ENGINE_CODES: dict[str, str] = {
     "QUARANTINE_ROW": "WARN",
     "ORPHAN_ROW_DROPPED": "INFO",
     "TRANSFORM_SCOPED": "INFO",
+    "LOG_PRUNED": "INFO",
 }
 
 

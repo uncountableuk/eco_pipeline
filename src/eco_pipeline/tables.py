@@ -492,16 +492,235 @@ class TableSet(_TableSet):
         return MediaService(self)
 
     def freeze_collapse(self, version: str, allow_partial: bool = False) -> BatchReport:
-        """Freeze ceremony (Slice 4)."""
-        raise NotImplementedError("eco#8 Phase 6: freeze_collapse")
+        """Freeze ceremony: one package, all tables and branches, atomically.
+
+        Validates the version is registered and fully unfrozen, then —
+        unless ``allow_partial`` — promotes the newest dated zip of every
+        live ``ZippedCSV`` source to the static
+        ``source_packages/<version>.zip`` and removes the superseded dated
+        zips (logged). Flips ``versions.frozen = 1`` + ``frozen_at`` for
+        every ``(table, version, branch)`` triple and writes a ``kind='freeze'``
+        receipt row. ``allow_partial=True`` keeps the dated directory as the
+        frozen set (explicit opt-in, never the default).
+        """
+        from eco_pipeline.interfaces import ZippedCSV
+
+        bounds = [
+            (table, bound)
+            for table in self._tables.values()
+            for bound in table.ordered_sources()
+            if bound.version == version
+        ]
+        if not bounds:
+            known = sorted(
+                {src.version for table in self._tables.values() for src in table.ordered_sources()}
+            )
+            raise ValueError(
+                f"tableset {self._name!r} freeze_collapse: unknown version {version!r}"
+                f" (registered: {known})"
+            )
+        with self._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                ensure_schema(conn)
+                if not self._version_rows(conn, version):
+                    raise ValueError(
+                        f"tableset {self._name!r} freeze_collapse: version {version!r}"
+                        " was never staged (nothing to freeze)"
+                    )
+                frozen = {
+                    (table, branch)
+                    for (table, branch, is_frozen) in conn.execute(
+                        "SELECT table_id, branch_id, frozen FROM versions WHERE version_id = ?",
+                        (version,),
+                    ).fetchall()
+                    if is_frozen
+                }
+                if frozen:
+                    raise ValueError(
+                        f"tableset {self._name!r} freeze_collapse: version {version!r}"
+                        f" already frozen for {sorted(frozen)} (unfreeze is the audited path)"
+                    )
+                promoted: list[str] = []
+                removed: list[str] = []
+                if not allow_partial:
+                    seen_dirs: set[Path] = set()
+                    for _table, bound in bounds:
+                        source = bound.source
+                        if not isinstance(source, ZippedCSV) or source.zip_dir is None:
+                            continue  # static sources have nothing to promote
+                        dated_dir = source._base_dir() / source.zip_dir
+                        if dated_dir in seen_dirs:
+                            continue
+                        seen_dirs.add(dated_dir)
+                        zips = sorted(
+                            [p for p in dated_dir.iterdir() if p.is_file() and p.suffix == ".zip"],
+                            key=lambda p: p.name,
+                        )
+                        if not zips:
+                            raise ValueError(
+                                f"tableset {self._name!r} freeze_collapse: no dated zips"
+                                f" in {dated_dir} (nothing to promote)"
+                            )
+                        newest = zips[-1]
+                        static = dated_dir.parent / f"{version}.zip"
+                        import shutil
+
+                        shutil.copyfile(newest, static)
+                        promoted.append(str(static))
+                        for stale in zips:
+                            stale.unlink()
+                            removed.append(str(stale))
+                now = self._clock.utcnow().isoformat()
+                for table, bound in bounds:
+                    conn.execute(
+                        "INSERT INTO versions (table_id, version_id, branch_id, frozen, frozen_at)"
+                        " VALUES (?, ?, ?, 1, ?)"
+                        " ON CONFLICT (table_id, version_id, branch_id) DO UPDATE SET"
+                        " frozen = 1, frozen_at = excluded.frozen_at",
+                        (table.name, version, bound.branch, now),
+                    )
+                detail = {
+                    "version": version,
+                    "allow_partial": allow_partial,
+                    "promoted": promoted,
+                    "removed": removed,
+                }
+                batch_id = conn.execute(
+                    "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
+                    " detail_json) VALUES ('freeze', 1, ?, ?, ?, ?)",
+                    (self._code_commit, now, now, json.dumps(detail)),
+                ).lastrowid
+                if batch_id is None:
+                    raise RuntimeError("freeze batch INSERT produced no rowid")
+                for table, _bound in bounds:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
+                        (batch_id, table.name),
+                    )
+                conn.commit()
+                self._log.info(
+                    "FREEZE_COLLAPSE",
+                    f"froze {version!r} (allow_partial={allow_partial})",
+                    {"tableset": self._name, **detail},
+                )
+                return BatchReport(
+                    batch_id=batch_id,
+                    kind="freeze",
+                    tables_affected=sorted({table.name for table, _ in bounds}),
+                )
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _version_rows(self, conn: sqlite3.Connection, version: str) -> list[tuple]:
+        return conn.execute(
+            "SELECT table_id, branch_id FROM versions WHERE version_id = ?", (version,)
+        ).fetchall()
 
     def unfreeze(self, version: str, *, reason: str) -> None:
-        """Audited re-open (Slice 4)."""
-        raise NotImplementedError("eco#8 Phase 6: unfreeze")
+        """Audited re-open (Slice 4): every branch of the version, one reason.
+
+        The reason is mandatory and lands in the run log — silent thaws
+        don't exist. Re-freezing afterwards is a fresh ceremony.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("unfreeze needs a non-empty reason (audited re-open)")
+        bounds = [
+            (table, bound)
+            for table in self._tables.values()
+            for bound in table.ordered_sources()
+            if bound.version == version
+        ]
+        if not bounds:
+            known = sorted(
+                {src.version for table in self._tables.values() for src in table.ordered_sources()}
+            )
+            raise ValueError(
+                f"tableset {self._name!r} unfreeze: unknown version {version!r}"
+                f" (registered: {known})"
+            )
+        with self._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                ensure_schema(conn)
+                rows = self._version_rows(conn, version)
+                if not rows:
+                    raise ValueError(
+                        f"tableset {self._name!r} unfreeze: version {version!r}"
+                        " was never staged (nothing to re-open)"
+                    )
+                conn.execute(
+                    "UPDATE versions SET frozen = 0, frozen_at = NULL WHERE version_id = ?",
+                    (version,),
+                )
+                conn.commit()
+                self._log.info(
+                    "FREEZE_COLLAPSE",
+                    f"unfroze {version!r}: {reason}",
+                    {
+                        "tableset": self._name,
+                        "action": "unfreeze",
+                        "version": version,
+                        "reason": reason,
+                    },
+                )
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def delete_today_package(self, version: str) -> bool:
-        """Delete today's dated pull (Slice 4)."""
-        raise NotImplementedError("eco#8 Phase 6: delete_today_package")
+        """Delete today's dated pull (Slice 4); True if anything was deleted.
+
+        Removes ``<zip_dir>/<today>.zip`` for every live ``ZippedCSV``
+        bound to the version (all branches). Yesterday and earlier stay
+        put; static ``zip_file`` sources are untouched.
+        """
+        from eco_pipeline.interfaces import ZippedCSV
+
+        bounds = [
+            bound
+            for table in self._tables.values()
+            for bound in table.ordered_sources()
+            if bound.version == version
+        ]
+        if not bounds:
+            known = sorted(
+                {src.version for table in self._tables.values() for src in table.ordered_sources()}
+            )
+            raise ValueError(
+                f"tableset {self._name!r} delete_today_package: unknown version {version!r}"
+                f" (registered: {known})"
+            )
+        deleted_any = False
+        for bound in bounds:
+            source = bound.source
+            if not isinstance(source, ZippedCSV) or source.zip_dir is None:
+                continue
+            source.bind_log(self._log)
+            if self._clock is not None:
+                source.bind_clock(self._clock)
+            today_zip = source._base_dir() / source.zip_dir / f"{source._today()}.zip"
+            if today_zip.exists():
+                today_zip.unlink()
+                deleted_any = True
+                self._log.info(
+                    "FREEZE_COLLAPSE",
+                    f"deleted today's package pull {today_zip.name}",
+                    {
+                        "tableset": self._name,
+                        "action": "delete_today_package",
+                        "version": version,
+                        "branch": bound.branch,
+                        "path": str(today_zip),
+                    },
+                )
+        return deleted_any
 
 
 class Table(_Table):

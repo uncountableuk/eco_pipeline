@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS bindings (
 
 CREATE TABLE IF NOT EXISTS batches (
     batch_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT NOT NULL CHECK (kind IN ('ingest','transform','migration','media')),
+    kind        TEXT NOT NULL CHECK (kind IN ('ingest','transform','migration','media','freeze')),
     ok          INTEGER NOT NULL CHECK (ok IN (0, 1)),
     code_commit TEXT,
     started_at  TEXT NOT NULL,

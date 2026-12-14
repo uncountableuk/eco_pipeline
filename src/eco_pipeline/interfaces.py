@@ -26,7 +26,7 @@ from typing import Any, Literal, Protocol
 
 FieldType = Literal["int", "float", "str", "bool", "date", "datetime", "media_ref", "json"]
 MediaStatus = Literal["pending", "present", "placeholder", "missing"]
-BatchKind = Literal["ingest", "transform", "migration", "media"]
+BatchKind = Literal["ingest", "transform", "migration", "media", "freeze"]
 SyncDirection = Literal["push", "pull"]
 SyncType = Literal["twoway", "push", "pull"]
 MergePolicy = Literal["first_version_wins", "latest_version_wins", "append_only"]
@@ -451,6 +451,11 @@ class Pipeline:
         raise NotImplementedError(_STUB)
 
     def publish_outputs(self) -> None:
+        raise NotImplementedError(_STUB)
+
+    def prune_remote_logs(
+        self, *, retention_days: int | None = None, retention_runs: int | None = None
+    ) -> list[str]:
         raise NotImplementedError(_STUB)
 
     def is_consumable(self) -> bool:

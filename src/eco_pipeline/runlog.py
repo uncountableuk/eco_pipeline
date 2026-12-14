@@ -36,6 +36,29 @@ def _slug(text: str) -> str:
     return cleaned or "run"
 
 
+def retention_split(
+    names: Sequence[str], now: datetime, retention_days: int, retention_runs: int
+) -> tuple[list[str], list[str]]:
+    """Split log filenames into (survivors, victims) per the retention window.
+
+    Shared by local pruning and remote pruning so both ends apply the same
+    rule: older than ``retention_days`` go, then the oldest beyond the
+    newest ``retention_runs`` go. Unparseable names are always kept.
+    """
+    survivors: list[str] = []
+    victims: list[str] = []
+    for name in sorted(names):
+        match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-", name)
+        if match:
+            stamped = datetime.strptime(match.group(1), "%Y-%m-%dT%H-%M-%S").replace(tzinfo=UTC)
+            if (now - stamped).days > retention_days:
+                victims.append(name)
+                continue
+        survivors.append(name)
+    victims.extend(survivors[: max(0, len(survivors) - retention_runs)])
+    return [name for name in survivors if name not in set(victims)], victims
+
+
 class RunLog(_ContractRunLog):
     """Dual-sink run log: JSONL file plus console renderer."""
 
@@ -150,20 +173,12 @@ class RunLog(_ContractRunLog):
     def prune(self) -> list[str]:
         """Delete log files beyond the retention window; return survivors."""
         files = sorted(self.logs_dir.glob("*.jsonl"), key=lambda p: p.name)
-        now = self._now()
-        survivors: list[Path] = []
-        for path in files:
-            match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-", path.name)
-            if match:
-                stamped = datetime.strptime(match.group(1), "%Y-%m-%dT%H-%M-%S").replace(tzinfo=UTC)
-                age_days = (now - stamped).days
-                if age_days > self.retention_days:
-                    path.unlink()
-                    continue
-            survivors.append(path)
-        survivors.sort(key=lambda p: p.name)
-        while len(survivors) > self.retention_runs:
-            survivors.pop(0).unlink()
+        _, pruned = retention_split(
+            [p.name for p in files], self._now(), self.retention_days, self.retention_runs
+        )
+        survivors = [p for p in files if p.name not in set(pruned)]
+        for victim in pruned:
+            (self.logs_dir / victim).unlink()
         return [p.name for p in survivors]
 
     def close(self) -> None:
@@ -176,4 +191,4 @@ class RunLog(_ContractRunLog):
             self.close()
 
 
-__all__ = ["RunLog", "RunLogError"]
+__all__ = ["RunLog", "RunLogError", "retention_split"]

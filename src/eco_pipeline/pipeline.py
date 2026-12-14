@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from collections.abc import Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 from eco_pipeline import media as _media
@@ -31,7 +32,7 @@ from eco_pipeline.interfaces import (
 )
 from eco_pipeline.local_adapter import LocalReleaseAdapter
 from eco_pipeline.rawstore import SystemClock
-from eco_pipeline.runlog import RunLog
+from eco_pipeline.runlog import RunLog, retention_split
 from eco_pipeline.tables import TableSet
 
 _DB_ID_RE = re.compile(r"^[a-z0-9-]+$")
@@ -317,6 +318,46 @@ class Pipeline(_Pipeline):
         if bad:
             raise ValueError(f"refusing to publish: tableset(s) not consumable: {bad}")
         self._push_routine(include_deferred=True)
+
+    def prune_remote_logs(
+        self, *, retention_days: int | None = None, retention_runs: int | None = None
+    ) -> list[str]:
+        """Delete remote log files beyond the retention window; return deleted rel paths.
+
+        Only logs under a registered synced folder can be pruned remotely —
+        otherwise fail loudly (misconfiguration, never silent local-only).
+        Mirrors ``RunLog.prune`` victims so both ends apply the same rule.
+        """
+        logs_dir = self._log.logs_dir
+        holder = next(
+            (
+                folder
+                for folder in self._folders
+                if logs_dir == folder.local_dir or folder.local_dir in logs_dir.parents
+            ),
+            None,
+        )
+        if holder is None:
+            raise ValueError(
+                f"cannot prune remote logs: {logs_dir} is under no registered cloud folder"
+            )
+        names = sorted(p.name for p in logs_dir.glob("*.jsonl"))
+        clock_now = self._clock.utcnow() if self._clock is not None else None
+        now = clock_now if clock_now is not None else datetime.now(UTC)
+        _survivors, victims = retention_split(
+            names,
+            now,
+            retention_days if retention_days is not None else self._log.retention_days,
+            retention_runs if retention_runs is not None else self._log.retention_runs,
+        )
+        deleted = []
+        for victim in victims:
+            rel = (logs_dir / victim).relative_to(holder.local_dir).as_posix()
+            holder.provider.delete_remote(holder.remote_id, rel)
+            deleted.append(rel)
+        if deleted:
+            self._log.info("LOG_PRUNED", f"pruned {len(deleted)} remote logs", {"deleted": deleted})
+        return deleted
 
     def is_consumable(self) -> bool:
         """All tablesets consumable."""
