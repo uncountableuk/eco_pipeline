@@ -16,9 +16,18 @@ No shutil / tempfile / unittest dependency.
 
 Usage:
     python3 scripts/ai-tools/sync_skills.py [--check] [--root PATH]
+                                           [--upstream PATH]
 
 --check regenerates into a temp dir and diffs against the committed
 generated tree (non-zero exit on any difference).
+
+--upstream PATH points at another repo's ai-tools/skills dir: generic
+skills resolve from there (single home), project-scoped skills always
+resolve locally, and a local generic skill shadowing an upstream id is
+a loud error (delete the local copy). A missing upstream dir falls back
+to local-only with a warning (standalone CI); unknown `requires:` ids
+then warn instead of failing — the full strict run happens pre-PR where
+the sibling checkout exists.
 """
 
 import argparse
@@ -149,44 +158,97 @@ def read_skill_requires(skill_file):
     return [part for part in re.split(r"[\s,]+", found.group(1).strip()) if part]
 
 
+def read_skill_scope(skill_file):
+    """Frontmatter scope (generic|project); validated fully in read_skill_meta."""
+    text = skill_file.read_text(encoding="utf-8")
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return ""
+    scope = SCOPE_RE.search(match.group(1))
+    return scope.group(1) if scope else ""
+
+
 def validate_canonical(canonical_dir):
     """Fail loudly on structural problems. Returns ordered skill dir names."""
-    if not canonical_dir.is_dir():
-        raise SyncError(f"canonical dir missing: {canonical_dir}")
-    skill_dirs = sorted(
-        p
-        for p in canonical_dir.iterdir()
-        if p.is_dir() and not p.name.startswith(".") and p.name != FRAGMENTS_DIRNAME
-    )
-    if not skill_dirs:
-        raise SyncError(f"no skills found in {canonical_dir}")
-    seen_names = {}
-    for skill_dir in skill_dirs:
-        skill_file = skill_dir / SKILL_FILENAME
-        if not skill_file.is_file():
-            raise SyncError(f"{skill_dir}: missing {SKILL_FILENAME}")
-        name, _desc = read_skill_meta(skill_file)
-        if name in seen_names:
-            raise SyncError(f"duplicate skill name '{name}': {seen_names[name]} and {skill_dir}")
-        seen_names[name] = skill_dir
-        for md_file in sorted(skill_dir.rglob("*.md")):
-            text = md_file.read_text(encoding="utf-8")
-            for forbidden in FORBIDDEN_REFS:
-                if forbidden in text:
+    names, _by_id = _collect_merged([(canonical_dir, "local")], strict=True)
+    return names
+
+
+def _collect_merged(sources, strict):
+    """Validate one or more canonical dirs as a single library.
+
+    `sources` is [(dir, origin)] with origin "local"/"upstream". Returns
+    (ordered skill names, {name: (skill_dir, origin)}). Duplicate ids
+    across origins are always an error (single home); unknown `requires:`
+    ids error when strict, warn otherwise (standalone fallback without
+    the upstream).
+    """
+    by_id: dict[str, tuple[Path, str]] = {}
+    order: list[str] = []
+    for canonical_dir, origin in sources:
+        if not canonical_dir.is_dir():
+            raise SyncError(f"canonical dir missing: {canonical_dir}")
+        skill_dirs = sorted(
+            p
+            for p in canonical_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name != FRAGMENTS_DIRNAME
+        )
+        if not skill_dirs and origin == "local":
+            raise SyncError(f"no skills found in {canonical_dir}")
+        for skill_dir in skill_dirs:
+            skill_file = skill_dir / SKILL_FILENAME
+            if not skill_file.is_file():
+                raise SyncError(f"{skill_dir}: missing {SKILL_FILENAME}")
+            name, _desc = read_skill_meta(skill_file)
+            if origin == "upstream" and read_skill_scope(skill_file) != "generic":
+                continue  # upstream project skills stay home; only generics travel
+            if name in by_id:
+                first_dir, first_origin = by_id[name]
+                first_scope = read_skill_scope(first_dir / SKILL_FILENAME)
+                this_scope = read_skill_scope(skill_file)
+                local_shadows_upstream = (this_scope, origin) == (
+                    "generic",
+                    "local",
+                ) and first_origin == "upstream"
+                upstream_shadows_local = (first_scope, first_origin) == (
+                    "generic",
+                    "local",
+                ) and origin == "upstream"
+                if local_shadows_upstream or upstream_shadows_local:
+                    local_copy = skill_dir if origin == "local" else first_dir
                     raise SyncError(
-                        f"{md_file}: references forbidden path '{forbidden}' "
-                        "(canonical must use ai-tools/skills/)"
+                        f"generic skill '{name}': {local_copy} shadows the upstream copy"
+                        " — delete the local copy (single home)"
                     )
-    for skill_dir in skill_dirs:
+                raise SyncError(
+                    f"duplicate skill name '{name}': {first_dir} ({first_origin})"
+                    f" and {skill_dir} ({origin})"
+                )
+            by_id[name] = (skill_dir, origin)
+            order.append(name)
+            for md_file in sorted(skill_dir.rglob("*.md")):
+                text = md_file.read_text(encoding="utf-8")
+                for forbidden in FORBIDDEN_REFS:
+                    if forbidden in text:
+                        raise SyncError(
+                            f"{md_file}: references forbidden path '{forbidden}' "
+                            "(canonical must use ai-tools/skills/)"
+                        )
+    for name in order:
+        skill_dir, _origin = by_id[name]
         skill_file = skill_dir / SKILL_FILENAME
         for dep in read_skill_requires(skill_file):
             if not SLUG_RE.match(dep):
                 raise SyncError(
                     f"{skill_file}: requires '{dep}' invalid (lowercase letters, digits, dashes)"
                 )
-            if dep not in seen_names:
-                raise SyncError(f"{skill_file}: requires unknown skill '{dep}'")
-    return [p.name for p in skill_dirs]
+            if dep not in by_id:
+                message = f"{skill_file}: requires unknown skill '{dep}'"
+                if strict:
+                    raise SyncError(message)
+                print(f"skills-sync WARNING: {message} (upstream unavailable)", file=sys.stderr)
+    dirnames = sorted(skill_dir.name for skill_dir, _origin in by_id.values())
+    return dirnames, by_id
 
 
 def emit_file(source_file, dest_file, rel_source):
@@ -214,6 +276,54 @@ def iter_files(tree_dir):
             yield Path(dirpath) / name
 
 
+def resolve_library(local_dir, upstream_dir):
+    """Map skill id -> (source dir, origin tag) for sync/check.
+
+    Project skills always resolve locally; generic skills resolve
+    upstream when available. Returns (mapping, strict): strict is False
+    only in the standalone fallback (upstream requested but missing),
+    where unknown `requires:` ids warn instead of failing.
+    """
+    if upstream_dir is None:
+        _names, by_id = _collect_merged([(local_dir, "local")], strict=True)
+        return {name: (skill_dir, "") for name, (skill_dir, _o) in by_id.items()}, True
+    upstream_path = Path(upstream_dir)
+    if not upstream_path.is_dir():
+        print(
+            f"skills-sync WARNING: upstream missing: {upstream_path} — syncing local skills only",
+            file=sys.stderr,
+        )
+        _names, by_id = _collect_merged([(local_dir, "local")], strict=False)
+        return {name: (skill_dir, "") for name, (skill_dir, _o) in by_id.items()}, False
+    _names, by_id = _collect_merged(
+        [(upstream_path, "upstream"), (local_dir, "local")], strict=True
+    )
+    resolved = {
+        name: (skill_dir, "upstream" if origin == "upstream" else "")
+        for name, (skill_dir, origin) in by_id.items()
+    }
+    return resolved, True
+
+
+def sync_merged(resolved, generated_dir, root):
+    """Wipe and rebuild the generated tree from a resolved library."""
+    if generated_dir.exists():
+        rmtree(generated_dir)
+    generated_dir.mkdir(parents=True)
+    for name in sorted(resolved):
+        skill_dir, origin = resolved[name]
+        out_name = skill_dir.name
+        for source in sorted(iter_files(skill_dir)):
+            if origin:
+                rel = os.path.relpath(source, root)
+                rel_source = f"{rel} ({origin})"
+            else:
+                rel_source = source.relative_to(root).as_posix()
+            dest = generated_dir / out_name / source.relative_to(skill_dir)
+            emit_file(source, dest, rel_source)
+    return sorted(skill_dir.name for skill_dir, _o in resolved.values())
+
+
 def sync_tree(canonical_dir, generated_dir):
     skill_names = validate_canonical(canonical_dir)
     if generated_dir.exists():
@@ -228,43 +338,45 @@ def sync_tree(canonical_dir, generated_dir):
     return skill_names
 
 
-def collect_projects(canonical_dir):
+def collect_projects(canonical_dir, extra_dirs=()):
     """Configured project names across the library (for the pick-from-list
     fallback). Lenient: reads raw frontmatter, skips unparseable files."""
     names = set()
-    if not canonical_dir.is_dir():
-        return []
-    for skill_dir in sorted(canonical_dir.iterdir()):
-        skill_file = skill_dir / SKILL_FILENAME
-        if not skill_dir.is_dir() or not skill_file.is_file():
+    for search_dir in (canonical_dir, *extra_dirs):
+        if not search_dir.is_dir():
             continue
-        text = skill_file.read_text(encoding="utf-8")
-        match = FRONTMATTER_RE.match(text)
-        if not match:
-            continue
-        project = PROJECT_RE.search(match.group(1))
-        if project:
-            names.add(project.group(1))
+        for skill_dir in sorted(search_dir.iterdir()):
+            skill_file = skill_dir / SKILL_FILENAME
+            if not skill_dir.is_dir() or not skill_file.is_file():
+                continue
+            text = skill_file.read_text(encoding="utf-8")
+            match = FRONTMATTER_RE.match(text)
+            if not match:
+                continue
+            project = PROJECT_RE.search(match.group(1))
+            if project:
+                names.add(project.group(1))
     return sorted(names)
 
 
-def collect_technologies(canonical_dir):
+def collect_technologies(canonical_dir, extra_dirs=()):
     """Technology slugs declared across the library (for stack-filtered
     views and the future per-tech export). Lenient like collect_projects."""
     names = set()
-    if not canonical_dir.is_dir():
-        return []
-    for skill_dir in sorted(canonical_dir.iterdir()):
-        skill_file = skill_dir / SKILL_FILENAME
-        if not skill_dir.is_dir() or not skill_file.is_file():
+    for search_dir in (canonical_dir, *extra_dirs):
+        if not search_dir.is_dir():
             continue
-        text = skill_file.read_text(encoding="utf-8")
-        match = FRONTMATTER_RE.match(text)
-        if not match:
-            continue
-        technology = TECHNOLOGY_RE.search(match.group(1))
-        if technology:
-            names.add(technology.group(1))
+        for skill_dir in sorted(search_dir.iterdir()):
+            skill_file = skill_dir / SKILL_FILENAME
+            if not skill_dir.is_dir() or not skill_file.is_file():
+                continue
+            text = skill_file.read_text(encoding="utf-8")
+            match = FRONTMATTER_RE.match(text)
+            if not match:
+                continue
+            technology = TECHNOLOGY_RE.search(match.group(1))
+            if technology:
+                names.add(technology.group(1))
     return sorted(names)
 
 
@@ -277,17 +389,22 @@ def dir_hash(tree_dir):
 
 
 def check_tree(canonical_dir, generated_dir):
-    tmp_root = os.environ.get("TMPDIR", "/tmp")  # noqa: S108 - env-overridable fallback
-    scratch = Path(tmp_root) / "opencode-skills-check"
+    resolved, _strict = resolve_library(canonical_dir, None)
+    root = canonical_dir.parent.parent
+    return check_merged(resolved, generated_dir, root)
+
+
+def check_merged(resolved, generated_dir, root):
+    tmp_base = os.environ.get("TMPDIR", "/tmp")  # noqa: S108 - TMPDIR-overridable fallback
+    scratch = Path(tmp_base) / "opencode-skills-check"
     if scratch.exists():
         rmtree(scratch)
     scratch.mkdir(parents=True)
     try:
-        fresh = scratch / "skills"
-        sync_tree(canonical_dir, fresh)
+        sync_merged(resolved, scratch / "skills", root)
         if not generated_dir.is_dir():
             return [f"generated tree missing: {generated_dir}"]
-        if dir_hash(fresh) != dir_hash(generated_dir):
+        if dir_hash(scratch / "skills") != dir_hash(generated_dir):
             return ["generated tree differs from canonical (run sync)"]
     finally:
         if scratch.exists():
@@ -345,24 +462,33 @@ def main(argv=None):
     parser.add_argument(
         "--root", default=None, help="repo root (default: derived from script path)"
     )
+    parser.add_argument(
+        "--upstream",
+        default=None,
+        help="upstream skills dir (another repo's ai-tools/skills): generic skills "
+        "resolve from there, project skills stay local",
+    )
     args = parser.parse_args(argv)
 
     root = find_repo_root(args.root)
     canonical = root / CANONICAL_SUBDIR
     generated = root / GENERATED_SUBDIR
+    upstream = Path(args.upstream) if args.upstream else None
+    extra = [upstream] if upstream and upstream.is_dir() else []
 
     if args.list_projects:
-        for name in collect_projects(canonical):
+        for name in collect_projects(canonical, extra):
             print(name)
         return 0
     if args.list_technologies:
-        for name in collect_technologies(canonical):
+        for name in collect_technologies(canonical, extra):
             print(name)
         return 0
 
     try:
         if args.check:
-            diffs = check_tree(canonical, generated)
+            resolved, _strict = resolve_library(canonical, upstream)
+            diffs = check_merged(resolved, generated, root)
             diffs += check_agent_context(root)
             if diffs:
                 for line in diffs:
@@ -370,7 +496,11 @@ def main(argv=None):
                 return 1
             print("skills-check OK: generated tree + bootstrap match canonical")
             return 0
-        names = sync_tree(canonical, generated)
+        if upstream is None:
+            names = sync_tree(canonical, generated)
+        else:
+            resolved, _strict = resolve_library(canonical, upstream)
+            names = sync_merged(resolved, generated, root)
         print(f"synced {len(names)} skills -> {generated}")
         dest = sync_agent_context(root)
         print(f"synced bootstrap -> {dest}")

@@ -18,10 +18,12 @@ then route:
 | New feature or bug fix (project resolved at entry) | `project-issue` |
 | Full release protocol (project resolved at entry) | `project-release` |
 | A new workflow built for a recurring job | `workflow-create` (formerly `create-workflow`) |
-| One focused job inside a workflow's flow (extract data, validate a file, wipe test posts, reset a generation, audit the skill library…) | the task skill directly (`data-extract`, `bulk-validate`, `localhost-wipe`, `skills-audit`, …) |
+| One focused task inside a workflow's flow (audit the skill library, …) | the task skill directly (`skills-audit`, …) |
 
 If the job fits no workflow and is not a one-off task-skill call, say so
-and offer `workflow-create` to build one.
+and offer `workflow-create` to build one. Project-specific workflows
+(e.g. a repo's pipeline runner) are listed in the project profile
+(`ai-tools/projects/<name>.md`), never in this shared router.
 
 ## Router maintenance (for workflow authors)
 

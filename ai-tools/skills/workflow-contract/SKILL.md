@@ -51,16 +51,14 @@ Checklist:
    why it stopped) posted to the issue. Then follow the close-issue
    protocol (`issue-management` rule 5) — it owns the branch cleanup,
    issue close-out, and handover.
-8. **Repo auth (see the profile's operation section).**
-   Know which repo each command touches. This repo is
-   `connectedblue/eco_pipeline`, authorized via `ECO_PIPELINE_TOKEN`
-   (fine-grained PAT as `connectedblue`). Interactive terminals may
-   auto-switch `GH_TOKEN` by directory, but the agent's own shells
-   are non-interactive and never run hooks, so every `git`/`gh`
-   command in this repo carries an explicit per-command prefix
-   (`GH_TOKEN="$ECO_PIPELINE_TOKEN" ...`). Never `export` a token
-   globally in an agent session, never print one: confirm identity with
-   `gh api user --jq .login` under the same env instead. A 403/404 on
-   a cross-repo call means the wrong token — re-check the prefix, not
-   the remote. This repo is standalone by design: opened alone
-   (`code .` in this root), it knows nothing about glorious-grasslands.
+8. **Repo auth (see the project profile's operation section).**
+   Know which repo each command touches — the profile names the repo,
+   the token variable, and the per-command prefix discipline.
+   Interactive terminals may auto-switch tokens by directory, but the
+   agent's own shells are non-interactive and never run hooks, so every
+   `git`/`gh` command carries the profile's explicit prefix. Never
+   `export` a token globally in an agent session, never print one:
+   confirm identity with `gh api user --jq .login` under the same env
+   instead. A 403/404 means the wrong token — re-check the prefix, not
+   the remote. Open modes (single-repo `code .` vs workspace) are per
+   the profile.

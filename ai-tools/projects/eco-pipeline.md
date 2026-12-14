@@ -60,7 +60,8 @@ assumed knowledge, every decision recorded on the issue.
   `AGENTS.md` + `.opencode/skills/` match canonical (regen, never
   hand-edit generated files).
 - Branches: `issue-NNN` off `main`; squash-merge back with
-  `Resolves #NNN`. No milestones configured — leave Milestone unset.
+  `Resolves #NNN`. **Milestone routing (single home):** no milestones
+  configured — leave Milestone unset.
 
 ## Guardrails
 
