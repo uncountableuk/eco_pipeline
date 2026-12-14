@@ -81,8 +81,9 @@ class FileSource(EmitsRunLog, ABC):
     def load_records(self) -> Iterable[dict[str, Any]]: ...  # canonical raw payload dicts
 
 class LiveFileSource(FileSource):
-    """FileSource with a fetch rule evaluated against the local dir (UTC clock)."""
+    """FileSource with a fetch rule evaluated against the local dir (bound Clock, else UTC)."""
     fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day"
+    def bind_clock(self, clock: "Clock | None") -> "FileSource": ...
     def ensure_fresh(self, dest_dir: Path) -> Path: ...  # concrete: never=as-is;
         # always=fetch; one_per_day=skip if today's dated file exists
     @abstractmethod
@@ -91,7 +92,8 @@ class LiveFileSource(FileSource):
 class ZippedCSV(LiveFileSource):
     def __init__(self, folder: "CloudFolder | None", zip_file: str | Path | None, *,
                  zip_dir: str | Path | None = None, zip_api_src: "LiveSourceAdapter | None" = None,
-                 fetch_rule: str = "one_per_day", csv_file: str = "", ...) -> None: ...
+                 fetch_rule: str = "one_per_day", csv_file: str = "",
+                 clock: "Clock | None" = None, ...) -> None: ...
 class CSVFile(FileSource):
     def __init__(self, folder: "CloudFolder | None", path: str | Path, ...) -> None: ...
 class JSONFile(FileSource):
@@ -137,7 +139,8 @@ class Pipeline:
                  secrets_to_redact: Sequence[str] = (),
                  release_adapter_factory: ReleaseAdapterFactory | None = None,
                  sync_runner: SyncRunner | None = None,
-                 clock: Clock | None = None) -> None: ...
+                 clock: Clock | None = None,
+                 logs_dir: str | Path | None = None) -> None: ...
     # NOTE: no dev_drive_folder_id, no data-root layout opinions — dev remotes live per-folder.
     @property
     def log(self) -> "RunLog": ...

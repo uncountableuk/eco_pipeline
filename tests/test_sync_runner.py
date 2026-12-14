@@ -34,7 +34,10 @@ def test_copy_from_builds_scoped_command(tmp_path):
     runner = RcloneSyncRunner(run=rec)
     runner.copy_from_remote("folder-1", str(tmp_path), excludes=("output/",))
     ((cmd, timeout),) = rec.calls
-    assert cmd[:4] == ["rclone", "copy", "gdrive:", str(tmp_path)]
+    assert cmd[0] == "rclone"
+    assert cmd[1] == "--config" and cmd[2] == str(runner.config_path)
+    at = cmd.index("copy")
+    assert cmd[at + 1 : at + 3] == ["gdrive:", str(tmp_path)]
     assert "--drive-root-folder-id" in cmd and "folder-1" in cmd
     assert "--exclude" in cmd and "output/" in cmd
     assert "--drive-skip-gdocs" not in cmd
@@ -47,8 +50,13 @@ def test_copy_to_adds_gdocs_skip_and_subdirs(tmp_path):
     runner.copy_to_remote(str(tmp_path), "folder-1", subdirs=("a", "b"))
     assert len(rec.calls) == 2
     (first, _), (second, _) = rec.calls
-    assert first[1:4] == ["copy", f"{tmp_path}/a", "gdrive:a"]
-    assert second[1:4] == ["copy", f"{tmp_path}/b", "gdrive:b"]
+    assert first[0] == "rclone" and first[1] == "--config"
+    at = first.index("copy")
+    assert first[at + 1 : at + 3] == [f"{tmp_path}/a", "gdrive:a"]
+    assert second[second.index("copy") + 1 : second.index("copy") + 3] == [
+        f"{tmp_path}/b",
+        "gdrive:b",
+    ]
     assert "--drive-skip-gdocs" in first
 
 
@@ -57,9 +65,20 @@ def test_delete_remote_uses_deletefile():
     runner = RcloneSyncRunner(run=rec)
     runner.delete_remote("folder-1", "source_packages/ec5-package-8/2026-05-17.zip")
     ((cmd, _),) = rec.calls
-    assert cmd[1] == "deletefile"
+    assert cmd[0] == "rclone" and cmd[1] == "--config"
     assert "gdrive:source_packages/ec5-package-8/2026-05-17.zip" in cmd
     assert "folder-1" in cmd
+
+
+def test_every_command_names_its_config_file(tmp_path):
+    conf = tmp_path / "custom.conf"
+    rec = _Recorder()
+    runner = RcloneSyncRunner(config_path=conf, run=rec)
+    runner.copy_from_remote("r", str(tmp_path))
+    runner.copy_to_remote(str(tmp_path), "r")
+    runner.delete_remote("r", "x")
+    for cmd, _ in rec.calls:
+        assert cmd[1] == "--config" and cmd[2] == str(conf)
 
 
 def test_failure_and_timeout_raise_plain_english(tmp_path):
@@ -173,3 +192,26 @@ def test_folder_defers_output_on_routine_syncs(tmp_path):
     assert runner.calls[-1] == ("to", str(folder.local_dir), "prod", ())
     assert isinstance(folder, CloudFolder)
     assert isinstance(folder.provider, CloudProvider)
+
+
+def test_fake_runner_needs_no_config_file_or_credentials(tmp_path):
+    # Single-double injection: a fake SyncRunner never triggers
+    # _ensure_configured, so no conf file and no env creds are required.
+    runner = FakeSyncRunner()
+    drive = GoogleDrive({}, runner=runner)
+    drive.sync(tmp_path, "remote-1", "pull")
+    drive.delete_remote("remote-1", "x/y.zip")
+    assert runner.calls[0][0] == "from"
+    assert runner.calls[1][0] == "delete"
+    assert not (tmp_path / "rclone.conf").exists()
+
+
+def test_rotated_credentials_rewrite_stale_conf(tmp_path):
+    conf = tmp_path / "rclone.conf"
+    drive = GoogleDrive(_complete_creds(), runner=FakeSyncRunner(), config_path=conf)
+    drive._ensure_configured()
+    assert "client_secret = sec" in conf.read_text(encoding="utf-8")
+    rotated = {**_complete_creds(), "GOOGLE_DRIVE_CLIENT_SECRET": "sec-2"}
+    drive2 = GoogleDrive(rotated, runner=FakeSyncRunner(), config_path=conf)
+    drive2._ensure_configured()
+    assert "client_secret = sec-2" in conf.read_text(encoding="utf-8")

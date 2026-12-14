@@ -70,13 +70,28 @@ class Pipeline(_Pipeline):
         release_adapter_factory: ReleaseAdapterFactory | None = None,
         sync_runner: SyncRunner | None = None,
         clock: Clock | None = None,
+        logs_dir: str | Path | None = None,
     ) -> None:
         self._data_root = Path(data_root)
         self._dev_mode = dev_mode
         self._factory = release_adapter_factory
         self._sync_runner = sync_runner
         self._clock = clock
-        self._log = RunLog(self._data_root / "logs", run_label, secrets=secrets_to_redact)
+        # Logs default dev-aware (never mix dev runs into the prod tree).
+        # To ride the exit_sync upload, pass a dir under a synced folder
+        # (e.g. logs_dir="gdrive/logs" in prod, "gdrive-dev/logs" in dev).
+        default_logs = "logs-dev" if dev_mode else "logs"
+        resolved_logs = Path(logs_dir) if logs_dir is not None else Path(default_logs)
+        if not resolved_logs.is_absolute():
+            resolved_logs = self._data_root / resolved_logs
+        root = self._data_root.resolve()
+        try:
+            resolved_logs.resolve().relative_to(root)
+        except ValueError:
+            raise ValueError(
+                f"logs_dir {str(logs_dir)!r} escapes the data root {str(self._data_root)!r}"
+            ) from None
+        self._log = RunLog(resolved_logs, run_label, secrets=secrets_to_redact, clock=self._clock)
         self._tablesets: dict[str, TableSet] = {}
         self._order: list[str] | None = None
         self._folders: list[CloudFolder] = []

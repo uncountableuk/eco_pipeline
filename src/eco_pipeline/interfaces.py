@@ -167,6 +167,18 @@ class LiveFileSource(FileSource):
 
     fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day"
 
+    def bind_clock(self, clock: Clock | None) -> Any:
+        """Bind the run's Clock for dated-pull names; returns self for chaining."""
+        self._clock: Clock | None = clock
+        return self
+
+    def _today(self) -> str:
+        """Injectable today: bound Clock in prod/tests, system when unbound."""
+        clock: Clock | None = getattr(self, "_clock", None)
+        if clock is not None:
+            return clock.utcnow().date().isoformat()
+        return _utc_today()
+
     def ensure_fresh(self, dest_dir: Path) -> Path:
         """Apply the fetch rule; never=as-is, always=fetch, daily=reuse."""
         if self.fetch_rule == "never":
@@ -209,6 +221,7 @@ class ZippedCSV(LiveFileSource):
         zip_api_src: LiveSourceAdapter | None = None,
         fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day",
         csv_file: str = "",
+        clock: Clock | None = None,
     ) -> None:
         super().__init__(folder)
         self.zip_file = zip_file
@@ -216,6 +229,7 @@ class ZippedCSV(LiveFileSource):
         self.zip_api_src = zip_api_src
         self.fetch_rule = fetch_rule
         self.csv_file = csv_file
+        self.bind_clock(clock)
 
     def _local_path(self, dest_dir: Path) -> Path:
         if not self.zip_file:
@@ -223,7 +237,7 @@ class ZippedCSV(LiveFileSource):
         return self._base_dir() / self.zip_file
 
     def _dated_path(self, dest_dir: Path) -> Path:
-        return Path(dest_dir) / f"{_utc_today()}.zip"
+        return Path(dest_dir) / f"{self._today()}.zip"
 
     def fetch_new(self, dest_path: Path) -> Path:
         """Pull via the client's ``LiveSourceAdapter`` into the dated path."""

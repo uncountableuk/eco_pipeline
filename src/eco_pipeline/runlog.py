@@ -12,6 +12,7 @@ import io
 import json
 import re
 import socket
+import traceback
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from eco_pipeline.codes import DEFAULT_REDACT_KEY_PATTERNS, REDACTION_TOKEN
-from eco_pipeline.interfaces import RunLog as _ContractRunLog
+from eco_pipeline.interfaces import Clock, RunLog as _ContractRunLog
 
 
 class RunLogError(RuntimeError):
@@ -46,6 +47,7 @@ class RunLog(_ContractRunLog):
         secrets: Sequence[str] = (),
         retention_days: int = 30,
         retention_runs: int = 200,
+        clock: Clock | None = None,
     ) -> None:
         self.logs_dir = Path(logs_dir)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -54,14 +56,21 @@ class RunLog(_ContractRunLog):
         self.secrets = [s for s in secrets if s]
         self.retention_days = retention_days
         self.retention_runs = retention_runs
+        self._clock = clock
         self._key_patterns = [re.compile(p, re.IGNORECASE) for p in DEFAULT_REDACT_KEY_PATTERNS]
-        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S")
+        stamp = self._now().strftime("%Y-%m-%dT%H-%M-%S")
         host = _slug(socket.gethostname())
         self.path = self.logs_dir / f"{stamp}-{host}-{_slug(run_label)}.jsonl"
         # Long-lived run handle (line-buffered, closed via close()); not a scoped open.
         self._stream: io.TextIOWrapper = open(  # noqa: SIM115 - run-lifetime handle
             self.path, "a", encoding="utf-8", buffering=1
         )
+
+    def _now(self) -> datetime:
+        """Injectable now: the run's Clock in prod/tests, system when unbound."""
+        if self._clock is not None:
+            return self._clock.utcnow()
+        return datetime.now(UTC)
 
     # -- redaction ------------------------------------------------------
 
@@ -89,7 +98,7 @@ class RunLog(_ContractRunLog):
 
     def _write(self, level: str, code: str, message: str, data: dict | None) -> None:
         record = {
-            "ts": datetime.now(UTC).isoformat(),
+            "ts": self._now().isoformat(),
             "level": level,
             "code": code,
             "message": self._redact_string(message),
@@ -129,6 +138,7 @@ class RunLog(_ContractRunLog):
                     **ctx,
                     "exc_type": type(exc).__name__,
                     "exc": self._redact_string(str(exc)),
+                    "traceback": self._redact_string(traceback.format_exc()),
                 },
             )
             raise
@@ -140,7 +150,7 @@ class RunLog(_ContractRunLog):
     def prune(self) -> list[str]:
         """Delete log files beyond the retention window; return survivors."""
         files = sorted(self.logs_dir.glob("*.jsonl"), key=lambda p: p.name)
-        now = datetime.now(UTC)
+        now = self._now()
         survivors: list[Path] = []
         for path in files:
             match = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-", path.name)

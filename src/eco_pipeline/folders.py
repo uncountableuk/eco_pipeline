@@ -135,19 +135,14 @@ class GoogleDrive(_CloudProvider):
         value = self.credentials.get(key)
         return value if isinstance(value, str) and value else None
 
-    def _ensure_configured(self) -> None:
-        path = self._config_file()
-        if path.exists():
-            return
+    def _render_config(self) -> str | None:
+        """Desired rclone.conf text from current credentials (None when incomplete)."""
         cid = self._env_str("GOOGLE_DRIVE_CLIENT_ID")
         secret = self._env_str("GOOGLE_DRIVE_CLIENT_SECRET")
         token_b64 = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN_B64")
         token_raw = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN")
         if not (cid and secret and (token_b64 or token_raw)):
-            raise RuntimeError(
-                "rclone not configured (OAuth client id/secret/token missing). "
-                "Set GOOGLE_DRIVE_CLIENT_ID/_SECRET/_OAUTH_TOKEN_B64 and retry."
-            )
+            return None
         token_json = token_raw or base64.b64decode(token_b64 or "").decode("utf-8")
         try:
             token = json.loads(token_json)
@@ -156,13 +151,32 @@ class GoogleDrive(_CloudProvider):
         if not isinstance(token, dict) or "refresh_token" not in token:
             raise RuntimeError("rclone not configured (OAuth token has no refresh_token).")
         token.setdefault("expiry", "2000-01-01T00:00:00Z")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        return (
             "[gdrive]\ntype = drive\nscope = drive\n"
             f"client_id = {cid}\nclient_secret = {secret}\n"
-            f"token = {json.dumps(token)}\n",
-            encoding="utf-8",
+            f"token = {json.dumps(token)}\n"
         )
+
+    def _ensure_configured(self) -> None:
+        path = self._config_file()
+        desired = self._render_config()
+        if desired is None:
+            # No credentials offered (offline/fake runs): reuse what exists.
+            if path.exists():
+                return
+            raise RuntimeError(
+                "rclone not configured (OAuth client id/secret/token missing). "
+                "Set GOOGLE_DRIVE_CLIENT_ID/_SECRET/_OAUTH_TOKEN_B64 and retry."
+            )
+        if path.exists():
+            try:
+                if path.read_text(encoding="utf-8") == desired:
+                    return  # fresh already; leave mtime alone
+            except OSError:
+                pass
+        # Missing or rotated credentials: (re)write from the current env.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(desired, encoding="utf-8")
         with suppress(OSError):
             path.chmod(0o600)
 
@@ -171,13 +185,20 @@ class GoogleDrive(_CloudProvider):
             raise RuntimeError("no SyncRunner bound; register through Pipeline")
         return self._runner
 
+    def _needs_config_file(self) -> bool:
+        """Config files only drive the live binary; fakes never need one."""
+        from eco_pipeline.rclone import RcloneSyncRunner as _Live
+
+        return self._runner is None or isinstance(self._runner, _Live)
+
     def sync(
         self, local_dir: Path, remote_id: str, direction: str, excludes: Sequence[str] = ()
     ) -> None:
         """One transport call (``rclone copy``); deferred rides ``excludes``."""
         if direction not in ("push", "pull"):
             raise ValueError(f"direction must be push or pull, got {direction!r}")
-        self._ensure_configured()
+        if self._needs_config_file():
+            self._ensure_configured()
         runner = self._runner_or_raise()
         if direction == "pull":
             runner.copy_from_remote(remote_id, local_dir, excludes)
@@ -186,7 +207,8 @@ class GoogleDrive(_CloudProvider):
 
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         """Explicit remote delete (freeze collapse, log pruning)."""
-        self._ensure_configured()
+        if self._needs_config_file():
+            self._ensure_configured()
         self._runner_or_raise().delete_remote(remote_id, rel_path)
 
 

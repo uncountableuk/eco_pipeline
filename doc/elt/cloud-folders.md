@@ -19,11 +19,13 @@ GoogleDrive(credentials={"GOOGLE_DRIVE_CLIENT_ID": ...,      # user-OAuth only;
 
 `GoogleDrive.sync` shells to `rclone copy` (via the injectable `SyncRunner` seam —
 `copy_from_remote`/`copy_to_remote`/`delete_remote`, subdirs-restricted, excludes for
-deferred trees). `rclone sync` and `bisync` are banned. Shared helpers (path-escape guards,
+deferred trees). Every `rclone` invocation carries `--config <config-path>` (never the
+ambient default). `rclone sync` and `bisync` are banned. Shared helpers (path-escape guards,
 redacted logging) live on the base class so S3/Dropbox specialisms inherit them. The
 pipeline binds its runner at registration (live `RcloneSyncRunner` by default); first
-live use writes `~/.config/rclone/rclone.conf` from the registered credentials when
-missing (same shape as the legacy setup).
+live use writes the configured `rclone.conf` from the registered credentials when
+missing (same shape as the legacy setup), and rewrites it when the credentials rotate.
+Injected fakes skip config-file generation entirely (single-double tests).
 
 ## Registered folders (client-owned paths, framework-executed sync)
 

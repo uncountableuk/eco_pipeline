@@ -177,3 +177,26 @@ def test_unbound_emit_fails_loudly(tmp_path):
     src = ZippedCSV(_folder(tmp_path), "x.zip", csv_file="s.csv")
     with pytest.raises(RuntimeError, match="not bound"):
         src._emit("FETCH_REUSED_TODAY", "INFO", "x")
+
+
+def test_dated_pull_follows_bound_clock_across_days(tmp_path):
+    from tests.fakes import ManualClock
+
+    clock = ManualClock()
+    api = _ScriptedZip("s.csv", [{"id": "A"}])
+    src = ZippedCSV(
+        _folder(tmp_path),
+        None,
+        zip_dir="zips",
+        zip_api_src=api,
+        fetch_rule="one_per_day",
+        csv_file="s.csv",
+        clock=clock,
+    ).bind_log(FakeLog())
+    assert "2026-01-01" in str(src._dated_path(tmp_path / "zips"))
+    assert list(src.load_records()) == [{"id": "A"}]
+    assert len(api.calls) == 1
+    clock.tick(86400)  # next UTC day, same wall process
+    assert "2026-01-02" in str(src._dated_path(tmp_path / "zips"))
+    assert list(src.load_records()) == [{"id": "A"}]
+    assert len(api.calls) == 2  # yesterday's zip is not reused

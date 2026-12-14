@@ -115,3 +115,32 @@ def test_prune_keeps_retention_window(tmp_path):
     remaining = sorted(p.name for p in logs.glob("*.jsonl"))
     assert f"{old_stamp}.jsonl" not in remaining
     assert len(remaining) == 3
+
+
+def test_span_error_includes_redacted_traceback(tmp_path):
+    log = RunLog(tmp_path / "logs", "canary", secrets=("hunter2",))
+    with pytest.raises(ValueError, match="boom"), log.span("load"):
+        raise ValueError("boom with hunter2 inside")
+    (error,) = [line for line in _lines(log) if line["code"] == "span_error"]
+    assert error["data"]["exc_type"] == "ValueError"
+    assert "hunter2" not in error["data"]["traceback"]
+    assert "[REDACTED]" in error["data"]["traceback"]
+    assert "Traceback" in error["data"]["traceback"]
+    raw = log.path.read_text(encoding="utf-8")
+    assert "hunter2" not in raw
+
+
+def test_clock_threads_stamp_ts_and_prune(tmp_path):
+    from tests.fakes import ManualClock
+
+    clock = ManualClock()
+    log = RunLog(tmp_path / "logs", "canary", clock=clock)
+    assert log.path.stem.startswith("2026-01-01T00-00-00-")
+    clock.tick(3600)
+    log.info("BALLAST_SKIP", stage="load")
+    (line,) = _lines(log)
+    assert line["ts"] == clock.iso()
+    old = tmp_path / "logs" / "2000-01-01T00-00-00-host-old.jsonl"
+    old.write_text("{}\n", encoding="utf-8")
+    log.prune()
+    assert not old.exists()

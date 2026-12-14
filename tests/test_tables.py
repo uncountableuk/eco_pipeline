@@ -654,3 +654,35 @@ def test_transform_quarantine_spk_dropped_serialises_offender(tmp_path):
             assert "ordinal 0" in quarantined[2]
         finally:
             conn.close()
+
+
+def test_pipeline_logs_default_to_prod_tree(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    assert pipe.log.path.parent == tmp_path / "data" / "logs"
+
+
+def test_pipeline_logs_isolate_dev_runs(tmp_path):
+    pipe = _pipe(tmp_path, dev_mode=True)[0]
+    assert pipe.log.path.parent == tmp_path / "data" / "logs-dev"
+
+
+def test_pipeline_logs_dir_rides_synced_tree(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path, logs_dir="gdrive/logs")
+    assert pipe.log.path.parent == tmp_path / "data" / "gdrive" / "logs"
+
+
+def test_pipeline_logs_dir_cannot_escape_data_root(tmp_path):
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="escapes the data root"):
+        _pipe(tmp_path, logs_dir="../elsewhere")
+
+
+def test_pipeline_threads_clock_into_runlog(tmp_path):
+    pipe, _, _, clock = _pipe(tmp_path)
+    clock.tick(7200)
+    pipe.log.info("BALLAST_SKIP", stage="load")
+    import json as _json
+
+    (line,) = [_json.loads(line) for line in pipe.log.path.read_text(encoding="utf-8").splitlines()]
+    assert line["ts"] == clock.iso()

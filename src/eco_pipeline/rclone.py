@@ -62,6 +62,10 @@ class RcloneSyncRunner:
             "5",
         ]
 
+    def _config_flag(self) -> list[str]:
+        """Every rclone invocation names its config file (never ambient)."""
+        return ["--config", str(self.config_path)]
+
     def _execute(self, cmd: list[str], what: str, timeout: int | None = None) -> None:
         try:
             completed = self._run(cmd, timeout if timeout is not None else self.timeout)
@@ -86,6 +90,7 @@ class RcloneSyncRunner:
             dst = str(Path(local_root) / sub) if sub else str(local_root)
             cmd = [
                 self.rclone_bin,
+                *self._config_flag(),
                 "copy",
                 src,
                 dst,
@@ -112,6 +117,7 @@ class RcloneSyncRunner:
             src = str(Path(local_root) / sub) if sub else str(local_root)
             cmd = [
                 self.rclone_bin,
+                *self._config_flag(),
                 "copy",
                 src,
                 dst,
@@ -129,7 +135,7 @@ class RcloneSyncRunner:
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         """Explicit remote delete (freeze collapse, log pruning)."""
         flags, target = self._address(str(remote_id), rel_path)
-        cmd = [self.rclone_bin, "deletefile", target, *flags, *self._flags()]
+        cmd = [self.rclone_bin, *self._config_flag(), "deletefile", target, *flags, *self._flags()]
         self._execute(cmd, f"delete {target}", DELETE_TIMEOUT)
 
 
