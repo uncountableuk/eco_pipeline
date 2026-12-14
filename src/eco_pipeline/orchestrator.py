@@ -308,7 +308,7 @@ def _call_map_fn(
 ) -> Any:
     try:
         params = list(inspect.signature(map_fn).parameters.values())
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         params = []
     if len(params) >= 2:
         return map_fn(rows, emit)

@@ -12,7 +12,7 @@ gated by `testing`; released by `project-release`.
 
 ## Standards
 
-- **Python 3.12**, stdlib-only runtime. No third-party imports in
+- **Python 3.14**, stdlib-only runtime. No third-party imports in
   `src/` — `urllib` over httpx/requests, `sqlite3` over ORMs, stdlib
   subprocess over shell-outs. New runtime dependencies need an explicit
   operator decision recorded on the issue first (10-year maintenance
