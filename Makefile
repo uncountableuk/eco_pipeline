@@ -2,7 +2,7 @@
 # interface (lint/test/coverage-gate entrypoints) so CI and habits transfer.
 # Same commands run locally and in CI.
 
-.PHONY: help install lint fix test coverage-gate mypy e2e
+.PHONY: help install lint fix test coverage-gate mypy e2e sync sync-check
 
 .DEFAULT_GOAL := help
 
@@ -15,6 +15,8 @@ help:
 	@echo "  coverage-gate Pytest with coverage (fail under 80%)"
 	@echo "  mypy          Static types, strict (zero errors)"
 	@echo "  e2e           Live GitHub proof (needs GH_TOKEN, self-cleaning)"
+	@echo "  sync          Regenerate harness view from canonical skills (as boot does)"
+	@echo "  sync-check    Canonical -> harness skill sync is up to date"
 
 install:
 	pip install --user -e . -r requirements-dev.txt
@@ -38,3 +40,9 @@ mypy:
 
 e2e:
 	python3 -m pytest tests/e2e/ -v
+
+sync:
+	python3 scripts/ai-tools/sync_skills.py
+
+sync-check:
+	python3 scripts/ai-tools/sync_skills.py --check

@@ -215,3 +215,29 @@ def test_rotated_credentials_rewrite_stale_conf(tmp_path):
     drive2 = GoogleDrive(rotated, runner=FakeSyncRunner(), config_path=conf)
     drive2._ensure_configured()
     assert "client_secret = sec-2" in conf.read_text(encoding="utf-8")
+
+
+def test_rclone_refreshed_token_survives_resync(tmp_path):
+    import json as _json
+
+    conf = tmp_path / "rclone.conf"
+    drive = GoogleDrive(_complete_creds(), runner=FakeSyncRunner(), config_path=conf)
+    drive._ensure_configured()
+    # Simulate rclone refreshing the cached access token in place.
+    text = conf.read_text(encoding="utf-8")
+    token = _json.loads(next(line for line in text.splitlines() if line.startswith("token = "))[8:])
+    token["access_token"] = "fresh-from-google"  # noqa: S105 - test fixture token, not a credential
+    token["expiry"] = "2031-01-01T00:00:00Z"
+    conf.write_text(
+        "\n".join(
+            line if not line.startswith("token = ") else f"token = {_json.dumps(token)}"
+            for line in text.splitlines()
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    before = conf.stat().st_mtime_ns
+    drive._ensure_configured()
+    after = conf.read_text(encoding="utf-8")
+    assert "fresh-from-google" in after  # not clobbered back to the expired token
+    assert conf.stat().st_mtime_ns == before

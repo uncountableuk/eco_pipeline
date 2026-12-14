@@ -126,9 +126,6 @@ class TableSet(_TableSet):
             self._conn = sqlite3.connect(str(path))
             self._conn.execute("PRAGMA foreign_keys = ON")
             ensure_schema(self._conn)
-            if not self._internal:
-                # Direct client write: predicate-unreceipted until a receipt lands.
-                self._tableset._unreceipted_write = True
             for table in self._tableset._tables.values():
                 if not table.ordered_sources():
                     # Managed-only table: create from its spec so clients never
@@ -147,6 +144,10 @@ class TableSet(_TableSet):
             try:
                 if exc_type is None:
                     self._conn.commit()
+                    if not self._internal:
+                        # Committed client write: predicate-unreceipted until
+                        # a receipt lands (rollbacks change nothing on disk).
+                        self._tableset._unreceipted_write = True
                 else:
                     self._conn.rollback()
             finally:
@@ -232,6 +233,11 @@ class TableSet(_TableSet):
                 for table in tables:
                     for bound in table.ordered_sources():
                         bound.source.bind_log(self._log)
+                        if self._clock is not None:
+                            # Pipeline clock wins when set; an explicit source
+                            # clock (e.g. ZippedCSV(clock=...)) survives
+                            # clock-less runs.
+                            bound.source.bind_clock(self._clock)
                 for table in tables:
                     rawloads = [
                         RawLoad(

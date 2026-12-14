@@ -79,9 +79,14 @@ class Pipeline(_Pipeline):
         self._clock = clock
         # Logs default dev-aware (never mix dev runs into the prod tree).
         # To ride the exit_sync upload, pass a dir under a synced folder
-        # (e.g. logs_dir="gdrive/logs" in prod, "gdrive-dev/logs" in dev).
+        # (e.g. logs_dir="gdrive/logs" — auto-rerouted to "gdrive-dev/logs"
+        # in dev, same "-dev" convention as folders).
         default_logs = "logs-dev" if dev_mode else "logs"
         resolved_logs = Path(logs_dir) if logs_dir is not None else Path(default_logs)
+        if dev_mode and not resolved_logs.is_absolute():
+            parts = resolved_logs.parts
+            if parts and not parts[0].endswith("-dev"):
+                resolved_logs = Path(parts[0] + "-dev", *parts[1:])
         if not resolved_logs.is_absolute():
             resolved_logs = self._data_root / resolved_logs
         root = self._data_root.resolve()

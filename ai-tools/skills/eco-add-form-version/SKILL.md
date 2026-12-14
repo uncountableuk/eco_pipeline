@@ -36,15 +36,28 @@ Add the golden fixture (small anonymised CSV in → expected JSON out) and run
 the suite: new version green, old versions untouched.
 
 **[eco-add-form-version · Step 3: freeze ceremony]** Retire the previous live
-package with `tableset.freeze_collapse(version)` (Slice 4): the dated directory
-is kept as the frozen set, later edits to it are rejected (`frozen` bindings
-are drift-checked), and the new version becomes the only live one. Multi-branch
-tables freeze atomically — all branches of the package in one call.
+package with `tableset.freeze_collapse(version)` (Slice 4): the standard
+ceremony promotes the single static `source_packages/<version>.zip`,
+logs/removes superseded dated zips, flips `versions.frozen = 1`, and
+requires updating the Python `DataSource` registration from
+`zip_dir=..., frozen=False` to `zip_file="source_packages/<version>.zip"`,
+`frozen=True`. (The `allow_partial=True` fallback keeps the dated
+directory as the frozen set instead — explicit opt-in, never the
+default.) Multi-branch tables freeze atomically — all branches of the
+package in one call.
 
 **[eco-add-form-version · Step 4: verify]** Ordered replay equivalence: reload
 all versions from scratch and confirm the standard tables match the pre-ceremony
 state plus the new version's rows (`logical_state_hash` moves only where the new
 rows land). Post the freeze receipt + replay evidence to the issue.
+
+## Options (surface the relevant ones at every step)
+
+- Header diff ambiguous (renamed vs added) → ask the ecologist what changed in the field app, then map.
+- Golden mismatch on old versions → stop: the new version must not move old rows; fix the map.
+- Freeze window disputed (when the old package retires) → set the cutover date in the issue, freeze then.
+- Done and approved → register, freeze, verify with replay evidence.
+- Talk about the process → `pause`. Leave entirely → `abort`.
 
 ## Rules
 

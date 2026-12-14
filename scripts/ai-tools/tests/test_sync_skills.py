@@ -355,6 +355,20 @@ def check_upstream_project_skills_stay_home():
     assert resolved["changelog"][0].parent.parent.parent == local.parent.parent
 
 
+def test_upstream_pointer_file_used_when_flag_omitted():
+    from sync_skills import default_upstream
+
+    case_dir = SCRATCH_BASE / "upstream-pointer"
+    if case_dir.exists():
+        rmtree(case_dir)
+    (case_dir / "ai-tools").mkdir(parents=True)
+    assert default_upstream(case_dir) is None
+    (case_dir / "ai-tools" / "upstream.txt").write_text(
+        "# comment\n\n../eco_pipeline/ai-tools/skills\n", encoding="utf-8"
+    )
+    assert default_upstream(case_dir) == "../eco_pipeline/ai-tools/skills"
+
+
 def check_upstream_prefers_upstream_generics():
     case_dir = SCRATCH_BASE / "upstream-resolve"
     if case_dir.exists():
@@ -422,6 +436,7 @@ CASES = [
     ("upstream shadow is loud", check_upstream_shadow_is_loud),
     ("upstream missing falls back", check_upstream_missing_falls_back_with_warning),
     ("upstream project skills stay home", check_upstream_project_skills_stay_home),
+    ("upstream pointer file", test_upstream_pointer_file_used_when_flag_omitted),
 ]
 
 

@@ -501,7 +501,20 @@ class RawStore:
                 )
         _flush()
 
-        if frozen == 1 and self._log is not None:
+        # Frozen-version accounting (the scope-frozen short-circuit returns
+        # before streaming, so reaching here with frozen == 1 means a
+        # mistaken frozen=False scope rejected every row).
+        if frozen == 1 and counts["rejected_frozen"] and self._log is not None:
+            self._log.warn(
+                "FROZEN_WRITE_REJECTED",
+                f"rejected {counts['rejected_frozen']} rows for frozen {src.table}/{src.version}",
+                {
+                    "table": src.table,
+                    "version": src.version,
+                    "rejected": counts["rejected_frozen"],
+                },
+            )
+        elif frozen == 1 and self._log is not None:
             self._log.info(
                 "HASH_IDENTICAL_SKIP",
                 "already frozen",

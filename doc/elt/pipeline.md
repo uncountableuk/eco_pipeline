@@ -19,8 +19,9 @@ deliberately no global dev folder on the pipeline.)
 `dev_mode` reroutes every registered local dir to its dev counterpart (fail-loud if any
 dev remote equals its prod remote). `pipe` builds `log` (`RunLog`, threaded with the
 injected `Clock`); the log home defaults dev-aware (`logs/` vs `logs-dev/`, never
-mixed) and accepts an explicit `logs_dir` — point it under a synced folder to ride
-the exit-sync upload. Tablesets hold their
+mixed) and accepts an explicit `logs_dir` — a relative `logs_dir` under a synced
+folder (e.g. `gdrive/logs`) rides the exit-sync upload and is auto-rerouted to the
+`-dev` tree in dev mode. Tablesets hold their
 own connections, all sharing the injected clock. Test doubles inject via the three protocol
 params — never by monkeypatching.
 

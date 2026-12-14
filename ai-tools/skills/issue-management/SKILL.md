@@ -68,7 +68,7 @@ on their own for any repo-touching task. Standard tooling only: `git`,
    listed); (f) close the associated issue explicitly — merges into
    non-default branches do NOT auto-close it: post a closing comment
    (merge commit, gate evidence) then `gh issue close MMM`; (g) re-run
-   `python3 scripts/ai-tools/sync_skills.py` and `--check` so the
+   `make sync` and `make sync-check` so the
    generated tree (gitignored) never goes stale on containers that are
    not rebuilt — never re-sync mid-issue while skills are still under
    development; (h) report the end state and wait for explicit operator
@@ -90,4 +90,3 @@ on their own for any repo-touching task. Standard tooling only: `git`,
    the engine PR first, then the consumer PR, verifying integration
    after each. Never merge a consumer PR that depends on unmerged
    engine work.
-   Never merge a GG PR that depends on unmerged eco work.

@@ -337,3 +337,37 @@ def test_frozen_replay_never_touches_live_fetch(conn):
         ]
     )
     assert (report.inserted, report.updated, report.rejected_frozen) == (0, 0, 0)
+
+
+def test_mistaken_unfrozen_scope_warns_frozen_write_rejected(conn):
+    from tests.fakes import FakeLog
+
+    log = FakeLog()
+    store = RawStore(conn, clock=ManualClock(), log=log)
+    store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=DictSource([{"id": "A"}]),
+                pk_rule=ID,
+                member="v1.csv",
+                frozen=True,
+            )
+        ]
+    )
+    log.calls.clear()
+    report = store.load(
+        [
+            RawLoad(
+                table="surveys",
+                version="v1",
+                source=DictSource([{"id": "B"}]),
+                pk_rule=ID,
+                member="v1.csv",
+                frozen=False,  # mistaken: version is already frozen
+            )
+        ]
+    )
+    assert report.rejected_frozen == 1
+    assert log.codes("WARN") == ["FROZEN_WRITE_REJECTED"]

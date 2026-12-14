@@ -47,6 +47,9 @@ drop candidates, never hash-excluded identity). Do not guess headers.
 - `FieldSpec` per column: `str`/`int`/`float`/`bool`/`date`/`datetime`/`media_ref`;
   PKs non-nullable; parent links as `fk` with an explicit `on_orphan`
   (`fail` default — quarantine/drop only on request, never cascade).
+  NOTE: `fk`/`on_orphan` land in Slice 2 and multi-branch `branch`
+  support in Slice 2.5 — until those merge, model branches as suffixed
+  versions and enforce parentage in `map_fn` (fail loudly on orphans).
 - `pk_rule` per version (system id columns, never free text), `merge_policy`
   per version (`first_version_wins` for cumulative re-exports,
   `latest_version_wins` for live edits, `append_only` for history).
@@ -65,6 +68,14 @@ drop candidates, never hash-excluded identity). Do not guess headers.
 **[eco-design-pipeline · Step 5: gates]** `make lint` (ruff incl. `S`), `make mypy`
 strict, full suite green, coverage at the profile bar — per `testing` and
 `implementation`. Post evidence to the issue; operator merges.
+
+## Options (surface the relevant ones at every step)
+
+- Survey shape unclear → quiz again with a concrete example row, then proceed.
+- Sample export messy (junk columns, odd dates) → record drop/parse rules in the factory map, never in the engine.
+- Hierarchy disputed (what repeats inside what) → sketch the smallest hierarchy that fits the sample; grow later.
+- Done and approved → scaffold the TableSet + goldens, run the dev smoke.
+- Talk about the process → `pause`. Leave entirely → `abort`.
 
 ## Rules
 

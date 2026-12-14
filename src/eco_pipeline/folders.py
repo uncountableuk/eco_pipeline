@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -157,6 +158,28 @@ class GoogleDrive(_CloudProvider):
             f"token = {json.dumps(token)}\n"
         )
 
+    def _config_identity(self, text: str) -> tuple[str, str, str] | None:
+        """Identity that triggers a rewrite: (client_id, client_secret, refresh_token).
+
+        Returns None when the file is missing or unparseable. rclone refreshes
+        the cached access_token/expiry in place on every run — those fields
+        must never trigger a rewrite, or we'd clobber rclone's live token
+        back to the expired one on every sync.
+        """
+        cid = re.search(r"^client_id\s*=\s*(.+?)\s*$", text, re.MULTILINE)
+        secret = re.search(r"^client_secret\s*=\s*(.+?)\s*$", text, re.MULTILINE)
+        token_match = re.search(r"^token\s*=\s*(\{.*\})\s*$", text, re.MULTILINE)
+        if not (cid and secret and token_match):
+            return None
+        try:
+            token = json.loads(token_match.group(1))
+        except ValueError:
+            return None
+        refresh = token.get("refresh_token") if isinstance(token, dict) else None
+        if not isinstance(refresh, str) or not refresh:
+            return None
+        return (cid.group(1), secret.group(1), refresh)
+
     def _ensure_configured(self) -> None:
         path = self._config_file()
         desired = self._render_config()
@@ -168,13 +191,16 @@ class GoogleDrive(_CloudProvider):
                 "rclone not configured (OAuth client id/secret/token missing). "
                 "Set GOOGLE_DRIVE_CLIENT_ID/_SECRET/_OAUTH_TOKEN_B64 and retry."
             )
+        wanted = self._config_identity(desired)
+        if wanted is None:  # pragma: no cover - _render_config always yields identity
+            raise RuntimeError("rclone not configured (rendered config has no identity).")
         if path.exists():
             try:
-                if path.read_text(encoding="utf-8") == desired:
-                    return  # fresh already; leave mtime alone
+                if self._config_identity(path.read_text(encoding="utf-8")) == wanted:
+                    return  # same credentials; leave rclone's refreshed token alone
             except OSError:
                 pass
-        # Missing or rotated credentials: (re)write from the current env.
+        # Missing, corrupt, or rotated credentials: (re)write from the current env.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(desired, encoding="utf-8")
         with suppress(OSError):

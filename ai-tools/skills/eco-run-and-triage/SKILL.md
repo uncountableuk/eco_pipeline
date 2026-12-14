@@ -53,6 +53,15 @@ version. Resolved rows are fixed by a new run superseding them, not by
 deleting quarantine rows. Unresolvable rows stay quarantined and loudly
 listed — silent drops are the only failure.
 
+## Options (surface the relevant ones at every step)
+
+- Dev or prod unclear → ask explicitly; never assume. Default to dev.
+- Second writer detected (lock held, parallel run) → refuse the run, never queue behind it.
+- Quarantine rows need eyes → list table/version/counts + first payloads, propose source fixes, stop.
+- Live failure (`TRANSFORM_VALIDATION_FAILED`, `RUN_FAILED`) → cite the receipt and span, propose the fix as a new issue.
+- Clean run → post the receipt summary and stop.
+- Talk about the process → `pause`. Leave entirely → `abort`.
+
 ## Rules
 
 - Secrets stay redacted: `RunLog` scrubs centrally, but triage output

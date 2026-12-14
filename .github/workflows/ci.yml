@@ -41,5 +41,8 @@ jobs:
       - name: Tests (pytest, zero skipped)
         run: make test
 
+      - name: Skills sync check (generated harness matches canonical)
+        run: make sync-check
+
       - name: Coverage gate (80%+)
         run: make coverage-gate

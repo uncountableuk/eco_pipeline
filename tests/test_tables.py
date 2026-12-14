@@ -765,3 +765,44 @@ def test_unrecorded_write_breaks_consumability_until_receipt(tmp_path):
     assert tableset.is_consumable() is False
     tableset.record_managed_write("rogue", inserted=0)
     assert tableset.is_consumable() is True
+
+
+def test_run_tables_binds_pipeline_clock_to_sources(tmp_path):
+    from eco_pipeline.pipeline import Pipeline as _ConcretePipeline
+
+    clock = ManualClock()
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    pipe = _ConcretePipeline(
+        tmp_path / "data",
+        run_label="clock",
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=clock,
+    )
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    source = DictSource([{"id": "A"}])
+    _wired_table(tableset, rows=[{"id": "A"}])
+    tableset.load_all()
+    assert getattr(source, "_clock", None) is None  # unregistered double untouched
+    for table in tableset._tables.values():
+        for bound in table.ordered_sources():
+            assert bound.source._clock is clock
+
+
+def test_pipeline_logs_dir_reroutes_inside_synced_tree(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path, logs_dir="gdrive/logs")
+    assert pipe.log.path.parent == tmp_path / "data" / "gdrive" / "logs"
+    dev, _, _, _ = _pipe(tmp_path, dev_mode=True, logs_dir="gdrive/logs")
+    assert dev.log.path.parent == tmp_path / "data" / "gdrive-dev" / "logs"
+
+
+def test_rolled_back_write_keeps_consumability(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _wired_table(tableset, rows=[{"id": "A"}])
+    tableset.load_all()
+    assert tableset.is_consumable() is True
+    with pytest.raises(RuntimeError, match="boom"), tableset.write_connection() as conn:
+        conn.execute("CREATE TABLE rogue (id TEXT)")
+        raise RuntimeError("boom")
+    assert tableset.is_consumable() is True  # rollback changed nothing on disk

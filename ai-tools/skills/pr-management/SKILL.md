@@ -85,6 +85,6 @@ Close-out owns the rest — see `issue-management`
 (`ai-tools/skills/issue-management/SKILL.md`) rule 5 (verify `MERGED`
 remotely, pull, delete branch local + remote, close issue explicitly,
 report end state). As part of close-out, re-run
-`python3 scripts/ai-tools/sync_skills.py` and `--check` so the generated
+`make sync` and `make sync-check` so the generated
 tree (gitignored) never goes stale on containers that are not rebuilt —
 never re-sync mid-issue while skills are still under development.

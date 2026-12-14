@@ -125,6 +125,11 @@ class FileSource(EmitsRunLog, ABC):
         super().__init__()
         self.folder = folder
 
+    def bind_clock(self, clock: Clock | None) -> Any:
+        """Bind the run's Clock for time-dependent sources; returns self for chaining."""
+        self._clock: Clock | None = clock
+        return self
+
     def _base_dir(self) -> Path:
         """Resolve paths against the registered folder (cwd when unbound)."""
         if self.folder is None:
@@ -166,11 +171,6 @@ class LiveFileSource(FileSource):
     """FileSource with a fetch rule evaluated against the local dir."""
 
     fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day"
-
-    def bind_clock(self, clock: Clock | None) -> Any:
-        """Bind the run's Clock for dated-pull names; returns self for chaining."""
-        self._clock: Clock | None = clock
-        return self
 
     def _today(self) -> str:
         """Injectable today: bound Clock in prod/tests, system when unbound."""
@@ -373,11 +373,25 @@ class Pipeline:
         release_adapter_factory: ReleaseAdapterFactory | None = None,
         sync_runner: SyncRunner | None = None,
         clock: Clock | None = None,
+        logs_dir: str | Path | None = None,
     ) -> None:
         raise NotImplementedError(_STUB)
 
     @property
     def log(self) -> RunLog:
+        raise NotImplementedError(_STUB)
+
+    def tableset(self, name: str) -> TableSet:
+        raise NotImplementedError(_STUB)
+
+    def media_archive(self, archive_id: str) -> MediaArchive:
+        raise NotImplementedError(_STUB)
+
+    @property
+    def cloud_folders(self) -> Sequence[CloudFolder]:
+        raise NotImplementedError(_STUB)
+
+    def cloud_folder(self, local_name: str) -> CloudFolder:
         raise NotImplementedError(_STUB)
 
     def register_tableset(

@@ -39,6 +39,7 @@ import sys
 from pathlib import Path
 
 CANONICAL_SUBDIR = Path("ai-tools/skills")
+UPSTREAM_FILE = Path("ai-tools/upstream.txt")
 GENERATED_SUBDIR = Path(".opencode/skills")
 FRAGMENTS_DIRNAME = "_shared"
 SKILL_FILENAME = "SKILL.md"
@@ -49,7 +50,7 @@ HEADER_TEMPLATE = (
     "<!-- GENERATED — do not edit. "
     "Source: {source}. "
     "Edit the canonical file, then re-run: "
-    "python3 scripts/ai-tools/sync_skills.py -->\n"
+    "make sync -->\n"
 )
 
 CONTEXT_HEADER_TEMPLATE = (
@@ -446,6 +447,23 @@ def check_agent_context(root):
     return []
 
 
+def default_upstream(root):
+    """Repo-local upstream pointer (`ai-tools/upstream.txt`, if present).
+
+    Lets bare `make sync` / boot scripts work without flags: the file holds
+    the upstream skills dir relative to the repo root (one line, `#`
+    comments and blanks ignored). Explicit `--upstream` always wins.
+    """
+    pointer = root / UPSTREAM_FILE
+    if not pointer.is_file():
+        return None
+    for line in pointer.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -473,7 +491,10 @@ def main(argv=None):
     root = find_repo_root(args.root)
     canonical = root / CANONICAL_SUBDIR
     generated = root / GENERATED_SUBDIR
-    upstream = Path(args.upstream) if args.upstream else None
+    upstream_arg = args.upstream or default_upstream(root)
+    upstream = Path(upstream_arg) if upstream_arg else None
+    if upstream is not None and not upstream.is_absolute():
+        upstream = root / upstream
     extra = [upstream] if upstream and upstream.is_dir() else []
 
     if args.list_projects:
