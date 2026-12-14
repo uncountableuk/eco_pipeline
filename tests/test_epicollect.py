@@ -45,9 +45,10 @@ def _spec() -> EpicollectPullSpec:
 class _Session:
     """Scriptable stub: token POSTs counted, GETs dispatched by URL."""
 
-    def __init__(self, get_handler=None, token="tok-123"):  # noqa: S107 - stub default, not a credential
+    def __init__(self, get_handler=None, token="tok-123", media=None):  # noqa: S107 - stub defaults, not credentials
         self._get_handler = get_handler or (lambda url, headers: _Response(text=SURVEY_CSV))
         self._token = token
+        self._media = media
         self.posts: list[str] = []
         self.gets: list[str] = []
 
@@ -57,6 +58,11 @@ class _Session:
 
     def get(self, url, headers=None, timeout=None):
         self.gets.append(url)
+        if self._media is not None and "export/media" in url:
+            name = url.rsplit("name=", 1)[-1]
+            if name in self._media:
+                return _Response(content=self._media[name])
+            return _Response(status=404)
         return self._get_handler(url, headers)
 
 
@@ -242,3 +248,68 @@ def test_token_response_without_token_raises(tmp_path):
     session.post = lambda url, data=None, timeout=None: _Response(json_data={})
     with pytest.raises(RuntimeError, match="access_token"):
         EpicollectProject(_creds(), session).pull_adapter(_spec()).get_zip(tmp_path / "o.zip")
+
+
+class _FakeLog:
+    """RunLog double: records (level, code, message, data)."""
+
+    def __init__(self):
+        self.records = []
+
+    def info(self, code, message="", data=None, **ctx):
+        self.records.append(("INFO", code, message, {**(data or {}), **ctx}))
+
+    def warn(self, code, message="", data=None, **ctx):
+        self.records.append(("WARN", code, message, {**(data or {}), **ctx}))
+
+
+def _logged_project(session, log=None):
+    from eco_pipeline.epicollect import EpicollectCredentials, EpicollectProject
+
+    log = log if log is not None else _FakeLog()
+    project = EpicollectProject(
+        EpicollectCredentials("cid", "s3cret", "test-slug"), session=session, log=log
+    )
+    return project, log
+
+
+def test_unbound_project_stays_silent(tmp_path):
+    from eco_pipeline.epicollect import EpicollectProject
+
+    project = EpicollectProject(_creds(), session=_entries_session(media={"a.jpg": b"b"}))
+    project.pull_adapter(_spec()).get_zip(tmp_path / "o.zip")
+    assert project.download("a.jpg", tmp_path / "a.jpg") is True
+
+
+def test_every_call_emits_through_the_run_log(tmp_path):
+    session = _entries_session(media={"a.jpg": b"bytes"})
+    project, log = _logged_project(session)
+    project.pull_adapter(_spec()).get_zip(tmp_path / "o.zip")
+    assert project.download("a.jpg", tmp_path / "a.jpg") is True
+    assert project.download("gone.jpg", tmp_path / "g.jpg") is False
+    codes = [code for _, code, _, _ in log.records]
+    assert codes.count("EPICOLLECT_TOKEN_REFRESHED") == 1  # shared token, one fetch
+    assert codes.count("EPICOLLECT_EXPORT_FETCHED") == 2  # one per spec entry
+    assert codes.count("EPICOLLECT_PULL_PACKED") == 1
+    assert codes.count("EPICOLLECT_MEDIA_FETCHED") == 1
+    assert codes.count("EPICOLLECT_MEDIA_MISSING") == 1
+    packed = next(d for _, c, _, d in log.records if c == "EPICOLLECT_PULL_PACKED")
+    assert packed["entries"] == 2 and packed["bytes"] > 0
+    assert "s3cret" not in str(log.records)  # secrets never ride the log
+
+
+def test_rate_limit_wait_is_warned(tmp_path):
+    from eco_pipeline.epicollect import EpicollectExport
+
+    attempts = {"n": 0}
+
+    def handle(url, headers):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return _Response(status=429)
+        return _Response(text=SURVEY_CSV)
+
+    project, log = _logged_project(_Session(get_handler=handle))
+    project.export_csv(EpicollectExport("form", "r", "f.csv"), "2026-05-01", "2026-05-31")
+    warns = [r for r in log.records if r[0] == "WARN" and r[1] == "EPICOLLECT_RATE_LIMITED"]
+    assert len(warns) == 1 and warns[0][3]["wait_s"] == 6

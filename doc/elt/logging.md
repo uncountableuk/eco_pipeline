@@ -45,7 +45,11 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 `TRANSFORM_VALIDATION_FAILED (ERROR)` · `PARITY_MISMATCH (ERROR)` ·
 `FETCH_REUSED_TODAY (INFO)` · `FREEZE_COLLAPSE (INFO)` · `SCHEMA_MIGRATION (WARN)` ·
 `RUN_FAILED (ERROR)` · `QUARANTINE_ROW (WARN)` · `ORPHAN_ROW_DROPPED (INFO)` ·
-`TRANSFORM_SCOPED (INFO)` · `LOG_PRUNED (INFO)`.
+`TRANSFORM_SCOPED (INFO)` · `LOG_PRUNED (INFO)` ·
+`EPICOLLECT_TOKEN_REFRESHED (INFO)` · `EPICOLLECT_PROJECT_FETCHED (INFO)` ·
+`EPICOLLECT_EXPORT_FETCHED (INFO)` · `EPICOLLECT_PULL_PACKED (INFO)` ·
+`EPICOLLECT_MEDIA_FETCHED (INFO)` · `EPICOLLECT_MEDIA_MISSING (INFO)` ·
+`EPICOLLECT_RATE_LIMITED (WARN)`.
 Routine ballast skips log at INFO (thousands of normal skips must
 never train anyone to ignore warnings); `ERROR` always fails the run. Consumers map codes →
 actions (see GG `ecologist-skills.md`).
