@@ -31,6 +31,7 @@ DOCUMENTED = {
     "ORPHAN_ROW_DROPPED": "INFO",
     "TRANSFORM_SCOPED": "INFO",
     "LOG_PRUNED": "INFO",
+    "PRUNE_REMOTE": "INFO",
     "EPICOLLECT_TOKEN_REFRESHED": "INFO",
     "EPICOLLECT_PROJECT_FETCHED": "INFO",
     "EPICOLLECT_EXPORT_FETCHED": "INFO",
@@ -57,3 +58,34 @@ def test_project_codes_live_outside_registry():
     assert not is_project_code("BALLAST_SKIP")
     assert is_engine_code("BALLAST_SKIP")
     assert not is_engine_code("GG_CORRECTION_APPLIED")
+
+
+def test_every_emitted_engine_code_is_registered():
+    """AST tripwire: every uppercase code literal passed to a log sink exists.
+
+    Catches unregistered emissions like the `PRUNE_REMOTE` gap at the source
+    instead of at runtime (sinks never validate — the registry is the contract).
+    """
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src" / "eco_pipeline"
+    emitted: set[tuple[str, str]] = set()
+    for path in sorted(src.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            if node.func.attr not in ("info", "warn", "error", "_emit") or not node.args:
+                continue
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                code = first.value
+                if code.isupper() and code.replace("_", "").isalnum():
+                    emitted.add((path.name, code))
+    unknown = sorted(
+        f"{code} ({fname})"
+        for fname, code in emitted
+        if not is_project_code(code) and code not in ENGINE_CODES
+    )
+    assert not unknown, f"unregistered engine log codes: {unknown}"

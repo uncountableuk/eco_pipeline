@@ -33,6 +33,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from eco_pipeline.interfaces import Clock
 from eco_pipeline.runlog import RunLog
 
 TOKEN_URL = "https://five.epicollect.net/api/oauth/token"  # noqa: S105 - endpoint URL, not a credential
@@ -144,12 +145,14 @@ class EpicollectProject:
         session: Any = None,
         log: RunLog | None = None,
         max_media_age_days: int | None = None,
+        clock: Clock | None = None,
     ) -> None:
         self.credentials = credentials
         self._session = session
         self._token: str | None = None
         self._log = log
         self._max_media_age_days = max_media_age_days
+        self._clock = clock
 
     def bind_log(self, log: RunLog) -> EpicollectProject:
         """Attach the run log after construction (client wires pipe.log here)."""
@@ -269,7 +272,11 @@ class EpicollectProject:
         if self._max_media_age_days is not None and captured_at is not None:
             try:
                 captured = date.fromisoformat(captured_at)
-                age_days = (datetime.now(UTC).date() - captured).days
+                if self._clock is not None:
+                    today = self._clock.utcnow().date()
+                else:
+                    today = datetime.now(UTC).date()
+                age_days = (today - captured).days
             except ValueError:
                 captured, age_days = None, None
             if age_days is not None and age_days > self._max_media_age_days:

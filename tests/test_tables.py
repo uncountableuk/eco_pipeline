@@ -1081,6 +1081,36 @@ def test_scoped_transform_upserts_without_deleting(tmp_path):
             conn.close()
 
 
+def test_scoped_transform_matches_full_run_options(tmp_path):
+    """Scoped transforms migrate on drift and rebuild views like full loads."""
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items",
+        schema=[FieldSpec("id", "str", nullable=False, pk=True)],
+        evolve=True,
+    )
+    src = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows],
+        frozen=False,
+    )
+    table.data_source_load_order(src)
+    tableset.register_view("v_items", "SELECT id FROM items")
+    tableset.load_all()
+    table._spec.append(FieldSpec("note", "str"))
+    table.transform_scoped("v1", pks=["A"])
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id, note FROM items").fetchall() == [("A", None)]
+            assert conn.execute("SELECT id FROM v_items").fetchall() == [("A",)]
+        finally:
+            conn.close()
+
+
 def test_scoped_transform_rejects_unknown_version_and_pks(tmp_path):
     pipe, _, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")
@@ -1280,6 +1310,50 @@ def test_frozen_unparseable_values_pass_through_verbatim(tmp_path):
         conn = sqlite3.connect(db_path)
         try:
             assert conn.execute("SELECT pct, day FROM items").fetchall() == [("20-30%", "someday")]
+        finally:
+            conn.close()
+
+
+def test_frozen_valid_values_normalise_like_live(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("at", "datetime"),
+            FieldSpec("meta", "json"),
+        ],
+    )
+
+    def _passthrough(rows):
+        return [
+            {
+                "id": r["id"],
+                "at": r["at"],
+                "meta": r["meta"],
+                "__source_pk__": r["__source_pk__"],
+            }
+            for r in rows
+        ]
+
+    v1 = table.register_data_source(
+        version="v1",
+        source=DictSource(
+            [{"id": "A", "at": "2026-05-17T00:00:00.000Z", "meta": '{"b": 1, "a": 2}'}]
+        ),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=True,
+    )
+    table.data_source_load_order(v1)
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT at, meta FROM items").fetchall() == [
+                ("2026-05-17T00:00:00+00:00", '{"a":2,"b":1}')
+            ]
         finally:
             conn.close()
 

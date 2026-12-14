@@ -106,10 +106,12 @@ class FakeReleaseAdapter:
 class FakeReleaseAdapterFactory:
     """Maps each db_id to a temp file; records publish/abort events."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, remote: Sequence[str] = ()) -> None:
         self.root = root
         self.events: list[tuple[str, str]] = []
         self.handles: dict[str, FakeReleaseAdapter] = {}
+        self.remote = set(remote)
+        self.remote_probes: list[str] = []
 
     def __call__(self, db_id: str):
         if db_id not in self.handles:
@@ -118,6 +120,10 @@ class FakeReleaseAdapterFactory:
 
     def exists(self, db_id: str) -> bool:
         return (self.root / f"{db_id}.sqlite").exists()
+
+    def remote_exists(self, db_id: str) -> bool:
+        self.remote_probes.append(db_id)
+        return db_id in self.remote
 
 
 class FakeSyncRunner:

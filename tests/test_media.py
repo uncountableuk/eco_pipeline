@@ -99,6 +99,75 @@ def _backfill_all(tableset, rows):
     return tableset.media.backfill()
 
 
+def test_placeholders_dir_reroutes_in_dev_mode(tmp_path):
+    from eco_pipeline.pipeline import Pipeline
+
+    for dev_mode, expect in (
+        (True, "gdrive-dev/images/placeholders"),
+        (False, "gdrive/images/placeholders"),
+    ):
+        pipe = Pipeline(
+            tmp_path / "data",
+            run_label="media-dev",
+            dev_mode=dev_mode,
+            release_adapter_factory=FakeReleaseAdapterFactory(tmp_path / "releases"),
+            sync_runner=FakeSyncRunner(),
+            clock=ManualClock(),
+        )
+        archive = pipe.register_media_archive(
+            "survey-media",
+            source_adapter=_StubMedia(),
+            placeholders_dir="gdrive/images/placeholders",
+        )
+        assert Path(archive.placeholders_dir) == tmp_path / "data" / expect
+
+
+def test_remote_exists_reports_factory_support_and_errors(tmp_path):
+    from eco_pipeline.media import MediaArchive
+
+    present = MediaArchive(
+        "survey-media",
+        release_adapter_factory=FakeReleaseAdapterFactory(
+            tmp_path / "releases", remote={"survey-media-0001"}
+        ),
+    )
+    assert present.remote_exists(1) is True
+    assert present.remote_exists(2) is False
+
+    class _Flaky:
+        def remote_exists(self, db_id):
+            raise ConnectionError("offline")
+
+    flaky = MediaArchive("survey-media", release_adapter_factory=_Flaky())
+    assert flaky.remote_exists(1) is False
+
+    class _Legacy:
+        pass
+
+    legacy = MediaArchive("survey-media", release_adapter_factory=_Legacy())
+    assert legacy.remote_exists(1) is False
+
+
+def test_discover_seqs_falls_back_to_remote_probe(tmp_path):
+    from types import SimpleNamespace
+
+    from eco_pipeline.media import MediaArchive, MediaService
+
+    factory = FakeReleaseAdapterFactory(
+        tmp_path / "releases", remote={"survey-media-0001", "survey-media-0002"}
+    )
+    archive = MediaArchive("survey-media", release_adapter_factory=factory)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE media_index (archive_name TEXT)")
+        conn.commit()
+        seqs = MediaService(SimpleNamespace())._discover_seqs(conn, archive)
+    finally:
+        conn.close()
+    assert seqs == [1, 2]
+    assert factory.remote_probes[0] == "survey-media-0001"
+
+
 def test_backfill_downloads_serves_and_triages(tmp_path):
     adapter = _StubMedia(
         blobs={"a.jpg": b"a-bytes", "p.jpg": b"known-placeholder"},

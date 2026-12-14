@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- Pre-PR audit pass (eco#8): `freeze_collapse` aborts with the missing-PK
+  list unless the newest dated zip covers every staged `raw.source_pk`
+  (explicit `allow_partial=True` bypass), and freeze/`delete_today_package`
+  deletions propagate to the remote (a copy-only pull would otherwise
+  resurrect them); `register_media_archive` dev-reroutes a relative
+  `placeholders_dir` like `logs_dir`; `PRUNE_REMOTE` registered in
+  `codes.py` + `logging.md` + registry AST tripwire; frozen valid values
+  normalise before verbatim fallback; `transform_scoped` matches full-load
+  options (media date field, drift mode, views); no more pre-published empty
+  `seq + 1` shards; injectable `Clock` for the Epicollect age gate; blank-index
+  shard discovery falls back to an explicit error-swallowing remote probe
+  (`remote_exists`, never inside the side-effect-free `exists`).
+
 ### Added
 - Slice 2: `FieldSpec` `json` type (canonical validation) + logical `fk`
   with topological build order and explicit `on_orphan`

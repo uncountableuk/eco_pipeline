@@ -7,9 +7,13 @@ and offers the managed-write escape hatch with mandatory receipts.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
+import shutil
 import sqlite3
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -39,6 +43,50 @@ from eco_pipeline.runlog import RunLog
 _VALID_MERGE = ("first_version_wins", "latest_version_wins", "append_only")
 _VALID_ON_ERROR = ("fail", "quarantine")
 _VALID_ON_ORPHAN = ("fail", "quarantine", "drop")
+
+
+def _newest_zip_pks(
+    newest: Path, csv_file: str, pk_rule: Callable[[Mapping[str, Any]], str]
+) -> set[str]:
+    """PKs of one zip member (same row shaping as ``ZippedCSV.load_records``)."""
+    try:
+        archive = zipfile.ZipFile(newest)
+    except FileNotFoundError:
+        raise ValueError(f"freeze gap-check: zip not found: {newest}") from None
+    try:
+        member = archive.open(csv_file)
+    except KeyError:
+        archive.close()
+        raise ValueError(f"{newest}: member {csv_file!r} not in zip") from None
+    pks: set[str] = set()
+    with archive, member, io.TextIOWrapper(member, encoding="utf-8-sig", newline="") as text:
+        for ordinal, row in enumerate(csv.DictReader(text)):
+            record = {key: ("" if value is None else value) for key, value in row.items()}
+            try:
+                pks.add(pk_rule(record))
+            except Exception as exc:
+                raise ValueError(
+                    f"{newest}:{csv_file} row {ordinal}: pk_rule failed: {exc}"
+                ) from exc
+    return pks
+
+
+def _delete_local_and_remote(
+    source: FileSource, path: Path, removed: list[str], removed_remote: list[str]
+) -> None:
+    """Unlink one file locally and on its cloud folder (``rclone copy`` never deletes)."""
+    path.unlink()
+    removed.append(str(path))
+    folder = source.folder
+    if folder is None:
+        return  # local-only source: nothing remote to prune
+    provider = getattr(folder, "provider", None)
+    remote_id = getattr(folder, "remote_id", None)
+    if provider is None or not remote_id:
+        return  # unbound/test folder: nothing remote to prune
+    rel = path.resolve().relative_to(Path(folder.local_dir).resolve()).as_posix()
+    provider.delete_remote(remote_id, rel)
+    removed_remote.append(rel)
 
 
 @dataclass
@@ -408,10 +456,13 @@ class TableSet(_TableSet):
                     table.name: [(src.version, src.branch) for src in table.ordered_sources()]
                 }
                 report = store.load(rawloads, _commit=False, table_order=table_order)
+                for name in self._views:
+                    conn.execute(f'DROP VIEW IF EXISTS "{name}"')
                 result = orchestrator.run_table_transform(
                     conn,
                     table_id=table.name,
                     spec=table.spec,
+                    media_date_field=table.media_date_field,
                     plans=[
                         orchestrator._VersionPlan(
                             version=bound.version,
@@ -430,8 +481,12 @@ class TableSet(_TableSet):
                     code_commit=self._code_commit,
                     only_versions=[version],
                     only_pks=list(pks) if pks is not None else None,
+                    on_schema_drift="migrate" if table._evolve else "fail",
                     replace=False,
                 )
+                for view_name, sql in self._views.items():
+                    conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
+                    conn.execute(f'CREATE VIEW "{view_name}" AS {sql}')
                 conn.commit()
                 return result
             except Exception:
@@ -508,11 +563,14 @@ class TableSet(_TableSet):
         """Freeze ceremony: one package, all tables and branches, atomically.
 
         Validates the version is registered and fully unfrozen, then —
-        unless ``allow_partial`` — promotes the newest dated zip of every
-        live ``ZippedCSV`` source to the static
+        unless ``allow_partial`` — aborts with the missing-PK list unless the
+        newest dated zip of every live ``ZippedCSV`` source covers every
+        staged ``raw.source_pk`` for its ``(table, version, branch)``; only
+        then promotes the newest dated zips to the static
         ``source_packages/<version>.zip`` and removes the superseded dated
-        zips (logged). Flips ``versions.frozen = 1`` + ``frozen_at`` for
-        every ``(table, version, branch)`` triple and writes a ``kind='freeze'``
+        zips locally and remotely (a copy-only pull would otherwise resurrect
+        them). Flips ``versions.frozen = 1`` + ``frozen_at`` for every
+        ``(table, version, branch)`` triple and writes a ``kind='freeze'``
         receipt row. ``allow_partial=True`` keeps the dated directory as the
         frozen set (explicit opt-in, never the default).
         """
@@ -557,16 +615,23 @@ class TableSet(_TableSet):
                     )
                 promoted: list[str] = []
                 removed: list[str] = []
+                removed_remote: list[str] = []
                 if not allow_partial:
-                    seen_dirs: set[Path] = set()
+                    by_dir: dict[
+                        Path,
+                        list[tuple[str, str, ZippedCSV, Callable[[Mapping[str, Any]], str]]],
+                    ] = {}
                     for _table, bound in bounds:
                         source = bound.source
                         if not isinstance(source, ZippedCSV) or source.zip_dir is None:
                             continue  # static sources have nothing to promote
                         dated_dir = source._base_dir() / source.zip_dir
-                        if dated_dir in seen_dirs:
-                            continue
-                        seen_dirs.add(dated_dir)
+                        by_dir.setdefault(dated_dir, []).append(
+                            (_table.name, bound.branch, source, bound.pk_rule)
+                        )
+                    # Pass 1: resolve newest + abort-on-gap before mutating anything.
+                    newest_by_dir: dict[Path, Path] = {}
+                    for dated_dir, dir_bounds in by_dir.items():
                         zips = sorted(
                             [p for p in dated_dir.iterdir() if p.is_file() and p.suffix == ".zip"],
                             key=lambda p: p.name,
@@ -577,14 +642,40 @@ class TableSet(_TableSet):
                                 f" in {dated_dir} (nothing to promote)"
                             )
                         newest = zips[-1]
+                        newest_by_dir[dated_dir] = newest
+                        for table_name, branch, src, pk_rule in dir_bounds:
+                            staged = {
+                                row[0]
+                                for row in conn.execute(
+                                    "SELECT source_pk FROM raw WHERE table_id = ?"
+                                    " AND version_id = ? AND branch_id = ?",
+                                    (table_name, version, branch),
+                                ).fetchall()
+                            }
+                            if not staged:
+                                continue
+                            newest_pks = _newest_zip_pks(newest, src.csv_file, pk_rule)
+                            missing = sorted(staged - newest_pks)
+                            if missing:
+                                preview = ", ".join(missing[:10])
+                                raise ValueError(
+                                    f"tableset {self._name!r} freeze_collapse:"
+                                    f" {newest.name} covers only {len(newest_pks)}/{len(staged)}"
+                                    f" staged PKs for {table_name!r}/{version!r}/{branch!r};"
+                                    f" missing: {preview}{'...' if len(missing) > 10 else ''}"
+                                    " (repair the export or pass allow_partial=True)"
+                                )
+                    # Pass 2: promote + remove locally and remotely.
+                    for dated_dir, newest in newest_by_dir.items():
                         static = dated_dir.parent / f"{version}.zip"
-                        import shutil
-
                         shutil.copyfile(newest, static)
                         promoted.append(str(static))
-                        for stale in zips:
-                            stale.unlink()
-                            removed.append(str(stale))
+                        dir_source = by_dir[dated_dir][0][2]
+                        for stale in sorted(
+                            [p for p in dated_dir.iterdir() if p.is_file() and p.suffix == ".zip"],
+                            key=lambda p: p.name,
+                        ):
+                            _delete_local_and_remote(dir_source, stale, removed, removed_remote)
                 now = self._clock.utcnow().isoformat()
                 for table, bound in bounds:
                     conn.execute(
@@ -599,6 +690,7 @@ class TableSet(_TableSet):
                     "allow_partial": allow_partial,
                     "promoted": promoted,
                     "removed": removed,
+                    "removed_remote": removed_remote,
                 }
                 batch_id = conn.execute(
                     "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
@@ -711,6 +803,8 @@ class TableSet(_TableSet):
                 f" (registered: {known})"
             )
         deleted_any = False
+        removed: list[str] = []
+        removed_remote: list[str] = []
         for bound in bounds:
             source = bound.source
             if not isinstance(source, ZippedCSV) or source.zip_dir is None:
@@ -720,7 +814,7 @@ class TableSet(_TableSet):
                 source.bind_clock(self._clock)
             today_zip = source._base_dir() / source.zip_dir / f"{source._today()}.zip"
             if today_zip.exists():
-                today_zip.unlink()
+                _delete_local_and_remote(source, today_zip, removed, removed_remote)
                 deleted_any = True
                 self._log.info(
                     "FREEZE_COLLAPSE",
@@ -731,6 +825,7 @@ class TableSet(_TableSet):
                         "version": version,
                         "branch": bound.branch,
                         "path": str(today_zip),
+                        "removed_remote": removed_remote,
                     },
                 )
         return deleted_any

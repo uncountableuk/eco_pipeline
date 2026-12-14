@@ -97,6 +97,26 @@ class MediaArchive(_MediaArchive):
                 return Path(path).exists()
         return bool(exists(self.shard_db_id(seq)))
 
+    def remote_exists(self, seq: int) -> bool:
+        """Remote shard presence for blank-index discovery (network-touching).
+
+        Only consulted when the local index is blank; factories without
+        support report False, and transport errors also report False —
+        probing must never fail a backfill that local seeds can satisfy.
+        """
+        if self._factory is None:
+            raise RuntimeError(
+                f"media archive {self.archive_id!r} has no release_adapter_factory:"
+                " pass Pipeline's factory at register_media_archive"
+            )
+        probe = getattr(self._factory, "remote_exists", None)
+        if probe is None:
+            return False
+        try:
+            return bool(probe(self.shard_db_id(seq)))
+        except Exception:
+            return False
+
 
 class MediaService(_MediaService):
     """Read side + backfill against one tableset DB (Slice 3).
@@ -146,16 +166,17 @@ class MediaService(_MediaService):
         """Archive seqs: index-known plus blank-index rebuild probing.
 
         A blank index with shipped archives (fresh-machine rebuild) probes
-        ``0001, 0002, …`` until the first missing handle. Probing stops at
-        the first gap, so a populated index never triggers extra probes.
-        Probing goes through `archive_exists` (side-effect-free): handle
-        construction can resolve-or-create, which would otherwise make the
-        probe loop create what it looks for, forever.
+        ``0001, 0002, …`` locally first, then remotely, stopping at the first
+        gap on each side — a populated index never triggers extra probes.
+        Local probing goes through `archive_exists` (side-effect-free);
+        remote probing goes through `remote_exists` (network, blank index
+        only, errors report False). Neither probe ever creates what it looks
+        for, which would otherwise make the probe loop create shards forever.
         """
         seqs = set(self._known_seqs(conn, archive))
         if not seqs:
             probe = 1
-            while archive.archive_exists(probe):
+            while archive.archive_exists(probe) or archive.remote_exists(probe):
                 seqs.add(probe)
                 probe += 1
         return sorted(seqs)
@@ -512,13 +533,6 @@ class MediaService(_MediaService):
                 store.close()
             if path.exists() and path.stat().st_size > archive.max_archive_bytes:
                 self._sealed.add(seq)
-                with archive.archive_handle(seq + 1).write_path() as fresh:
-                    fresh_store = sqlite3.connect(str(Path(fresh)))
-                    try:
-                        ensure_archive_schema(fresh_store)
-                        fresh_store.commit()
-                    finally:
-                        fresh_store.close()
         conn.execute(
             "UPDATE media_index SET status = 'present', archive_name = ?,"
             " blob_hash = ?, last_attempt_at = ? WHERE name = ?",

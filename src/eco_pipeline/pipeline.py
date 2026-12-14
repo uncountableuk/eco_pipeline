@@ -108,6 +108,27 @@ class _ConnectFactory:
             return probe.sandbox_path.exists() or probe.db_path.exists()
         return probe.db_path.exists()
 
+    def remote_exists(self, db_id: str) -> bool:
+        """Network probe for blank-index shard discovery only (never in `exists`).
+
+        Swallows transport errors (no creds, offline, unknown tag) and reports
+        False — probing must never fail a backfill that local seeds can satisfy.
+        """
+        from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+        probe = SQLiteReleaseAdapter(
+            db_path=self._db_path(db_id),
+            github_repo=self._github_repo,
+            db_id=db_id,
+            github_token=self._github_token,
+            code_repo_path=self._code_repo_path or ".",
+            dev_mode=self._dev_mode,
+        )
+        try:
+            return probe._client().get_release_by_tag(probe.rolling_tag) is not None
+        except Exception:
+            return False
+
 
 class _LocalFactory:
     """Local-only factory: plain files under the data root."""
@@ -123,6 +144,10 @@ class _LocalFactory:
 
     def exists(self, db_id: str) -> bool:
         return self._db_path(db_id).exists()
+
+    def remote_exists(self, db_id: str) -> bool:
+        """Local-only factory: nothing is ever published, so nothing is remote."""
+        return False
 
 
 class Pipeline(_Pipeline):
@@ -311,6 +336,10 @@ class Pipeline(_Pipeline):
                 f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
             )
         if placeholders_dir is not None and not Path(placeholders_dir).is_absolute():
+            if self._dev_mode:
+                parts = Path(placeholders_dir).parts
+                if parts and not parts[0].endswith("-dev"):
+                    placeholders_dir = Path(parts[0] + "-dev", *parts[1:])
             placeholders_dir = self._data_root / placeholders_dir
         if release_adapter_factory is None:
             release_adapter_factory = self._factory_for(

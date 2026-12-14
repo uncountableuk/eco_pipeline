@@ -344,6 +344,25 @@ def test_fresh_and_undatable_captures_still_fetch(tmp_path):
     assert len(session.gets) == 3
 
 
+def test_age_gate_uses_injected_clock(tmp_path):
+    from datetime import UTC, datetime
+
+    from eco_pipeline.epicollect import EpicollectCredentials, EpicollectProject
+    from tests.fakes import ManualClock
+
+    session = _Session(media={"new.jpg": b"new-bytes"})
+    project = EpicollectProject(
+        EpicollectCredentials("cid", "s3cret", "test-slug"),
+        session=session,
+        max_media_age_days=21,
+        clock=ManualClock(datetime(2026, 6, 1, tzinfo=UTC)),
+    )
+    assert project.download("old.jpg", tmp_path / "old.jpg", captured_at="2026-05-01") is False
+    assert session.posts == [] and session.gets == []  # stale skip is fully offline
+    assert project.download("new.jpg", tmp_path / "new.jpg", captured_at="2026-05-20") is True
+    assert len(session.gets) == 1
+
+
 def test_skip_is_logged_with_age(tmp_path):
     project, log = _logged_project(_Session())
     gated = _gated_project(21, project._session)

@@ -133,6 +133,59 @@ def test_freeze_collapse_allow_partial_keeps_dated_dir(tmp_path):
             conn.close()
 
 
+def test_freeze_collapse_aborts_on_pk_gap(tmp_path):
+    pipe, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _live_table(tableset)
+    _bind_folder(tableset, tmp_path)
+    _write_zip(tmp_path / "data" / "pkgs" / "v8" / "2026-01-01.zip", ["A", "B"])
+    _write_zip(tmp_path / "data" / "pkgs" / "v8" / "2026-02-01.zip", ["B"])
+    tableset.load_all()
+    with pytest.raises(ValueError, match="missing: A"):
+        tableset.freeze_collapse("v8")
+    # Abort happened before any promotion or removal.
+    assert not (tmp_path / "data" / "pkgs" / "v8.zip").exists()
+    assert len(list((tmp_path / "data" / "pkgs" / "v8").iterdir())) == 2
+    # Explicit opt-in bypasses the gap check.
+    tableset.freeze_collapse("v8", allow_partial=True)
+    assert (tmp_path / "data" / "pkgs" / "v8" / "2026-02-01.zip").exists()
+
+
+def test_freeze_and_delete_today_prune_remote(tmp_path):
+    runner = FakeSyncRunner()
+    provider = FakeProvider(runner, "unused")
+    pipe, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _live_table(tableset)
+    folder = pipe.register_cloud_folder(provider, "gdrive", "prod", dev_remote_id="dev")
+    for table in tableset._tables.values():
+        for bound in table.ordered_sources():
+            bound.source.folder = folder
+    for day in ("2026-01-01", "2026-02-01"):
+        _write_zip(folder.local_dir / "pkgs" / "v8" / f"{day}.zip", ["A"])
+    tableset.load_all()
+    tableset.freeze_collapse("v8")
+    deletes = [c for c in runner.calls if c[0] == "delete"]
+    assert ("delete", "prod", "pkgs/v8/2026-01-01.zip") in deletes
+    assert ("delete", "prod", "pkgs/v8/2026-02-01.zip") in deletes
+
+
+def test_delete_today_package_prunes_remote(tmp_path):
+    runner = FakeSyncRunner()
+    provider = FakeProvider(runner, "unused")
+    pipe, _, clock = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    _live_table(tableset)
+    folder = pipe.register_cloud_folder(provider, "gdrive", "prod", dev_remote_id="dev")
+    for table in tableset._tables.values():
+        for bound in table.ordered_sources():
+            bound.source.folder = folder
+    today = clock.utcnow().date().isoformat()
+    _write_zip(folder.local_dir / "pkgs" / "v8" / f"{today}.zip", ["A"])
+    assert tableset.delete_today_package("v8") is True
+    assert ("delete", "prod", f"pkgs/v8/{today}.zip") in runner.calls
+
+
 def test_freeze_collapse_rejects_unknown_frozen_and_empty(tmp_path):
     pipe, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")

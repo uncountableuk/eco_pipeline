@@ -260,12 +260,24 @@ def _validate_value(
             raise ValueError(f"{where}: field {field.name!r} is not nullable")
         return None
     if frozen_passthrough and isinstance(value, (str, int, float, bool)):
-        # Frozen history is immutable and must load legacy-faithfully:
-        # surveyors' free-text percentages ("20-30%", "30%+") and other
-        # unparseables ride through verbatim instead of failing the run.
-        # Live sources never take this path — their bad values quarantine
-        # (on_error='quarantine') or fail loudly (default).
-        return value
+        # Frozen history must load legacy-faithfully: try normal validation
+        # first so valid values normalise identically on frozen and live
+        # sources (UTC datetimes, canonical JSON); only genuinely
+        # unparseable values (free-text percentages, "someday") ride through
+        # verbatim. Live sources never take this path — their bad values
+        # quarantine (on_error='quarantine') or fail loudly (default).
+        try:
+            return _validate_value(
+                field,
+                value,
+                table_id=table_id,
+                version=version,
+                ordinal=ordinal,
+                label=label,
+                frozen_passthrough=False,
+            )
+        except ValueError:
+            return value
     kind = field.type
     if kind == "int":
         if isinstance(value, bool) or not isinstance(value, int):

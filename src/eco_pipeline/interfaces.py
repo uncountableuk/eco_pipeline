@@ -348,10 +348,14 @@ class ReleaseAdapterFactory(Protocol):
 
     Probing (media rebuild discovery) uses `exists` — it must never create
     files or touch the network, unlike `__call__` which resolves/creates.
+    `remote_exists` is the explicit network-touching counterpart, used only
+    for blank-index shard discovery; it must swallow transport errors and
+    report False rather than fail a backfill.
     """
 
     def __call__(self, db_id: str) -> ReleaseAdapter: ...
     def exists(self, db_id: str) -> bool: ...
+    def remote_exists(self, db_id: str) -> bool: ...
 
 
 class Clock(Protocol):
