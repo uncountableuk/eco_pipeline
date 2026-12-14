@@ -73,3 +73,51 @@ def test_types_round_trip():
         sha256_compressed="z",
     )
     assert ReleaseMetadata.from_dict(meta.to_dict()) == meta
+
+
+def test_fetch_db_to_stages_beside_dest_same_filesystem(tmp_path, monkeypatch):
+    """Regression: download staging must live next to `dest`.
+
+    Staging in system temp breaks the final atomic `os.replace` when the
+    data root is a different volume (EXDEV) — the first real staging run
+    failed exactly this way (`/tmp/...` -> `/app/data/...`).
+    """
+    import gzip
+    import hashlib
+    import tempfile
+
+    from eco_pipeline.sqlite_release.types import ReleaseMetadata
+
+    payload = b"sqlite-bytes-" * 1000
+    gz_payload = gzip.compress(payload)
+    staged_dirs = []
+    real_mkdtemp = tempfile.TemporaryDirectory
+
+    def _recording(*args, **kwargs):
+        staged_dirs.append(kwargs.get("dir"))
+        return real_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _recording)
+
+    class _FakeClient:
+        def download_to(self, url, dest):
+            Path(dest).write_bytes(gz_payload)
+
+    from pathlib import Path
+
+    adapter = _make(tmp_path)
+    dest = tmp_path / "data" / "db" / "master.sqlite"
+    release = {
+        "tag_name": "master-latest",
+        "assets": [{"name": adapter.gz_asset_name, "url": "https://example.invalid/x"}],
+    }
+    metadata = ReleaseMetadata(
+        db_id="master",
+        released_on="2026-12-14T00:00:00+00:00",
+        git_commit="c" * 40,
+        sha256_uncompressed=hashlib.sha256(payload).hexdigest(),
+        sha256_compressed=hashlib.sha256(gz_payload).hexdigest(),
+    )
+    adapter._fetch_db_to(dest, _FakeClient(), release, metadata)
+    assert dest.read_bytes() == payload
+    assert staged_dirs and all(d == dest.parent for d in staged_dirs)

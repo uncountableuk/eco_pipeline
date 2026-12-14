@@ -35,6 +35,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   imported); offline-safe construction, loud first fetch.
 
 ### Fixed
+
+- Release-DB download staging now lives beside the destination (same
+  filesystem), so the atomic install rename works when the data root is a
+  different volume from system temp (first real staging run failed with
+  EXDEV `/tmp/...` → data volume).
 - RunLog console redaction leak (stdout now prints the redacted record).
 - `ZippedCSV.load_records` streams via `TextIOWrapper` (constant memory).
 - `FROZEN_WRITE_REJECTED` aggregate WARN on mistaken unfrozen scopes.

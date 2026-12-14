@@ -167,7 +167,10 @@ class SQLiteReleaseAdapter:
                 f"remote release {release.get('tag_name', '?')} has no database"
             )
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="eco-dl-") as tmpdir:
+        # Stage beside `dest` (not system temp): `dest` may live on a different
+        # volume (e.g. a data mount), and the final `os.replace` is only valid
+        # — and atomic — within one filesystem.
+        with tempfile.TemporaryDirectory(prefix="eco-dl-", dir=dest.parent) as tmpdir:
             gz_tmp = Path(tmpdir) / self.gz_asset_name
             db_tmp = Path(tmpdir) / dest.name
             client.download_to(url, gz_tmp)
