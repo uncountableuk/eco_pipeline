@@ -26,7 +26,7 @@ class _StubMedia:
         self.flaky = dict(flaky)
         self.downloads = []
 
-    def download(self, name, dest):
+    def download(self, name, dest, captured_at=None):
         from pathlib import Path
 
         self.downloads.append(name)
@@ -57,7 +57,6 @@ def _pipe(tmp_path, adapter, placeholders, **kwargs):
         placeholders_dir=placeholders,
         default_placeholder="image_not_uploaded.jpg",
         max_archive_bytes=kwargs.pop("max_archive_bytes", 1_000_000_000),
-        max_media_age_days=kwargs.pop("max_media_age_days", None),
     )
     if kwargs:
         raise AssertionError(f"unexpected _pipe kwargs: {sorted(kwargs)}")
@@ -357,39 +356,28 @@ def _dated_photo_table(tableset, rows):
     return table
 
 
-def test_backfill_skips_stale_captures_without_downloading(tmp_path):
-    adapter = _StubMedia(blobs={"fresh.jpg": b"fresh-bytes"})
-    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path), max_media_age_days=21)
+def test_backfill_passes_captured_dates_to_adapter(tmp_path):
+    seen = {}
+
+    class _Recording:
+        def download(self, name, dest, captured_at=None):
+            from pathlib import Path
+
+            seen[name] = captured_at
+            Path(dest).write_bytes(b"b")
+            return True
+
+    _, tableset, _ = _pipe(tmp_path, _Recording(), _placeholders(tmp_path))
     _dated_photo_table(
         tableset,
         [
-            # ManualClock is fixed at 2026-01-01: June 2025 is stale, Dec 2025 fresh.
             {"id": "O", "taken": "2025-06-01", "photo": "old.jpg"},
-            {"id": "F", "taken": "2025-12-20", "photo": "fresh.jpg"},
             {"id": "U", "taken": "", "photo": "unknown.jpg"},
         ],
     )
     tableset.load_all()
-    report = tableset.media.backfill()
-    assert report.kind == "media"
-    with tableset.open_db() as db_path:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            rows = conn.execute("SELECT name, status, captured_at FROM media_index").fetchall()
-            got = {r[0]: r[1:] for r in rows}
-            detail = conn.execute(
-                "SELECT detail_json FROM batches ORDER BY batch_id DESC LIMIT 1"
-            ).fetchone()[0]
-        finally:
-            conn.close()
-    import json
-
-    assert got["old.jpg"][0] == "pending"  # skipped: never attempted, never fetched
-    assert got["old.jpg"][1] == "2025-06-01"
-    assert got["fresh.jpg"][0] == "present"  # within grace: fetched normally
-    assert got["unknown.jpg"][0] == "missing"  # no date: fail-open, adapter 404s
-    assert adapter.downloads == ["fresh.jpg", "unknown.jpg"]
-    assert json.loads(detail)["skipped_stale"] == 1
+    tableset.media.backfill()
+    assert seen == {"old.jpg": "2025-06-01", "unknown.jpg": None}
 
 
 def test_backfill_without_gate_fetches_everything(tmp_path):
@@ -413,23 +401,46 @@ def test_backfill_without_gate_fetches_everything(tmp_path):
     assert status == "present"
 
 
-def test_backfill_stale_gate_applies_to_explicit_names(tmp_path):
-    adapter = _StubMedia()
-    _, tableset, _ = _pipe(tmp_path, adapter, _placeholders(tmp_path), max_media_age_days=21)
+def test_gated_adapter_skips_stale_without_network(tmp_path):
+    """End to end through backfill: the gate lives in the adapter now."""
+    import datetime
+
+    from eco_pipeline.epicollect import EpicollectCredentials, EpicollectProject
+    from tests.test_epicollect import _Session
+
+    today = datetime.datetime.now(datetime.UTC).date()
+    old = (today - datetime.timedelta(days=100)).isoformat()
+    fresh = (today - datetime.timedelta(days=5)).isoformat()
+    session = _Session(media={"fresh.jpg": b"fresh-bytes"})
+    project = EpicollectProject(
+        EpicollectCredentials("cid", "s3cret", "test-slug"),
+        session=session,
+        max_media_age_days=21,
+    )
+    _, tableset, _ = _pipe(tmp_path, project, _placeholders(tmp_path))
     _dated_photo_table(
         tableset,
-        [{"id": "O", "taken": "2025-06-01", "photo": "old.jpg"}],
+        [
+            {"id": "O", "taken": old, "photo": "old.jpg"},
+            {"id": "F", "taken": fresh, "photo": "fresh.jpg"},
+            {"id": "U", "taken": "", "photo": "unknown.jpg"},
+        ],
     )
     tableset.load_all()
-    report = tableset.media.backfill(names=["old.jpg"])
-    assert adapter.downloads == []
+    tableset.media.backfill()
+    assert len(session.posts) == 1  # single shared token, fetched once for the fresh set
+    assert not any("old.jpg" in url for url in session.gets)
+    assert any("fresh.jpg" in url for url in session.gets)
     with tableset.open_db() as db_path:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
-            status = conn.execute(
-                "SELECT status FROM media_index WHERE name = 'old.jpg'"
-            ).fetchone()[0]
+            got = {
+                r[0]: r[1] for r in conn.execute("SELECT name, status FROM media_index").fetchall()
+            }
         finally:
             conn.close()
-    assert status == "pending"
-    assert report.kind == "media"
+    # Stale names never reach the adapter (missing without a call); fresh and
+    # undated names flow through normally.
+    assert got["old.jpg"] == "missing"
+    assert got["fresh.jpg"] == "present"
+    assert got["unknown.jpg"] == "missing"

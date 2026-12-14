@@ -29,6 +29,7 @@ import time
 import urllib.parse
 import zipfile
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -131,7 +132,10 @@ class EpicollectProject:
 
     Construct once per run from credentials; mint per-package pull adapters
     for records and pass the project itself (or a seeder wrapping it) as the
-    media archive's ``source_adapter``.
+    media archive's ``source_adapter``. ``max_media_age_days`` skips
+    backfill fetches older than the grace period (old placeholders are never
+    replaced, so re-fetching them only burns quota); the capture date comes
+    from the caller's media index, never from filenames.
     """
 
     def __init__(
@@ -139,11 +143,13 @@ class EpicollectProject:
         credentials: EpicollectCredentials,
         session: Any = None,
         log: RunLog | None = None,
+        max_media_age_days: int | None = None,
     ) -> None:
         self.credentials = credentials
         self._session = session
         self._token: str | None = None
         self._log = log
+        self._max_media_age_days = max_media_age_days
 
     def bind_log(self, log: RunLog) -> EpicollectProject:
         """Attach the run log after construction (client wires pipe.log here)."""
@@ -252,8 +258,34 @@ class EpicollectProject:
         """Mint a ``LiveSourceAdapter`` bound to one pull spec (shares token)."""
         return EpicollectPullAdapter(self, spec)
 
-    def download(self, name: str, dest: Path) -> bool:
-        """Fetch one photo; True=bytes written, False=404/missing, else raise."""
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool:
+        """Fetch one photo; True=bytes written, False=404/missing, else raise.
+
+        With ``max_media_age_days`` set, captures older than the grace are
+        skipped without touching the network (old placeholders are never
+        replaced: re-fetching them only burns quota). A missing or
+        unparseable date always fetches — never skip what cannot be dated.
+        """
+        if self._max_media_age_days is not None and captured_at is not None:
+            try:
+                captured = date.fromisoformat(captured_at)
+                age_days = (datetime.now(UTC).date() - captured).days
+            except ValueError:
+                captured, age_days = None, None
+            if age_days is not None and age_days > self._max_media_age_days:
+                self._emit(
+                    "info",
+                    "EPICOLLECT_MEDIA_SKIPPED_STALE",
+                    f"epicollect photo skipped as stale ({name}: "
+                    f"{age_days}d old, limit {self._max_media_age_days}d)",
+                    {
+                        "name": name,
+                        "captured_at": captured.isoformat() if captured else captured_at,
+                        "age_days": age_days,
+                        "limit_days": self._max_media_age_days,
+                    },
+                )
+                return False
         session = self._live_session()
         quoted = urllib.parse.quote(name, safe="")
         url = MEDIA_URL_TEMPLATE.format(slug=self.credentials.project_slug, name=quoted)

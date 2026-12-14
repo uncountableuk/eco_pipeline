@@ -105,8 +105,10 @@ class LiveSourceAdapter(Protocol):
     def get_zip(self, dest_path: Path) -> Path: ...      # Epicollect-style dated pull
 
 class MediaSourceAdapter(Protocol):
-    def download(self, name: str, dest: Path) -> bool: ...  # True=bytes, False=404/missing;
-        # transient failures raise (status kept, retried later) — never fail the run
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
+    # True=bytes, False=404/missing; transient failures raise (status kept, retried later).
+    # captured_at (ISO date from the media index) lets age-gated adapters skip stale
+    # photos without fetching; adapters without a gate ignore it.
 
 # --- Framework-owned Epicollect transport (epicollect.py; Slice 5) ---
 # One shared object per run implements both seams above off one injected session
@@ -119,11 +121,12 @@ class EpicollectExport:        # frozen dataclass: ref_type ("form"|"branch"), r
     ...
 class EpicollectPullSpec:      # frozen dataclass: entries + from_date/end_date
     ...
-class EpicollectProject:       # constructed once per run: (credentials, session=None)
+class EpicollectProject:       # constructed once per run: (credentials, session=None, log=None, max_media_age_days=None)
     def fetch_forms(self) -> list[dict]: ...            # project structure for caller-side mapping
     def export_csv(self, entry: EpicollectExport, from_date: str, end_date: str) -> str: ...
     def pull_adapter(self, spec: EpicollectPullSpec) -> EpicollectPullAdapter: ...  # shares token
-    def download(self, name: str, dest: Path) -> bool: ...  # MediaSourceAdapter, 401-refresh-once
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
+        # MediaSourceAdapter + age gate: stale captures skip without fetching (EPICOLLECT_MEDIA_SKIPPED_STALE).
 class EpicollectPullAdapter:   # LiveSourceAdapter bound to one spec
     @property
     def spec(self) -> EpicollectPullSpec: ...
@@ -188,9 +191,7 @@ class Pipeline:
                                github_token: str | None = None,
                                code_repo_path: str | Path | None = None,
                                release_adapter_factory: ReleaseAdapterFactory | None = None,
-                               max_media_age_days: int | None = None,
                                ) -> "MediaArchive": ...
-        # max_media_age_days: skip backfill fetches older than the grace (MEDIA_SKIPPED_STALE).
         # Shard handles mirror the tableset rule: explicit factory wins, else the
         # pipeline-wide factory, else the connect/local fallback (publish needs creds).
     def register_cloud_folder(self, provider: CloudProvider, local_dir: str | Path,

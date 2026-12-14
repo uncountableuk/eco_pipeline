@@ -34,9 +34,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   rules in eco); stdlib-only (session duck-typed/injected, never
   imported); offline-safe construction, loud first fetch.
 - `media_index.captured_at` (ISO capture date from each table's declared
-  `media_date_field`, NULL when unknown) + archive-level
-  `max_media_age_days` backfill gate (`MEDIA_SKIPPED_STALE`, counted in the
-  receipt): out-of-season rebuilds never touch the network for stale photos.
+  `media_date_field`, NULL when unknown) + age-gated media fetching: the
+  engine passes each row's date to `MediaSourceAdapter.download`, and
+  `EpicollectProject(max_media_age_days=...)` skips stale captures without
+  touching the network (`EPICOLLECT_MEDIA_SKIPPED_STALE`). No filename
+  sniffing: the date comes from the survey record, and unparseable/missing
+  dates always fetch. Out-of-season rebuilds never hit the API.
 
 ### Fixed
 

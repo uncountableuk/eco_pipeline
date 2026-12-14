@@ -301,7 +301,6 @@ class Pipeline(_Pipeline):
         github_token: str | None = None,
         code_repo_path: str | Path | None = None,
         release_adapter_factory: ReleaseAdapterFactory | None = None,
-        max_media_age_days: int | None = None,
     ) -> _media.MediaArchive:
         """Declare a size-rolling blob archive (flows land in Slice 3)."""
         if archive_id in self._archives:
@@ -328,7 +327,6 @@ class Pipeline(_Pipeline):
             default_placeholder=default_placeholder,
             max_archive_bytes=max_archive_bytes,
             release_adapter_factory=release_adapter_factory,
-            max_media_age_days=max_media_age_days,
         )
         self._archives[archive_id] = archive
         return archive

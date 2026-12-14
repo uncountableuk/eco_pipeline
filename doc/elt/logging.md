@@ -49,7 +49,7 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 `EPICOLLECT_TOKEN_REFRESHED (INFO)` · `EPICOLLECT_PROJECT_FETCHED (INFO)` ·
 `EPICOLLECT_EXPORT_FETCHED (INFO)` · `EPICOLLECT_PULL_PACKED (INFO)` ·
 `EPICOLLECT_MEDIA_FETCHED (INFO)` · `EPICOLLECT_MEDIA_MISSING (INFO)` ·
-`MEDIA_SKIPPED_STALE (INFO)` · `EPICOLLECT_RATE_LIMITED (WARN)`.
+`EPICOLLECT_MEDIA_SKIPPED_STALE (INFO)` · `EPICOLLECT_RATE_LIMITED (WARN)`.
 Routine ballast skips log at INFO (thousands of normal skips must
 never train anyone to ignore warnings); `ERROR` always fails the run. Consumers map codes →
 actions (see GG `ecologist-skills.md`).

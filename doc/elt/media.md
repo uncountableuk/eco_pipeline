@@ -67,13 +67,13 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
 - `backfill(name)`: blank → standard `NULL`, no index row. Else check archives (rebuild
   re-attach **by name** via each archive's `blob_names` table — no download needed) →
   scratch → download via the client's `MediaSourceAdapter`
-  (`download(name, dest) -> bool`; `False` = 404/missing → `missing` + `MEDIA_MISSING`).
+  (`download(name, dest, captured_at=None) -> bool`; `False` = 404/missing → `missing` +
+  `MEDIA_MISSING`). The backfill passes each index row's `captured_at`; adapters with a
+  configured `max_media_age_days` skip stale captures *before* any fetch
+  (`EPICOLLECT_MEDIA_SKIPPED_STALE`) — out-of-season rebuilds never touch the network.
   Transient failures (5xx, timeouts, connection errors — anything that raises) leave the
   prior status untouched, stamp `last_attempt_at`, and log `MEDIA_FETCH_RETRYABLE (WARN)`;
   `retry()` picks them up later. Nothing in backfill fails the run.
-  With `max_media_age_days` on the archive, index rows whose `captured_at`
-  is older than the grace are skipped *before* any fetch (`MEDIA_SKIPPED_STALE`),
-  counted in the receipt — out-of-season rebuilds never touch the network.
   SHA-256 new bytes against the registered placeholder set: placeholder hit writes a
   **flag-only** entry (no blob); real bytes go to the current archive + `blob_names` +
   index entry (`present`).

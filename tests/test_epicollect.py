@@ -313,3 +313,53 @@ def test_rate_limit_wait_is_warned(tmp_path):
     project.export_csv(EpicollectExport("form", "r", "f.csv"), "2026-05-01", "2026-05-31")
     warns = [r for r in log.records if r[0] == "WARN" and r[1] == "EPICOLLECT_RATE_LIMITED"]
     assert len(warns) == 1 and warns[0][3]["wait_s"] == 6
+
+
+def _gated_project(max_days, session=None):
+    from eco_pipeline.epicollect import EpicollectCredentials, EpicollectProject
+
+    return EpicollectProject(
+        EpicollectCredentials("cid", "s3cret", "test-slug"),
+        session=session or _Session(),
+        max_media_age_days=max_days,
+    )
+
+
+def test_stale_captures_skip_without_touching_the_network(tmp_path):
+    session = _Session(media={"fresh.jpg": b"fresh-bytes"})
+    project = _gated_project(21, session)
+    # June 2025 capture: far past a 21-day grace period (relative to the real today).
+    assert (
+        project.download("a_1754000000.jpg", tmp_path / "a.jpg", captured_at="2025-08-01") is False
+    )
+    assert session.gets == [] and session.posts == []
+
+
+def test_fresh_and_undatable_captures_still_fetch(tmp_path):
+    session = _Session(media={"fresh.jpg": b"fresh-bytes"})
+    project = _gated_project(10_000, session)
+    assert project.download("fresh.jpg", tmp_path / "fresh.jpg", captured_at="2025-12-20") is True
+    assert project.download("gone.jpg", tmp_path / "gone.jpg", captured_at=None) is False
+    assert project.download("weird.jpg", tmp_path / "w.jpg", captured_at="not-a-date") is False
+    assert len(session.gets) == 3
+
+
+def test_skip_is_logged_with_age(tmp_path):
+    project, log = _logged_project(_Session())
+    gated = _gated_project(21, project._session)
+    gated.bind_log(log)
+    assert gated.download("a_1754000000.jpg", tmp_path / "a.jpg", captured_at="2025-08-01") is False
+    codes = [code for _, code, _, _ in log.records]
+    assert codes == ["EPICOLLECT_MEDIA_SKIPPED_STALE"]
+    assert log.records[0][3]["captured_at"] == "2025-08-01"
+
+
+def test_skip_boundary_is_inclusive(tmp_path):
+    import datetime
+
+    today = datetime.datetime.now(datetime.UTC).date()
+    fresh_day = (today - datetime.timedelta(days=21)).isoformat()
+    session = _Session(media={"p.jpg": b"bytes"})
+    project = _gated_project(21, session)
+    assert project.download("p.jpg", tmp_path / "p.jpg", captured_at=fresh_day) is True
+    assert len(session.gets) == 1

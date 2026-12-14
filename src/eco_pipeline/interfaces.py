@@ -306,9 +306,13 @@ class LiveSourceAdapter(Protocol):
 
 
 class MediaSourceAdapter(Protocol):
-    """Client media downloader: True=bytes, False=404/missing, raise=retry."""
+    """Client media downloader: True=bytes, False=404/missing, raise=retry.
 
-    def download(self, name: str, dest: Path) -> bool: ...
+    ``captured_at`` is the ISO capture date from the media index when known;
+    adapters with an age gate may skip stale photos without fetching.
+    """
+
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
 
 
 class SyncRunner(Protocol):

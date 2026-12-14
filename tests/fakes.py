@@ -181,7 +181,7 @@ class ScriptedMediaAdapter:
         self.missing = set(missing)
         self.flaky = set(flaky)
 
-    def download(self, name: str, dest: Path) -> bool:
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool:
         if name in self.flaky:
             raise TimeoutError(f"transient fetch failure for {name}")
         if name in self.missing or name not in self.blobs:

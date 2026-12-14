@@ -13,7 +13,6 @@ import json
 import sqlite3
 import tempfile
 from collections.abc import Sequence
-from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,7 +56,6 @@ class MediaArchive(_MediaArchive):
         default_placeholder: str | None = None,
         max_archive_bytes: int = 1_000_000_000,
         release_adapter_factory: Any = None,
-        max_media_age_days: int | None = None,
     ) -> None:
         self.archive_id = archive_id
         self.publish_to_github = publish_to_github
@@ -66,7 +64,6 @@ class MediaArchive(_MediaArchive):
         self.default_placeholder = default_placeholder
         self.max_archive_bytes = max_archive_bytes
         self._factory = release_adapter_factory
-        self.max_media_age_days = max_media_age_days
 
     def shard_db_id(self, seq: int) -> str:
         """Release db_id for a numbered shard (adapter-safe dashes)."""
@@ -350,12 +347,11 @@ class MediaService(_MediaService):
                         ).fetchall()
                         if r[0] in wanted_set
                     }
-                attached = downloaded = flagged = missing = retried = skipped = 0
+                attached = downloaded = flagged = missing = retried = 0
                 for name in wanted:
-                    if self._is_stale_capture(name, captured_by_name.get(name), archive, log):
-                        skipped += 1
-                        continue
-                    outcome = self._backfill_one(conn, archive, adapter, name, log)
+                    outcome = self._backfill_one(
+                        conn, archive, adapter, name, log, captured_by_name.get(name)
+                    )
                     if outcome == "attached":
                         attached += 1
                     elif outcome == "downloaded":
@@ -374,7 +370,6 @@ class MediaService(_MediaService):
                     "placeholders": flagged,
                     "missing": missing,
                     "retried": retried,
-                    "skipped_stale": skipped,
                     "placeholder_files": placeholders,
                 }
                 batch_id = conn.execute(
@@ -397,34 +392,6 @@ class MediaService(_MediaService):
             finally:
                 conn.close()
 
-    def _is_stale_capture(
-        self, name: str, captured_at: str | None, archive: MediaArchive, log: Any
-    ) -> bool:
-        """True when the archive's age gate excuses this name from fetching.
-
-        Unconfigured gate or unknown capture date means fresh: fetch. Old
-        placeholders are never replaced, so re-fetching them only burns
-        quota — skip without touching the adapter.
-        """
-        max_days = archive.max_media_age_days
-        if max_days is None or captured_at is None:
-            return False
-        try:
-            captured = date.fromisoformat(captured_at)
-        except ValueError:
-            return False
-        today = self._tableset._clock.utcnow().date()
-        age_days = (today - captured).days
-        if age_days <= max_days:
-            return False
-        log.info(
-            "MEDIA_SKIPPED_STALE",
-            f"media skipped as stale ({name!r}: captured {captured_at}, "
-            f"{age_days}d old, limit {max_days}d)",
-            {"name": name, "captured_at": captured_at, "age_days": age_days},
-        )
-        return True
-
     def _backfill_one(
         self,
         conn: sqlite3.Connection,
@@ -432,6 +399,7 @@ class MediaService(_MediaService):
         adapter: Any,
         name: str,
         log: Any,
+        captured_at: str | None = None,
     ) -> str:
         """Resolve one name; returns attached/downloaded/placeholder/missing/retried."""
         for seq in self._discover_seqs(conn, archive):
@@ -467,7 +435,7 @@ class MediaService(_MediaService):
         with tempfile.TemporaryDirectory(prefix="eco-media-") as scratch:
             dest = Path(scratch) / name
             try:
-                fetched = adapter.download(name, dest)
+                fetched = adapter.download(name, dest, captured_at=captured_at)
             except Exception as exc:
                 conn.execute(
                     "UPDATE media_index SET last_attempt_at = ? WHERE name = ?",
