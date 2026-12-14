@@ -327,6 +327,77 @@ class TableSet(_TableSet):
                 raise ValueError(f"circular fk dependency between tables: {cycle}")
         return ordered
 
+    def _run_scoped(self, table: Table, version: str, pks: Sequence[str] | None) -> BatchReport:
+        """One version's staged rows upserted by target PK (dev/diagnostic).
+
+        Ingests the version, maps + validates only its (optionally
+        pk-filtered) staged rows, and upserts — never deletes unmapped
+        rows. Unknown versions and unmatched pks fail loudly.
+        """
+        bound: _BoundSource | None = None
+        for src in table.ordered_sources():
+            if src.version == version:
+                bound = src
+        if bound is None:
+            known = [src.version for src in table.ordered_sources()]
+            raise ValueError(
+                f"table {table.name!r} scoped transform: unknown version {version!r}"
+                f" (registered: {known})"
+            )
+        with self._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                ensure_schema(conn)
+                self._check_registration(conn, [table])
+                store = RawStore(conn, clock=self._clock, log=self._log)
+                bound.source.bind_log(self._log)
+                if self._clock is not None:
+                    bound.source.bind_clock(self._clock)
+                rawloads = [
+                    RawLoad(
+                        table=table.name,
+                        version=bound.version,
+                        source=bound.source,
+                        pk_rule=bound.pk_rule,
+                        member=bound.member,
+                        merge_policy=bound.merge_policy,
+                        on_error=bound.on_error,
+                        hash_exclude=bound.hash_exclude,
+                        frozen=bound.frozen,
+                    )
+                ]
+                table_order = {table.name: [src.version for src in table.ordered_sources()]}
+                report = store.load(rawloads, _commit=False, table_order=table_order)
+                result = orchestrator.run_table_transform(
+                    conn,
+                    table_id=table.name,
+                    spec=table.spec,
+                    plans=[
+                        orchestrator._VersionPlan(
+                            version=bound.version,
+                            map_fn=bound.map_fn,
+                            on_error=bound.on_error,
+                            merge_policy=bound.merge_policy,
+                            on_orphan=bound.on_orphan,
+                        )
+                    ],
+                    clock_now=self._clock.utcnow().isoformat(),
+                    log=self._log,
+                    ingest_batch_id=report.batch_id,
+                    code_commit=self._code_commit,
+                    only_versions=[version],
+                    only_pks=list(pks) if pks is not None else None,
+                    replace=False,
+                )
+                conn.commit()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
     def _check_registration(self, conn: sqlite3.Connection, tables: list[Table]) -> None:
         known = {table.name: {src.version for src in table.ordered_sources()} for table in tables}
         for table_id, version_id in conn.execute("SELECT table_id, version_id FROM versions"):
@@ -485,6 +556,17 @@ class Table(_Table):
         """Ordered replay of this table alone (granular, no auto-sync)."""
         with self._tableset._log.span("load", tableset=self._tableset.name, table=self._name):
             self._tableset._run_tables([self])
+
+    def transform_scoped(self, version: str, pks: Sequence[str] | None = None) -> BatchReport:
+        """Dev/diagnostic upsert of one version's staged rows by target PK.
+
+        Never deletes unmapped rows. Unknown versions and unmatched pks
+        fail loudly — typos must not silently upsert nothing.
+        """
+        with self._tableset._log.span(
+            "load", tableset=self._tableset.name, table=self._name, version=version
+        ):
+            return self._tableset._run_scoped(self, version, pks)
 
 
 class DataSource(_DataSource):

@@ -386,6 +386,9 @@ def run_table_transform(
     ingest_batch_id: int | None,
     code_commit: str | None = None,
     on_schema_drift: str = "fail",
+    only_versions: Sequence[str] | None = None,
+    only_pks: Sequence[str] | None = None,
+    replace: bool = True,
 ) -> BatchReport:
     """Full-table transform: map every version, validate, replace, receipt.
 
@@ -404,6 +407,9 @@ def run_table_transform(
     With ``on_schema_drift='migrate'`` an additive spec drift swaps the
     table via ``<table>__new`` plus a ``migration`` receipt; ``'fail'``
     (default) raises loudly instead.
+    ``only_versions``/``only_pks`` scope the staged input (dev/diagnostic
+    use); with ``replace=False`` the result upserts by target PK instead
+    of replacing the table — unmapped rows are never deleted.
     """
     if on_schema_drift not in ("fail", "migrate"):
         raise ValueError(f"unknown on_schema_drift {on_schema_drift!r}")
@@ -454,7 +460,16 @@ def run_table_transform(
     pk_fields = [field.name for field in spec if field.pk]
     seen_target_pks: set[tuple] = set()
     staged_by_version: dict[str, list[tuple[str, str]]] = {}
+    wanted_versions = set(only_versions) if only_versions is not None else None
+    if wanted_versions is not None:
+        unknown_versions = wanted_versions - {plan.version for plan in plans}
+        if unknown_versions:
+            raise ValueError(
+                f"table {table_id!r} scoped transform: unknown versions {sorted(unknown_versions)}"
+            )
     for plan in plans:
+        if wanted_versions is not None and plan.version not in wanted_versions:
+            continue
         staged_by_version[plan.version] = [
             (spk, payload)
             for (spk, payload) in conn.execute(
@@ -464,9 +479,21 @@ def run_table_transform(
             ).fetchall()
         ]
     for plan_index, plan in enumerate(plans):
+        if wanted_versions is not None and plan.version not in wanted_versions:
+            continue
         version, map_fn, on_error = plan.version, plan.map_fn, plan.on_error
         on_orphan = plan.on_orphan
         staged = staged_by_version[version]
+        if only_pks is not None:
+            wanted_pks = set(only_pks)
+            matched = {spk for (spk, _payload) in staged} & wanted_pks
+            unmatched = sorted(wanted_pks - matched)
+            if unmatched:
+                raise ValueError(
+                    f"table {table_id!r} version {version!r} scoped transform:"
+                    f" source_pks not staged: {unmatched}"
+                )
+            staged = [(spk, payload) for (spk, payload) in staged if spk in wanted_pks]
         # A row is superseded when a LATER version claims it under
         # latest_version_wins (that claim is authoritative regardless of
         # this version's own policy). first_version_wins relies on ingest
@@ -644,6 +671,20 @@ def run_table_transform(
             if field.type == "media_ref" and isinstance(row[field.name], str):
                 row[field.name] = _allocate_media(conn, row[field.name])
 
+    if not replace:
+        return _write_upsert(
+            conn,
+            table_id=table_id,
+            spec=spec,
+            pk_fields=pk_fields,
+            proposed=proposed,
+            clock_now=clock_now,
+            log=log,
+            code_commit=code_commit,
+            only_versions=only_versions,
+            only_pks=only_pks,
+        )
+
     columns = ", ".join(f'"{field.name}"' for field in spec)
     placeholders = ", ".join(["?"] * len(spec))
     reconciled = (
@@ -677,6 +718,91 @@ def run_table_transform(
     )
     return BatchReport(
         batch_id=batch_id, kind="transform", tables_affected=[table_id], inserted=len(proposed)
+    )
+
+
+def _write_upsert(
+    conn: sqlite3.Connection,
+    *,
+    table_id: str,
+    spec: Sequence[FieldSpec],
+    pk_fields: list[str],
+    proposed: list[dict],
+    clock_now: str,
+    log: RunLog,
+    code_commit: str | None,
+    only_versions: Sequence[str] | None,
+    only_pks: Sequence[str] | None,
+) -> BatchReport:
+    """Scoped write: update-or-insert by target PK, never delete unmapped rows.
+
+    Pure no-ops (nothing proposed) skip with ``batch_id=None``; any upsert
+    writes a ``transform`` receipt with the scope in its detail.
+    """
+    if not proposed:
+        return BatchReport(batch_id=None, kind="transform", tables_affected=[table_id])
+    if not pk_fields:
+        raise ValueError(
+            f"table {table_id!r} scoped transform needs a primary key:"
+            " upsert has no identity without one"
+        )
+    columns = [field.name for field in spec]
+    non_pk = [name for name in columns if name not in pk_fields]
+    pk_cols = ", ".join(f'"{name}"' for name in pk_fields)
+    select_sql = f'SELECT {pk_cols} FROM "{table_id}"'  # noqa: S608 - allowlisted
+    existing = {tuple(row) for row in conn.execute(select_sql).fetchall()}
+    updated = inserted = 0
+    for row in proposed:
+        key = tuple(row[name] for name in pk_fields)
+        values = [row[name] for name in columns]
+        if key in existing:
+            if non_pk:
+                assignments = ", ".join(f'"{name}" = ?' for name in non_pk)
+                where = " AND ".join(f'"{name}" = ?' for name in pk_fields)
+                update_sql = f'UPDATE "{table_id}" SET {assignments} WHERE {where}'  # noqa: S608 - allowlisted
+                conn.execute(
+                    update_sql,
+                    [row[name] for name in non_pk] + [row[name] for name in pk_fields],
+                )
+            updated += 1
+        else:
+            placeholders = ", ".join(["?"] * len(columns))
+            cols = ", ".join(f'"{name}"' for name in columns)
+            conn.execute(
+                f'INSERT INTO "{table_id}" ({cols}) VALUES ({placeholders})',  # noqa: S608 - allowlisted
+                values,
+            )
+            existing.add(key)
+            inserted += 1
+    detail = {
+        "scoped": True,
+        "versions": sorted(only_versions) if only_versions is not None else None,
+        "pks": list(only_pks) if only_pks is not None else None,
+        "inserted": inserted,
+        "updated": updated,
+    }
+    batch_id = conn.execute(
+        "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
+        " detail_json) VALUES ('transform', 1, ?, ?, ?, ?)",
+        (code_commit, clock_now, clock_now, json.dumps(detail)),
+    ).lastrowid
+    if batch_id is None:
+        raise RuntimeError("scoped transform batch INSERT produced no rowid")
+    conn.execute(
+        "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
+        (batch_id, table_id),
+    )
+    log.info(
+        "TRANSFORM_SCOPED",
+        f"scoped transform {table_id!r}: {inserted} inserted, {updated} updated",
+        {"table": table_id, **detail},
+    )
+    return BatchReport(
+        batch_id=batch_id,
+        kind="transform",
+        tables_affected=[table_id],
+        inserted=inserted,
+        updated=updated,
     )
 
 

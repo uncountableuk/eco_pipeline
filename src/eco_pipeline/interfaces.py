@@ -522,6 +522,9 @@ class Table:
     def load_all_data_sources(self) -> None:
         raise NotImplementedError(_STUB)
 
+    def transform_scoped(self, version: str, pks: Sequence[str] | None = None) -> BatchReport:
+        raise NotImplementedError(_STUB)
+
 
 class DataSource:
     """One source's binding against one table version."""

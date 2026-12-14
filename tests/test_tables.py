@@ -1036,3 +1036,66 @@ def test_migration_refuses_without_opt_in_and_on_drop(tmp_path):
     table._spec.pop()
     with pytest.raises(ValueError, match="refuses to drop"):
         tableset.load_all()
+
+
+def test_scoped_transform_upserts_without_deleting(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+
+    def _passthrough(rows):
+        return [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows]
+
+    v1 = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=False,
+    )
+    v2 = table.register_data_source(
+        version="v2",
+        source=DictSource([{"id": "B"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=_passthrough,
+        frozen=False,
+    )
+    table.data_source_load_order(v1, v2)
+    tableset.load_all()  # full replace: A, B
+    report = table.transform_scoped("v1", pks=["A"])
+    assert report.batch_id is not None and report.kind == "transform"
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT id FROM items ORDER BY id").fetchall() == [
+                ("A",),
+                ("B",),
+            ]
+            detail = conn.execute(
+                "SELECT detail_json FROM batches WHERE batch_id = ?", (report.batch_id,)
+            ).fetchone()[0]
+            assert __import__("json").loads(detail)["scoped"] is True
+        finally:
+            conn.close()
+
+
+def test_scoped_transform_rejects_unknown_version_and_pks(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    table = tableset.register_table(
+        "items", schema=[FieldSpec("id", "str", nullable=False, pk=True)]
+    )
+    v1 = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda r: r["id"],
+        map_fn=lambda rows: [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows],
+        frozen=False,
+    )
+    table.data_source_load_order(v1)
+    with pytest.raises(ValueError, match="unknown version"):
+        table.transform_scoped("v9")
+    with pytest.raises(ValueError, match="not staged"):
+        table.transform_scoped("v1", pks=["GHOST"])
