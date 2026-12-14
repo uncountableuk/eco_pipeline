@@ -92,9 +92,13 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
 | `json` | `TEXT` | `dict`/`list` or canonical JSON `str` | stored canonical; queryable via `json_extract` |
 | `media_ref` | `INTEGER REFERENCES media_index(media_id)` | `str` filename or `None`/blank | blank → `NULL`; else allocated PK |
 
-`FieldSpec.fk = (table, column)` renders as `REFERENCES <table>(<column>)` in DDL
-(`media_ref` implies `("media_index", "media_id")`). Full-table replaces and swaps run with
-`PRAGMA defer_foreign_keys = ON` and verify `PRAGMA foreign_key_check` (empty) before commit.
+`FieldSpec.fk = (table, column)` stays logical (no `REFERENCES` in DDL — a hard
+database FK would raise `IntegrityError` before the `on_orphan` policy runs).
+Parents build first (topological table order); each child row with a non-NULL
+FK value is checked against the parent's standard table in the same transaction
+(`fail` / `quarantine` / `drop`, default `fail`; no auto-cascade in v1).
+Full-table runs replace; scoped runs upsert by target PK. Additive schema drift
+with `evolve=True` swaps via `<table>__new` with a `migration` receipt.
 (Deferred: `geometry` — WKT/GeoJSON/GeoPackage support is recorded future work, not v1.)
 
 Stdlib-only runtime stands; the waiver path is documented but unspent.

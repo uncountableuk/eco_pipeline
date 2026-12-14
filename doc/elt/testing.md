@@ -26,12 +26,13 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
   quarantine-mode runs (bad rows land in `raw_quarantine` + `QUARANTINE_ROW`, valid rows proceed);
   consumable-predicate truth table; **rebuild-equivalence gold test** (complex lifecycle →
   canonical hash → wipe → replay → identical hash).
-- **Slice 2 (evolution, parity, drift):** `<table>__new` swap with `defer_foreign_keys`
-  (FKs + registered views survive; `foreign_key_check` empty pre-commit; unregistered
-  dependents fail loudly); migration failure intactness; `FieldSpec` new types
-  (`datetime` normalization, `json` canonicalization, `fk` REFERENCES generation);
-  `migration`+`transform` dual receipts; parity comparator fixtures
-  (null-vs-empty, float precision, missing PK); SQLAlchemy drift assertion.
+- **Slice 2 (evolution, parity, drift):** `<table>__new` additive-only swap
+  (added columns copy over, dropped/altered refuse; `migration`+`transform`
+  dual receipts); `FieldSpec` new types (`json` canonicalization, logical
+  `fk` with topological build order + `on_orphan` fail/quarantine/drop);
+  scoped upsert transform (version/pks, never deletes unmapped);
+  parity comparator fixtures (null-vs-empty, float precision/coercion,
+  missing keys, ignored metadata).
 - **Slice 3 (media):** `transform()` with a network-forbidding media double (zero-IO proof);
   tiny `max_archive_bytes` forcing multi-archive rollover (sealed archives immutable;
   routed `serve`; rebuild re-attach without re-download); placeholder/blank/retry lifecycle;
