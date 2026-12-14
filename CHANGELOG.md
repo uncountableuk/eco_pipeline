@@ -4,6 +4,40 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Slice 2: `FieldSpec` `json` type (canonical validation) + logical `fk`
+  with topological build order and explicit `on_orphan`
+  (`fail`/`quarantine`/`drop`, no auto-cascade in v1); additive-only
+  `<table>__new` schema migration with `migration` receipts (`evolve`
+  opt-in); scoped upsert transform `Table.transform_scoped(version, pks)`
+  (`TRANSFORM_SCOPED`); stdlib-only frame parity comparator (`parity.py`).
+- Slice 2.5: multi-branch `DataSource`s (`branch` alongside `version`);
+  ballast/scoping/quarantine per `(table, branch)`; `bindings` persists
+  `on_orphan` and drift-checks it.
+- Slice 3: media backfill/serve/retry (`MediaService`), size-rolling
+  numbered archive shards with rebuild re-attachment, SHA-256 placeholder
+  registry, `kind='media'` receipts (`TRANSFORM_SCOPED`, `ORPHAN_ROW_DROPPED`,
+  `LOG_PRUNED`, `MEDIA_*` log codes).
+- Slice 4: freeze ceremony (`freeze_collapse`, `unfreeze` with reason,
+  `delete_today_package`, `kind='freeze'` receipts) + remote log pruning
+  (`Pipeline.prune_remote_logs`, shared retention rule).
+- Frozen verbatim pass-through for legacy-faithful historic values
+  (unparseable strings ride through on frozen sources; live sources still
+  quarantine/fail).
+
+### Fixed
+- RunLog console redaction leak (stdout now prints the redacted record).
+- `ZippedCSV.load_records` streams via `TextIOWrapper` (constant memory).
+- `FROZEN_WRITE_REJECTED` aggregate WARN on mistaken unfrozen scopes.
+- Unreceipted-write guard is durable across processes (`ok=0` markers).
+- Identity-scoped ballast, spk-keyed transform quarantine, frozen
+  short-circuit (no unzip/stream/fetch), `--config` on every rclone call,
+  Drive conf refresh on rotation only, single-token media fetch with
+  401 retry, dev-aware log home + log-dir dev rerouting, Clock threading
+  (RunLog, ZippedCSV, tables).
+
 ## [2026-12-10]
 
 ### Added
