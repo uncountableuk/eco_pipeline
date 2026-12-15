@@ -28,7 +28,8 @@ from urllib.parse import urlsplit
 
 from .exceptions import GitHubAPIError
 
-_API_VERSION = "2026-11-29"
+_API_VERSION = "2022-11-28"
+_USER_AGENT = "eco-pipeline/0.1"
 _API_TIMEOUT = 30
 _TRANSFER_TIMEOUT = 300
 _MAX_ATTEMPTS = 3
@@ -145,6 +146,8 @@ class _GitHubReleaseClient:
             conn.timeout = timeout
             try:
                 if file_body is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        file_body.seek(0)
                     conn.putrequest(method, path, skip_host=True)
                     for name, value in current_headers.items():
                         conn.putheader(name, value)
@@ -173,7 +176,7 @@ class _GitHubReleaseClient:
                 reconnected = True
                 continue
             status = response.status
-            resp_headers = {k: v for k, v in response.getheaders()}
+            resp_headers = {k.lower(): v for k, v in response.getheaders()}
             if status in (301, 302, 303, 307, 308):
                 location = response.getheader("Location") or ""
                 redirects += 1
@@ -200,8 +203,14 @@ class _GitHubReleaseClient:
         body: bytes | None = None,
         file_body: Any = None,
         timeout: int = _API_TIMEOUT,
+        allowed_statuses: tuple[int, ...] = (),
     ) -> tuple[int, dict[str, str], bytes]:
-        """Send with rate-limit backoff and one 5xx retry; pooled unless proxied."""
+        """Send with rate-limit backoff and one 5xx retry; pooled unless proxied.
+
+        Raises ``GitHubAPIError`` for any ``status >= 400`` not listed in
+        ``allowed_statuses`` so pooled callers cannot misread an error
+        payload as a real release.
+        """
         retried_5xx = False
         rate_limit_waits = 0
         while True:
@@ -226,7 +235,7 @@ class _GitHubReleaseClient:
                         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme allowlisted at construction; fixed API paths
                             status, resp_headers, data = (
                                 response.status,
-                                dict(response.headers),
+                                {k.lower(): v for k, v in response.headers.items()},
                                 response.read(),
                             )
                     except urllib.error.HTTPError as exc:
@@ -236,27 +245,52 @@ class _GitHubReleaseClient:
             except GitHubAPIError as exc:
                 if exc.status in _RETRYABLE and not retried_5xx:
                     retried_5xx = True
+                    if file_body is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            file_body.seek(0)
                     time.sleep(1)
                     continue
                 raise
+            if status in _RETRYABLE and not retried_5xx:
+                retried_5xx = True
+                if file_body is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        file_body.seek(0)
+                time.sleep(1)
+                continue
             if status == 429 or (
-                status == 403 and resp_headers.get("X-RateLimit-Remaining") == "0"
+                status == 403 and resp_headers.get("x-ratelimit-remaining") == "0"
             ):
                 wait = self._rate_limit_wait(resp_headers)
                 if rate_limit_waits < 2 and wait <= _RATE_LIMIT_CEILING:
                     rate_limit_waits += 1
                     self._note_rate_limit(wait, url)
+                    if file_body is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            file_body.seek(0)
                     time.sleep(wait)
                     continue
-                raise GitHubAPIError(status, url, f"rate limited after waits; Retry-After {wait}s")
+                raise GitHubAPIError(status, url, f"rate limited after waits; backoff {wait}s")
+            if status >= 400 and status not in allowed_statuses:
+                raise GitHubAPIError(status, url, data.decode("utf-8", "replace")[:500])
             return status, resp_headers, data
 
     def _rate_limit_wait(self, headers: dict[str, str]) -> int:
-        """Seconds to wait: Retry-After first, then X-RateLimit-Reset, capped."""
-        try:
-            return max(0, min(int(headers.get("Retry-After", "60")), _RATE_LIMIT_CEILING))
-        except ValueError:
-            return 60
+        """Seconds to wait: Retry-After first, else X-RateLimit-Reset (unclamped)."""
+        lowered = {k.lower(): v for k, v in headers.items()}
+        retry_after = lowered.get("retry-after")
+        if retry_after is not None:
+            try:
+                return max(0, int(retry_after))
+            except ValueError:
+                return 60
+        reset = lowered.get("x-ratelimit-reset")
+        if reset is not None:
+            try:
+                return max(0, int(reset) - int(time.time()))
+            except ValueError:
+                return 60
+        return 60
 
     def _note_rate_limit(self, wait: int, url: str) -> None:
         log = self._log
@@ -273,6 +307,7 @@ class _GitHubReleaseClient:
             "Authorization": f"Bearer {self.github_token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": _API_VERSION,
+            "User-Agent": _USER_AGENT,
         }
         if extra:
             headers.update(extra)
@@ -305,16 +340,27 @@ class _GitHubReleaseClient:
     def _repo_url(self, suffix: str) -> str:
         return f"{self.api_base}/repos/{self.github_repo}{suffix}"
 
-    def get_release_with_etag(self, tag: str) -> tuple[dict[str, object] | None, str | None]:
-        """Fetch a release plus its ETag (None body on 404, ETag for 304 checks)."""
+    def get_release_with_etag(
+        self, tag: str, if_none_match: str | None = None
+    ) -> tuple[dict[str, object] | None, str | None]:
+        """Fetch a release plus its ETag (None body on 404, ETag for 304 checks).
+
+        Pass ``if_none_match`` for a conditional GET: returns ``(None, etag)``
+        on 304 without downloading the body.
+        """
         url = self._repo_url(f"/releases/tags/{tag}")
-        status, headers, data = self._send("GET", url, self._auth_headers())
+        extra = {"If-None-Match": if_none_match} if if_none_match else None
+        status, headers, data = self._send(
+            "GET", url, self._auth_headers(extra), allowed_statuses=(304, 404)
+        )
         if status == 404:
             return None, None
+        if status == 304:
+            return None, headers.get("etag")
         payload = json.loads(data.decode("utf-8"))
         if not isinstance(payload, dict):
             raise GitHubAPIError(0, url, "release JSON was not an object")
-        return payload, headers.get("ETag")
+        return payload, headers.get("etag")
 
     def get_release_by_tag(self, tag: str) -> dict[str, object] | None:
         """Return the release JSON for ``tag``, or None on 404."""
@@ -326,10 +372,17 @@ class _GitHubReleaseClient:
         if not etag:
             return False, None
         url = self._repo_url(f"/releases/tags/{tag}")
-        status, headers, _ = self._send("GET", url, self._auth_headers({"If-None-Match": etag}))
+        status, headers, _ = self._send(
+            "GET",
+            url,
+            self._auth_headers({"If-None-Match": etag}),
+            allowed_statuses=(304, 404),
+        )
         if status == 304:
             return True, etag
-        return False, headers.get("ETag")
+        if status == 404:
+            return False, None
+        return False, headers.get("etag")
 
     def list_releases(self, per_page: int = 100) -> list[dict[str, object]]:
         """Return every release (follows ``Link`` pagination)."""
@@ -341,7 +394,7 @@ class _GitHubReleaseClient:
             if not isinstance(data, list):
                 raise GitHubAPIError(0, url, "release listing JSON was not a list")
             releases.extend(data)
-            url = _next_link(headers.get("Link"))
+            url = _next_link(headers.get("link"))
         return releases
 
     def create_release(self, tag: str, name: str, body: str) -> dict[str, object]:
@@ -378,12 +431,18 @@ class _GitHubReleaseClient:
                     "Authorization": f"Bearer {self.github_token}",
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": _API_VERSION,
+                    "User-Agent": _USER_AGENT,
                     "Content-Type": content_type,
                     "Content-Length": str(size),
                 }
                 try:
                     status, _, data = self._send(
-                        "POST", url, headers, file_body=handle, timeout=_TRANSFER_TIMEOUT
+                        "POST",
+                        url,
+                        headers,
+                        file_body=handle,
+                        timeout=_TRANSFER_TIMEOUT,
+                        allowed_statuses=(422,),
                     )
                 except GitHubAPIError as exc:
                     last_error = exc
@@ -410,7 +469,9 @@ class _GitHubReleaseClient:
         """Best-effort removal of a same-name ghost asset before a clean retry."""
         try:
             release_id = int([p for p in urlsplit(upload_url).path.split("/") if p][-2])
-        except ValueError, IndexError:
+        except ValueError:
+            return
+        except IndexError:
             return
         try:
             _, _, data = self._send(
@@ -469,6 +530,7 @@ class _GitHubReleaseClient:
         headers = {
             "Authorization": f"Bearer {self.github_token}",
             "Accept": "application/octet-stream",
+            "User-Agent": _USER_AGENT,
         }
         last_error: GitHubAPIError | None = None
         for attempt in range(max(1, attempts)):
@@ -525,7 +587,7 @@ class _GitHubReleaseClient:
                     continue
                 if 400 <= status < 600:
                     response.read()
-                    return status, dict(response.headers)
+                    return status, {k.lower(): v for k, v in response.getheaders()}
                 dest = Path(dest_tmp)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with open(dest, "wb") as fh:
@@ -534,7 +596,7 @@ class _GitHubReleaseClient:
                         if not chunk:
                             break
                         fh.write(chunk)
-                return status, dict(response.headers)
+                return status, {k.lower(): v for k, v in response.getheaders()}
             except (
                 http.client.RemoteDisconnected,
                 ConnectionError,
@@ -559,7 +621,7 @@ class _GitHubReleaseClient:
                         if not chunk:
                             break
                         fh.write(chunk)
-                return response.status, dict(response.headers)
+                return response.status, {k.lower(): v for k, v in response.headers.items()}
         except urllib.error.HTTPError as exc:
             raise GitHubAPIError(
                 exc.code, url, exc.read().decode("utf-8", "replace")[:500]

@@ -71,6 +71,20 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- GET ----------------------------------------------------------
 
+    _ALLOWED_API_VERSIONS = frozenset({"2022-11-28", "2026-03-10"})
+
+    def _check_headers(self, path: str) -> bool:
+        """Enforce live-GitHub header rules; True when the check fails (sent)."""
+        if not self.headers.get("User-Agent"):
+            self._send_json(403, {"message": "Request forbidden by administrative rules"})
+            return True
+        if (path.startswith("/repos/") or path.startswith("/uploads")) and (
+            self.headers.get("X-GitHub-Api-Version") not in self._ALLOWED_API_VERSIONS
+        ):
+            self._send_json(400, {"message": "Invalid X-GitHub-Api-Version"})
+            return True
+        return False
+
     def _pop_planned(self, method: str) -> dict | None:
         """Consume a scripted failure for this (method, path-prefix), if any."""
         path, _ = self._route()
@@ -81,6 +95,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path, query = self._route()
+        if self._check_headers(path):
+            return
         planned = self._pop_planned("GET")
         if planned is not None:
             self._fake.calls.append(("GET", path))
@@ -213,6 +229,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path, query = self._route()
+        if self._check_headers(path):
+            return
         planned = self._pop_planned("POST")
         if planned is not None:
             self._fake.calls.append(("POST", path))
@@ -279,6 +297,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         path, _ = self._route()
+        if self._check_headers(path):
+            return
         self._fake.calls.append(("DELETE", path))
         parts = path.strip("/").split("/")
         if (

@@ -409,7 +409,8 @@ class MediaService(_MediaService):
         if seq is None:
             return None
         handle = archive.archive_handle(seq)
-        with handle.read_path() as path:
+
+        def _read_from_path(path: Path) -> bytes | None:
             if not Path(path).exists():
                 return None
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -420,6 +421,21 @@ class MediaService(_MediaService):
                 return bytes(row[0]) if row is not None else None
             finally:
                 conn.close()
+
+        # Immutable content-addressed shards: a local hit can never be
+        # invalidated by a sync, so try the local file first (sync=False)
+        # when the handle supports it; handles without a sync flag
+        # (local/fake adapters) take a single plain read.
+        try:
+            with handle.read_path(sync=False) as path:
+                hit = _read_from_path(Path(path))
+                if hit is not None:
+                    return hit
+        except TypeError:
+            with handle.read_path() as path:
+                return _read_from_path(Path(path))
+        with handle.read_path(sync=True) as path:
+            return _read_from_path(Path(path))
 
     def serve(self, ref: int | str) -> MediaResult:
         """Serve a blob or the registered default (never raises, except unknown refs)."""
@@ -496,7 +512,6 @@ class MediaService(_MediaService):
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
                 ensure_schema(conn)
-                placeholders = self._register_placeholders(conn, archive)
                 if names is None:
                     placeholders_in = ", ".join(["?"] * len(only_statuses))
                     wanted = [
@@ -508,7 +523,7 @@ class MediaService(_MediaService):
                         ).fetchall()
                     ]
                 else:
-                    wanted = [name for name in names if name]
+                    wanted = list(dict.fromkeys(name for name in names if name))
                     unknown = [
                         name
                         for name in wanted

@@ -8,6 +8,7 @@ testable in isolation.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shutil
@@ -15,7 +16,7 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -103,6 +104,7 @@ class SQLiteReleaseAdapter:
         self._last_synced_monotonic: float | None = None
         self._synced_etag: str | None = None
         self._hash_cache: dict[tuple[str, int, int], str] = {}
+        self._gh_client: _GitHubReleaseClient | None = None
 
     @property
     def rolling_tag(self) -> str:
@@ -141,10 +143,21 @@ class SQLiteReleaseAdapter:
         return f"{self.db_id}-{date_str}"
 
     def _client(self) -> _GitHubReleaseClient:
-        """Build the transport for one operation (stateless; pooling lives in the client)."""
-        return _GitHubReleaseClient(
-            self.github_repo, self.github_token, self.api_base, log=self._log
-        )
+        """Shared transport for the adapter lifetime (pool persists across calls)."""
+        if self._gh_client is None:
+            self._gh_client = _GitHubReleaseClient(
+                self.github_repo, self.github_token, self.api_base, log=self._log
+            )
+        return self._gh_client
+
+    def close(self) -> None:
+        """Drop pooled connections (releases TLS sockets held by the client)."""
+        client, self._gh_client = self._gh_client, None
+        if client is not None:
+            for conn in list(client._pool.values()):
+                with contextlib.suppress(Exception):
+                    conn.close()
+            client._pool.clear()
 
     def _log_event(self, code: str, message: str, data: dict[str, Any] | None = None) -> None:
         """Emit an engine log event when a RunLog is bound (silent otherwise)."""
@@ -344,6 +357,7 @@ class SQLiteReleaseAdapter:
             return None
         now = _parse_released_on(metadata.released_on)
         newest: str | None = None
+        newest_release: dict[str, object] | None = None
         for release in client.list_releases():
             tag = release.get("tag_name")
             if (
@@ -354,8 +368,8 @@ class SQLiteReleaseAdapter:
                 continue
             if newest is None or tag > newest:
                 newest = tag
+                newest_release = release
         if newest is not None:
-            newest_release = client.get_release_by_tag(newest)
             last_meta: ReleaseMetadata | None = None
             if newest_release is not None:
                 try:
@@ -469,6 +483,12 @@ class SQLiteReleaseAdapter:
         metadata = adapter._fetch_metadata(client, release)
         adapter._check_ancestry(metadata.git_commit, adapter.rolling_tag)
         adapter._download_release_db(client, release, metadata)
+        adapter._last_synced_monotonic = time.monotonic()
+        try:
+            _, etag = client.get_release_with_etag(adapter.rolling_tag)
+            adapter._synced_etag = etag
+        except Exception:
+            adapter._synced_etag = None
         return adapter
 
     def _connect_dev(self, create_if_missing: bool) -> None:
@@ -513,19 +533,33 @@ class SQLiteReleaseAdapter:
             return False
         client = self._client()
         if self._synced_etag is not None:
-            fresh, etag = client.release_not_modified(self.rolling_tag, self._synced_etag)
-            if fresh:
+            release, etag = client.get_release_with_etag(
+                self.rolling_tag, if_none_match=self._synced_etag
+            )
+            if release is None and etag is not None:
+                # 304: remote unchanged since our baseline.
                 self._last_synced_monotonic = now
                 return False
             if etag is not None:
                 self._synced_etag = etag
-        release, etag = client.get_release_with_etag(self.rolling_tag)
-        if etag is not None:
-            self._synced_etag = etag
+        else:
+            release, etag = client.get_release_with_etag(self.rolling_tag)
+            if etag is not None:
+                self._synced_etag = etag
         if release is None:
             self._last_synced_monotonic = now
             return False
         if self._asset_download_url(release, self.metadata_asset_name) is None:
+            orphan_gz = False
+            for _asset in self._release_assets(release):
+                if str(_asset.get("name", "")).endswith(".sqlite.gz"):
+                    orphan_gz = True
+                    break
+            if not self.db_path.exists() and orphan_gz:
+                raise RemoteConflictError(
+                    f"remote {self.rolling_tag} has orphan payload assets and no "
+                    "manifest; refusing to overwrite with a blank database"
+                )
             self._log_event(
                 "RELEASE_RECOVERED",
                 f"remote {self.rolling_tag} has no manifest; syncing local-only",
@@ -634,7 +668,12 @@ class SQLiteReleaseAdapter:
                 self._maybe_snapshot(client, gz_tmp, metadata)
         self._write_sidecar(metadata)
         self._last_synced_monotonic = time.monotonic()
-        self._synced_etag = None
+        try:
+            _remote, _etag = client.get_release_with_etag(self.rolling_tag)
+            if _etag is not None:
+                self._synced_etag = _etag
+        except Exception:
+            self._synced_etag = None
         return metadata
 
     def _recover_manifest_less(
@@ -705,7 +744,10 @@ class SQLiteReleaseAdapter:
         self.files.wal_checkpoint(self.db_path)
         post_sha = self._sha_cached(self.db_path)
         if post_sha == pre_sha:
-            return
+            sidecar = self.state.read(self.sidecar_path)
+            base_sha = sidecar.get("base_sha256_uncompressed") if sidecar else None
+            if base_sha is None or post_sha == base_sha:
+                return
         self.save()
 
     # -- sqlite3 convenience layers -----------------------------------------
@@ -818,7 +860,7 @@ class SQLiteReleaseAdapter:
         )
 
     def list_releases(self) -> list[ReleaseInfo]:
-        """List rolling plus formal releases (newest tag first)."""
+        """List rolling plus formal releases (newest tag first, no asset downloads)."""
         client = self._client()
         infos: list[ReleaseInfo] = []
         for release in client.list_releases():
@@ -827,9 +869,8 @@ class SQLiteReleaseAdapter:
                 tag == self.rolling_tag or tag.startswith(f"{self.db_id}-")
             ):
                 continue
-            released_on: str | None = None
-            with suppress(RemoteConflictError):
-                released_on = self._fetch_metadata(client, release).released_on
+            published = release.get("published_at") or release.get("created_at")
+            released_on = str(published) if isinstance(published, str) else None
             infos.append(ReleaseInfo(tag=tag, released_on=released_on))
         return infos
 

@@ -159,11 +159,13 @@ class _ConnectFactory:
     def remote_exists(self, db_id: str) -> bool:
         """Network probe for blank-index shard discovery only (never in `exists`).
 
-        Transport-level failures (no network, DNS, reset) report False so an
-        offline machine keeps working; GitHub API errors (401/403/503) fail
-        fast when publishing rather than silently misreading an outage as
-        "no remote shards".
+        Transport-level failures (no network, DNS, reset; ``status == 0``)
+        report False so an offline machine keeps working; GitHub API errors
+        (401/403/503) fail fast when publishing rather than silently
+        misreading an outage as "no remote shards". Dev mode never probes.
         """
+        if self._dev_mode:
+            return False
         from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
         from eco_pipeline.sqlite_release.exceptions import GitHubAPIError
 
@@ -174,12 +176,17 @@ class _ConnectFactory:
             github_token=self._github_token,
             code_repo_path=self._code_repo_path or ".",
             dev_mode=self._dev_mode,
+            api_base=self._api_base,
+            log=self._log,
         )
         try:
             return probe._client().get_release_by_tag(probe.rolling_tag) is not None
-        except GitHubAPIError:
+        except GitHubAPIError as exc:
+            if exc.status == 0:
+                return False
             raise
         except Exception:
+            return False
             return False
 
 

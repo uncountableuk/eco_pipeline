@@ -94,6 +94,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   different volume from system temp (first real staging run failed with
   EXDEV `/tmp/...` → data volume).
 - RunLog console redaction leak (stdout now prints the redacted record).
+- Audit #2 transport hardening (pre-prod, offline-proven): `User-Agent`
+  on every request + `X-GitHub-Api-Version: 2022-11-28`; `_send` raises on
+  any unexpected 4xx/5xx (kills the error-payload-as-release infinite
+  shard-probe storm) with per-caller allowlists (404/304/422), status-based
+  5xx retry with file rewind, unclamped `Retry-After`/`x-ratelimit-reset`
+  backoff, and lowercase header handling (ETag/Link/rate-limit);
+  `_ConnectFactory.remote_exists` honours `api_base`/`log`, never probes
+  in dev, and maps transport errors (`status == 0`) to False; single
+  conditional GET on sync (no double fetch on ETag miss); save/connect
+  refresh the ETag baseline; shared pooled client per adapter (`close()`
+  releases sockets); `_maybe_snapshot` reuses the listing (no refetch);
+  `list_releases` reads dates from the listing (no per-release manifest
+  downloads); blank-machine sync refuses to clobber orphan remote payloads;
+  `write_path` converges when a prior save deferred; media backfill
+  registers placeholders once (deduped names) and serves prefer local
+  shards before syncing. `FakeGitHub` rejects missing `User-Agent` (403)
+  and bad API versions (400) so regressions fail offline.
 - `ZippedCSV.load_records` streams via `TextIOWrapper` (constant memory).
 - `FROZEN_WRITE_REJECTED` aggregate WARN on mistaken unfrozen scopes.
 - Unreceipted-write guard is durable across processes (`ok=0` markers).
