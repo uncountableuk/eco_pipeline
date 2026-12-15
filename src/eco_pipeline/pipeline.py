@@ -187,7 +187,6 @@ class _ConnectFactory:
             raise
         except Exception:
             return False
-            return False
 
 
 class _LocalFactory:
