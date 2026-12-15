@@ -48,8 +48,10 @@ jobs:
       - name: Tests (pytest, zero skipped)
         run: make test
 
-      - name: Skills sync check (generated harness matches canonical)
-        run: make sync-check
-
+      # NOTE: no `make sync-check` here by design. The generated harness
+      # view (AGENTS.md, .opencode/skills/) is gitignored — nothing exists
+      # to diff against on a fresh checkout, so the check can only fail.
+      # It remains a local-dev gate (boot runs `make sync` first); the sync
+      # machinery itself is unit-tested under `make test`.
       - name: Coverage gate (80%+)
         run: make coverage-gate
