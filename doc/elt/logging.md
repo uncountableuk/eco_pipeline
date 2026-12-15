@@ -6,7 +6,7 @@ truth. Obtained as `pipe.log`.
 ## Sinks
 
 ```python
-log = RunLog(logs_dir, run_label, render="auto")  # auto -> notebook if detectable else cli
+log = RunLog(logs_dir, run_label, render="auto", clock=None)  # auto -> notebook if detectable else cli
 log.info("load.complete", stage="load", data={...})
 log.info("BALLAST_SKIP", stage="load", data={"table":..., "version":..., "skipped": n})
 with log.span("transform", version="ec5-package-8"): ...
@@ -18,8 +18,12 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
   contract. The same stream feeds a console renderer (plain bash / rich notebook).
   `with log.span(name, **ctx)` emits `span_start` on entry and `span_end` on clean exit
   (both carrying the context); an exception emits `span_error` with the redacted
-  exception type + message instead of `span_end`.
-- `logs_dir` obeys dev-routing like all project paths. Retention: prune beyond 30 days /
+  exception type + message + traceback instead of `span_end`.
+- `logs_dir` defaults dev-aware (`logs/` in prod, `logs-dev/` in dev — dev runs never
+  mix into the prod tree); pass an explicit `logs_dir` to relocate. To ride the
+  exit-sync upload, point it under a synced folder (e.g. `logs_dir="gdrive/logs"`).
+  `Pipeline` threads its injected `Clock` into the log (stamp, `ts`, prune).
+  Retention: prune beyond 30 days /
   200 runs (configurable). Line-buffered writes — a killed run leaves a readable partial.
 - `emit(code, level, message, data)` — available inside `map_fn` as the optional second
   argument (`map_fn(rows)` or `map_fn(rows, emit)`), and to all client orchestration code
@@ -37,10 +41,20 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 
 `BALLAST_SKIP (INFO)` · `FROZEN_WRITE_REJECTED (WARN)` · `HASH_IDENTICAL_SKIP (INFO)` ·
 `MEDIA_PLACEHOLDER_SUBSTITUTED (WARN)` · `QUARANTINE_ROW (WARN)` ·
-`MEDIA_MISSING (WARN)` · `MEDIA_FETCH_RETRYABLE (WARN)` · `TRANSFORM_MAPPING_MISSING (ERROR)` ·
+`MEDIA_MISSING (WARN)` · `MEDIA_FETCH_RETRYABLE (WARN)` · `MEDIA_BACKFILL_STARTED (INFO)` ·
+`MEDIA_SHARD_PUBLISHED (INFO)` · `MEDIA_BACKFILL_COMPLETE (INFO)` ·
+`TRANSFORM_MAPPING_MISSING (ERROR)` ·
 `TRANSFORM_VALIDATION_FAILED (ERROR)` · `PARITY_MISMATCH (ERROR)` ·
 `FETCH_REUSED_TODAY (INFO)` · `FREEZE_COLLAPSE (INFO)` · `SCHEMA_MIGRATION (WARN)` ·
-`RUN_FAILED (ERROR)`. Routine ballast skips log at INFO (thousands of normal skips must
+`RUN_FAILED (ERROR)` · `ORPHAN_ROW_DROPPED (INFO)` ·
+`TRANSFORM_SCOPED (INFO)` · `LOG_PRUNED (INFO)` · `PRUNE_REMOTE (INFO)` ·
+`RELEASE_UPLOADED (INFO)` · `RELEASE_DOWNLOADED (INFO)` · `RELEASE_RECOVERED (WARN)` ·
+`PUBLISH_DEFERRED (INFO)` · `GITHUB_RATE_LIMITED (WARN)` ·
+`EPICOLLECT_TOKEN_REFRESHED (INFO)` · `EPICOLLECT_PROJECT_FETCHED (INFO)` ·
+`EPICOLLECT_EXPORT_FETCHED (INFO)` · `EPICOLLECT_PULL_PACKED (INFO)` ·
+`EPICOLLECT_MEDIA_FETCHED (INFO)` · `EPICOLLECT_MEDIA_MISSING (INFO)` ·
+`EPICOLLECT_MEDIA_SKIPPED_STALE (INFO)` · `EPICOLLECT_RATE_LIMITED (WARN)`.
+Routine ballast skips log at INFO (thousands of normal skips must
 never train anyone to ignore warnings); `ERROR` always fails the run. Consumers map codes →
 actions (see GG `ecologist-skills.md`).
 

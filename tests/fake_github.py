@@ -44,6 +44,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_empty(self, status: int, extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
     def _send_bytes(self, payload: bytes, content_type: str) -> None:
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -65,8 +71,39 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- GET ----------------------------------------------------------
 
+    _ALLOWED_API_VERSIONS = frozenset({"2022-11-28", "2026-03-10"})
+
+    def _check_headers(self, path: str) -> bool:
+        """Enforce live-GitHub header rules; True when the check fails (sent)."""
+        if not self.headers.get("User-Agent"):
+            self._send_json(403, {"message": "Request forbidden by administrative rules"})
+            return True
+        if (path.startswith("/repos/") or path.startswith("/uploads")) and (
+            self.headers.get("X-GitHub-Api-Version") not in self._ALLOWED_API_VERSIONS
+        ):
+            self._send_json(400, {"message": "Invalid X-GitHub-Api-Version"})
+            return True
+        return False
+
+    def _pop_planned(self, method: str) -> dict | None:
+        """Consume a scripted failure for this (method, path-prefix), if any."""
+        path, _ = self._route()
+        for i, plan in enumerate(self._fake.fail_plan):
+            if plan.get("method", method) == method and path.startswith(plan.get("path", "")):
+                return self._fake.fail_plan.pop(i)
+        return None
+
     def do_GET(self) -> None:
         path, query = self._route()
+        if self._check_headers(path):
+            return
+        planned = self._pop_planned("GET")
+        if planned is not None:
+            self._fake.calls.append(("GET", path))
+            self._send_json(
+                planned.get("status", 500), planned.get("body", {}), planned.get("headers")
+            )
+            return
         self._fake.calls.append(("GET", path))
         parts = path.strip("/").split("/")
         if (
@@ -76,6 +113,14 @@ class _Handler(BaseHTTPRequestHandler):
             and parts[4] == "tags"
         ):
             self._get_release_by_tag(parts[5])
+        elif (
+            len(parts) == 6
+            and parts[0] == "repos"
+            and parts[3] == "releases"
+            and parts[5] == "assets"
+            and parts[4].isdigit()
+        ):
+            self._list_release_assets(parts[4])
         elif path.startswith("/repos/") and path.rstrip("/").endswith("/releases"):
             self._list_releases(query)
         elif len(parts) == 2 and parts[0] == "dl":
@@ -111,8 +156,38 @@ class _Handler(BaseHTTPRequestHandler):
         release = self._fake.releases.get(tag)
         if release is None:
             self._send_json(404, {"message": "Not Found"})
-        else:
-            self._send_json(200, self._release_json(release))
+            return
+        payload = self._release_json(release)
+        etag = sha256_hex(json.dumps(payload, sort_keys=True).encode("utf-8"))
+        if self.headers.get("If-None-Match") == etag:
+            self._send_empty(304, {"ETag": etag})
+            return
+        self._send_json(200, payload, {"ETag": etag})
+
+    def _list_release_assets(self, release_id: str) -> None:
+        try:
+            rid = int(release_id)
+        except ValueError:
+            self._send_json(404, {"message": "Not Found"})
+            return
+        release = next((r for r in self._fake.releases.values() if r["id"] == rid), None)
+        if release is None:
+            self._send_json(404, {"message": "Not Found"})
+            return
+        base = self._fake.api_base
+        self._send_json(
+            200,
+            [
+                {
+                    "id": asset["id"],
+                    "name": asset["name"],
+                    "size": len(asset["content"]),
+                    "browser_download_url": f"{base}/raw/{asset['id']}",
+                    "url": f"{base}/dl/{asset['id']}",
+                }
+                for asset in release["assets"].values()
+            ],
+        )
 
     def _list_releases(self, query: dict[str, str]) -> None:
         per_page = int(query.get("per_page", "100"))
@@ -132,6 +207,12 @@ class _Handler(BaseHTTPRequestHandler):
         if asset is None:
             self._send_json(404, {"message": "Not Found"})
             return
+        absolute = asset.get("redirect_abs")
+        if isinstance(absolute, str) and absolute:
+            self.send_response(302)
+            self.send_header("Location", absolute)
+            self.end_headers()
+            return
         self.send_response(302)
         self.send_header("Location", f"/raw/{asset_id}")
         self.end_headers()
@@ -141,12 +222,22 @@ class _Handler(BaseHTTPRequestHandler):
         if asset is None:
             self._send_json(404, {"message": "Not Found"})
             return
+        self._fake.auth_seen.append(self.headers.get("Authorization"))
         self._send_bytes(asset["content"], asset["content_type"])
 
     # -- POST ---------------------------------------------------------
 
     def do_POST(self) -> None:
         path, query = self._route()
+        if self._check_headers(path):
+            return
+        planned = self._pop_planned("POST")
+        if planned is not None:
+            self._fake.calls.append(("POST", path))
+            self._send_json(
+                planned.get("status", 500), planned.get("body", {}), planned.get("headers")
+            )
+            return
         self._fake.calls.append(("POST", path))
         parts = path.strip("/").split("/")
         if path.startswith("/repos/") and path.rstrip("/").endswith("/releases"):
@@ -206,6 +297,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         path, _ = self._route()
+        if self._check_headers(path):
+            return
         self._fake.calls.append(("DELETE", path))
         parts = path.strip("/").split("/")
         if (
@@ -252,6 +345,8 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.releases: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
+        self.fail_plan: list[dict] = []
+        self.auth_seen: list[str | None] = []
         self._rid = 0
         self._aid = 0
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)

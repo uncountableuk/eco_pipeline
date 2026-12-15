@@ -1,0 +1,19 @@
+# Pre-commit backstop: fast gates on every commit (seconds).
+# Full suites stay in CI. Hooks use the repo's own entrypoints
+# (`repo: local`) so the pinned versions in requirements-dev.txt apply —
+# never mirrored-hook repos (a version skew once changed what mypy
+# accepts, and the commit hook must match CI exactly).
+# Installed automatically by the shared devcontainer provision step.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-lint
+        name: ruff lint + format check
+        entry: make lint
+        language: system
+        pass_filenames: false
+      - id: mypy-strict
+        name: mypy strict
+        entry: make mypy
+        language: system
+        pass_filenames: false

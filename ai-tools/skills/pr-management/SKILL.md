@@ -16,15 +16,15 @@ Standard tooling only: `git`, `gh`, repo-shipped `scripts/`.
 
 ## 1. Timing — last-minute only
 
-Raise the `main`-target PR when all testing and checks on the branch are
-done — never mid-work as a placeholder. The final `main` PR owns all
-changelog edits in that merge (see `changelog`
-(`ai-tools/skills/changelog/SKILL.md`) merge-back rule; interim sub-PRs
-touch no changelog — entries defer to the final PR). Releasing tooling
-*is* merging to `main`, so the author dates the root log in the PR
-itself: rename `## [Unreleased]` to `## [YYYY-MM-DD]` with the intended
-merge date before requesting review (same-day merges append under an
-existing date heading; adjust if the merge slips a day).
+Raise the PR against the issue's agreed base branch when all testing and
+checks on the branch are done — never mid-work as a placeholder. The
+final base-target PR owns all changelog edits in that merge (see
+`changelog` (`ai-tools/skills/changelog/SKILL.md`) merge-back rule;
+interim sub-PRs touch no changelog — entries defer to the final PR).
+The author dates the root log in the PR itself: rename `## [Unreleased]`
+to `## [YYYY-MM-DD]` with the intended merge date before requesting
+review (same-day merges append under an existing date heading; adjust if
+the merge slips a day).
 
 ## 2. Title and body
 
@@ -37,9 +37,9 @@ existing date heading; adjust if the merge slips a day).
   sub-PRs), then Overview, what changed, and gate evidence (lint exit 0
   with zero errors AND warnings on the full output; both suites verbose
   `OK` with zero skipped/incomplete/risky; coverage at the profile's bar
-  where production code changed; link to the
-  `release-notes/unreleased/<issue>-<slug>.md` fragment when the change
-  needs anything on live). Job-specific sections (e.g. a release's
+  where production code changed; operator-run commands when the change
+  needs anything on live — exact commands in the issue, linked here).
+  Job-specific sections (e.g. a release's
   whole-release synthesis) are added by the calling workflow, following
   this skeleton — never pasted raw from helpers.
 - Synthesize bodies with plain `git`/`gh` — never bespoke helpers, never
@@ -47,11 +47,8 @@ existing date heading; adjust if the merge slips a day).
 
 ## 3. Milestone on the PR
 
-No milestones are configured in this repo yet: leave Milestone unset
-on every PR. (The routing table lives once, in `issue-management`
-(`ai-tools/skills/issue-management/SKILL.md`) rule 1 — set at creation;
-this rule only restates the PR-side consequence. When milestones are
-introduced, the table goes there first.)
+The PR carries the issue's milestone (set at creation per the project
+profile's routing — this rule only restates the PR-side consequence).
 
 ## 4. Board sync (manual)
 
@@ -74,11 +71,10 @@ fine-grained PATs; use the board UI instead and say so explicitly.
 - Validate every merge-back per `issue-management`
   (`ai-tools/skills/issue-management/SKILL.md`) rule 4: correct base, no
   rebased history, milestone + evidence, post-merge gates green, coverage
-  re-measured when production code changed, snippet snapshot when
-  runtime-affecting, fix matches its issue, versions untouched (release
-  shape owned by the release branch alone), parent issue commented on
-  create (what + why it blocks) and on merge-back (what landed + merge
-  commit).
+  re-measured when production code changed, fix matches its issue, versions
+  untouched (release shape owned by the release branch alone), parent issue
+  commented on create (what + why it blocks) and on merge-back (what landed
+  + merge commit).
 - AI pushes branches (publish/update/delete-after-merge); merges are
   operator-only (`workflow-contract`
   rule 4). PRs are created only on request.
@@ -89,6 +85,6 @@ Close-out owns the rest — see `issue-management`
 (`ai-tools/skills/issue-management/SKILL.md`) rule 5 (verify `MERGED`
 remotely, pull, delete branch local + remote, close issue explicitly,
 report end state). As part of close-out, re-run
-`python3 scripts/ai-tools/sync_skills.py` and `--check` so the generated
+`make sync` and `make sync-check` so the generated
 tree (gitignored) never goes stale on containers that are not rebuilt —
 never re-sync mid-issue while skills are still under development.

@@ -33,9 +33,15 @@ class _FileArchiveManager:
         return digest.hexdigest()
 
     @staticmethod
-    def gzip_file(src: Path | str, dest_gz: Path | str, chunk_size: int = _CHUNK_SIZE) -> None:
-        """Compress ``src`` to ``dest_gz`` without loading it into RAM."""
-        with open(src, "rb") as raw_in, gzip.open(dest_gz, "wb") as gz_out:
+    def gzip_file(
+        src: Path | str, dest_gz: Path | str, chunk_size: int = _CHUNK_SIZE, level: int = 9
+    ) -> None:
+        """Compress ``src`` to ``dest_gz`` without loading it into RAM.
+
+        ``level`` is zlib 0-9: media shards of JPEG bytes use 1 (10x faster,
+        same size); tabular databases use the default 9.
+        """
+        with open(src, "rb") as raw_in, gzip.open(dest_gz, "wb", compresslevel=level) as gz_out:
             shutil.copyfileobj(raw_in, gz_out, chunk_size)
 
     @staticmethod

@@ -8,8 +8,8 @@ from eco_pipeline.sqlite_release.git_inspector import _GitInspector
 
 
 def _git(repo, *args):
-    return subprocess.run(
-        ["git", *args],
+    return subprocess.run(  # noqa: S603 - test-local git, fixed args, tmp repos
+        ["git", *args],  # noqa: S607 - test-local git binary
         cwd=repo,
         capture_output=True,
         text=True,

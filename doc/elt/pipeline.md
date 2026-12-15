@@ -9,14 +9,19 @@ and cloud folders, then orchestrates them. Canonical signatures: `interfaces.md`
 ```python
 pipe = Pipeline(data_root, dev_mode=False,
                 run_label="pipeline", secrets_to_redact=(...),
-                release_adapter_factory=None, sync_runner=None, clock=None)
+                release_adapter_factory=None, sync_runner=None, clock=None,
+                logs_dir=None)
 ```
 (dev remotes live on each `register_cloud_folder(..., dev_remote_id=...)` — there is
 deliberately no global dev folder on the pipeline.)
 
 `data_root` is only the local base (e.g. `/app/data`) under which registered folders live;
 `dev_mode` reroutes every registered local dir to its dev counterpart (fail-loud if any
-dev remote equals its prod remote). `pipe` builds `log` (`RunLog`); tablesets hold their
+dev remote equals its prod remote). `pipe` builds `log` (`RunLog`, threaded with the
+injected `Clock`); the log home defaults dev-aware (`logs/` vs `logs-dev/`, never
+mixed) and accepts an explicit `logs_dir` — a relative `logs_dir` under a synced
+folder (e.g. `gdrive/logs`) rides the exit-sync upload and is auto-rerouted to the
+`-dev` tree in dev mode. Tablesets hold their
 own connections, all sharing the injected clock. Test doubles inject via the three protocol
 params — never by monkeypatching.
 

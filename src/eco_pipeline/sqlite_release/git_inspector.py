@@ -1,11 +1,14 @@
 """Git inspection for the release adapter (cleanliness + ancestry gates).
 
 All Git access goes through this one collaborator so the facade never
-shells out ad hoc. ``subprocess`` only — no shell, no ``gh`` CLI.
+shells out ad hoc. ``subprocess`` only — no shell, no ``gh`` CLI. The
+binary resolves once via ``shutil.which`` (fail fast, no PATH hijack);
+every call is list-form with caller-controlled fixed args.
 """
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -15,11 +18,15 @@ class _GitInspector:
 
     def __init__(self, repo_path: Path | str) -> None:
         self.repo_path = Path(repo_path)
+        git = shutil.which("git")
+        if git is None:
+            raise RuntimeError("git not found on PATH")
+        self._git = git
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         """Run ``git -C <repo> ...``; callers interpret the result."""
-        return subprocess.run(
-            ["git", "-C", str(self.repo_path), *args],
+        return subprocess.run(  # noqa: S603 - list-form, fixed args, resolved binary
+            [self._git, "-C", str(self.repo_path), *args],
             capture_output=True,
             text=True,
             timeout=60,

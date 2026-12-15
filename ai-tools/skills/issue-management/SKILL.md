@@ -15,15 +15,12 @@ on their own for any repo-touching task. Standard tooling only: `git`,
    raise an issue if none exists: quiz the operator on goal, trigger,
    steps, definition of done, and the explicit E2E-coverage decision;
    rewrite and review the body until approved (`gh issue create` /
-   `gh issue edit`), set the milestone per the routing below, then work
-   on an `issue-NNN` branch created locally and remotely from the agreed
-   base (`main`).
+   `gh issue edit`), set the milestone per the project profile's routing
+   (`ai-tools/projects/<name>.md`), then work on an `issue-NNN` branch
+   created locally and remotely from the agreed base (per the profile).
 
-    **Milestone routing (single home — PRs inherit this, see
-    `pr-management` §3):** no milestones are configured in this repo
-    yet — leave Milestone unset on every issue/PR. If release
-    bookkeeping ever needs milestones, the routing lives here and PRs
-    inherit it — never the reverse.
+    **Milestone routing (single home is the project profile — PRs inherit
+    this, see `pr-management` §3).**
 2. **Phased updates as you go — the issue is the approval surface.**
    Write the implementation plan into the issue first (via `gh issue
    comment`; workflows that keep a canonical plan in the body also edit
@@ -59,7 +56,9 @@ on their own for any repo-touching task. Standard tooling only: `git`,
    — PR merged, or abandoned with the report posted: (a) verify remotely,
    never trust local state alone (`gh pr view <N> --json
    state,mergedAt` shows `MERGED`, or the abandon decision is recorded on
-   the issue); (b) switch to the relevant branch — `issue-NNN` branch for sub-issues, else `main`; (c) pull (fetch + fast-forward — if it will not
+   the issue); (b) switch to the relevant branch — the parent
+   `issue-NNN` branch for sub-issues, else the agreed base (per the
+   profile); (c) pull (fetch + fast-forward — if it will not
    fast-forward, stop and resolve with the operator; never rebase or
    force-push shared branches); (d) confirm the merge commit is present
    and the tree is clean; (e) delete the old issue branch locally
@@ -69,26 +68,25 @@ on their own for any repo-touching task. Standard tooling only: `git`,
    listed); (f) close the associated issue explicitly — merges into
    non-default branches do NOT auto-close it: post a closing comment
    (merge commit, gate evidence) then `gh issue close MMM`; (g) re-run
-   `python3 scripts/ai-tools/sync_skills.py` and `--check` so the
+   `make sync` and `make sync-check` so the
    generated tree (gitignored) never goes stale on containers that are
    not rebuilt — never re-sync mid-issue while skills are still under
    development; (h) report the end state and wait for explicit operator
    confirmation before starting any next step — never chain into new
    work unprompted, or the paperwork drifts.
 6. **Which repo gets the issue.** Generic engine work (usable by any
-   pipeline) belongs here, in `connectedblue/eco_pipeline`;
-   GG-specific consumption and wiring belongs to
-   `gloriousgrasslands/glorious-grasslands`. Complementary work gets
-   companion issues, one per repo, each linked both ways in the body
-   (`Relates to <owner>/<repo>#NNN`). Never file GG work as an engine
-   issue (or vice versa) for convenience — propose the split to the
-   operator first (rule 4), then link the pair.
-7. **Tandem development with glorious-grasslands.** When engine work
-   here needs GG-side consumption (wiring, verification against the
-   survey pipeline), raise the companion issue on
-   `gloriousgrasslands/glorious-grasslands`, link both ways
-   (rule 6), and develop in tandem — engine change on the eco branch,
-   integration plus verification on the GG branch. Land in lockstep:
-   open PRs in both repos with cross-references, merge the engine PR
-   first, then the consumer PR, verifying integration after each.
-   Never merge a GG PR that depends on unmerged eco work.
+   pipeline) belongs to the engine repo; consumer-specific consumption
+   and wiring belongs to the consumer repo — the project profile names
+   both. Complementary work gets companion issues, one per repo, each
+   linked both ways in the body (`Relates to <owner>/<repo>#NNN`).
+   Never file engine work as a consumer issue (or vice versa) for
+   convenience — propose the split to the operator first (rule 4),
+   then link the pair.
+7. **Tandem development.** When work spans the engine/consumer seam,
+   raise the companion issue on the other repo, link both ways
+   (rule 6), and develop in tandem — engine change on the engine
+   branch, integration plus verification on the consumer branch. Land
+   in lockstep: open PRs in both repos with cross-references, merge
+   the engine PR first, then the consumer PR, verifying integration
+   after each. Never merge a consumer PR that depends on unmerged
+   engine work.

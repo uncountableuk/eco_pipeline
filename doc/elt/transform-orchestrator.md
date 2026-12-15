@@ -49,13 +49,18 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
   it derives from (lineage + error attribution). Where a mapping legitimately drops it,
   errors cite the input ordinal instead. It is stripped before writing in all cases.
 - Media names resolve to pending `media_index` PKs (allocate-or-lookup by name, local DB op,
-  zero network; `None`/blank → `NULL`).
+  zero network; `None`/blank → `NULL`). The row's `media_date_field` (when the table
+  declares one) is captured as `media_index.captured_at` for age-based backfill gating.
 - **Validation then write:** columns, types, nullability, PK uniqueness (multiple
   `FieldSpec(pk=True)` → table-level `PRIMARY KEY`). **Full-table runs** do a table-scoped
   full replace (`DELETE` all rows + `INSERT` every version's rows in registration order —
   fast and atomic at our scale). **Scoped runs** (`version=…`, `pks=…` as an *input*-row
   filter) are `INSERT OR REPLACE` upserts by target PK for local inspection only — they
-  never delete unmapped rows. Violations fail the run with version + PK (or ordinal).
+  never delete unmapped rows. Violations fail the run with version + PK (or ordinal) —
+  unless the source opted into `on_error="quarantine"` (Slice-1 trap (c)): then the bad
+  row lands in `raw_quarantine` with the staged payload, `TRANSFORM_VALIDATION_FAILED`
+  and a `QUARANTINE_ROW` count while valid rows proceed. Mapping crashes (`map_fn`
+  raising) always fail loudly — quarantine covers bad values, never broken code.
 - **Receipt rule:** the orchestrator always computes the new table state and compares its
   canonical hash against the existing standard table. It writes a `transform` receipt when
   a newer ingest was reconciled **or** the rows changed (code/mapping/config edits with no
@@ -88,9 +93,13 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
 | `json` | `TEXT` | `dict`/`list` or canonical JSON `str` | stored canonical; queryable via `json_extract` |
 | `media_ref` | `INTEGER REFERENCES media_index(media_id)` | `str` filename or `None`/blank | blank → `NULL`; else allocated PK |
 
-`FieldSpec.fk = (table, column)` renders as `REFERENCES <table>(<column>)` in DDL
-(`media_ref` implies `("media_index", "media_id")`). Full-table replaces and swaps run with
-`PRAGMA defer_foreign_keys = ON` and verify `PRAGMA foreign_key_check` (empty) before commit.
+`FieldSpec.fk = (table, column)` stays logical (no `REFERENCES` in DDL — a hard
+database FK would raise `IntegrityError` before the `on_orphan` policy runs).
+Parents build first (topological table order); each child row with a non-NULL
+FK value is checked against the parent's standard table in the same transaction
+(`fail` / `quarantine` / `drop`, default `fail`; no auto-cascade in v1).
+Full-table runs replace; scoped runs upsert by target PK. Additive schema drift
+with `evolve=True` swaps via `<table>__new` with a `migration` receipt.
 (Deferred: `geometry` — WKT/GeoJSON/GeoPackage support is recorded future work, not v1.)
 
 Stdlib-only runtime stands; the waiver path is documented but unspent.

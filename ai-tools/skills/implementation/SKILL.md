@@ -12,12 +12,18 @@ gated by `testing`; released by `project-release`.
 
 ## Standards
 
-- **Python 3.12**, stdlib-only runtime. No third-party imports in
+- **Python 3.14**, stdlib-only runtime. No third-party imports in
   `src/` — `urllib` over httpx/requests, `sqlite3` over ORMs, stdlib
   subprocess over shell-outs. New runtime dependencies need an explicit
   operator decision recorded on the issue first (10-year maintenance
   horizon: every dependency is a liability).
-- **Lint gate:** `make lint` (ruff) — zero errors AND zero warnings.
+- **Lint gate:** `make lint` (ruff, incl. `S` security rules) — zero errors
+  AND warnings. Suppressions name the exact code plus an inline reason;
+  never bare, never broad.
+- **Type gate:** `make mypy` (strict) — zero errors. Annotate everything
+  in `src/`; never commit an untyped def to silence the checker
+  (restructure instead). Third-party gaps live in `mypy.ini` per-module
+  overrides only — never a global `ignore_missing_imports`.
 - **No hardcoded credentials.** Ever. Secrets come from the environment
   only (`ECO_PIPELINE_TOKEN` as `GH_TOKEN`/`GITHUB_TOKEN` at runtime —
   see the project profile). Never paste values, never log them, never
@@ -34,5 +40,5 @@ gated by `testing`; released by `project-release`.
 - Network-touching code sits behind a seam tests can double
   (injectable base URL / session); subprocess use is wrapped so tests
   can stub it.
-- Report per phase: files changed, `make lint` output, tests added.
+- Report per phase: files changed, `make lint` + `make mypy` output, tests added.
 - Temp/scratch files removed after use, never committed.

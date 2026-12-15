@@ -24,8 +24,16 @@ Task skill: how to prove engine code works. Invoked by `project-issue`
   phase is documented, committed, then fixed.
 - **Coverage bar: 80%+** (`make coverage-gate`). Below-bar results get a
   time-boxed top-up or a written waiver in the issue — never silent.
-- **Gate evidence:** paste the full gate output (lint + test + coverage
-  lines) into the issue phase note and the PR body.
+- **Static typing:** `mypy` strict via `make mypy` — zero errors. Every
+  `src/` function is annotated; suppressions are never bare (exact error
+  code plus an inline `# reason`).
+- **Security lint:** ruff `S` rules (Bandit set) via `make lint` — zero
+  errors AND warnings. Every `noqa` names its exact code plus an inline
+  reason; per-file ignores exist only for `S101` in tests. Standalone
+  `bandit` is deliberately not used — ruff `S` covers the identical rule
+  family.
+- **Gate evidence:** paste the full gate output (lint + mypy + test +
+  coverage lines) into the issue phase note and the PR body.
 
 ## E2E (separate, opt-in)
 

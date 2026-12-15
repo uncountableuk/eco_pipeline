@@ -4,6 +4,13 @@ Part of the [ELT set](README.md). The complete external + internal contract. Sli
 encodes this file as `src/eco_pipeline/interfaces.py` plus `schema.sql` (see `raw-store.md`,
 `media.md` for DDL). No logic here, only contracts.
 
+Implementation placement (eco#8 Phase 1): `interfaces.py` holds the
+importable vocabulary (value objects, protocols, ABCs, the `FileSource`
+family) plus contract-shaped entry points; runtime logic lives beside
+each entry point (`runlog.py`, `rawstore.py`, `tables.py`, `pipeline.py`,
+`media.py`, `folders.py`), and the concrete classes subclass the
+contracts. `schema.sql` carries the `main` + `archive` sections.
+
 ```python
 from __future__ import annotations
 from abc import ABC, abstractmethod
@@ -74,8 +81,9 @@ class FileSource(EmitsRunLog, ABC):
     def load_records(self) -> Iterable[dict[str, Any]]: ...  # canonical raw payload dicts
 
 class LiveFileSource(FileSource):
-    """FileSource with a fetch rule evaluated against the local dir (UTC clock)."""
+    """FileSource with a fetch rule evaluated against the local dir (bound Clock, else UTC)."""
     fetch_rule: Literal["never", "always", "one_per_day"] = "one_per_day"
+    def bind_clock(self, clock: "Clock | None") -> "FileSource": ...
     def ensure_fresh(self, dest_dir: Path) -> Path: ...  # concrete: never=as-is;
         # always=fetch; one_per_day=skip if today's dated file exists
     @abstractmethod
@@ -84,7 +92,8 @@ class LiveFileSource(FileSource):
 class ZippedCSV(LiveFileSource):
     def __init__(self, folder: "CloudFolder | None", zip_file: str | Path | None, *,
                  zip_dir: str | Path | None = None, zip_api_src: "LiveSourceAdapter | None" = None,
-                 fetch_rule: str = "one_per_day", csv_file: str = "", ...) -> None: ...
+                 fetch_rule: str = "one_per_day", csv_file: str = "",
+                 clock: "Clock | None" = None, ...) -> None: ...
 class CSVFile(FileSource):
     def __init__(self, folder: "CloudFolder | None", path: str | Path, ...) -> None: ...
 class JSONFile(FileSource):
@@ -96,8 +105,32 @@ class LiveSourceAdapter(Protocol):
     def get_zip(self, dest_path: Path) -> Path: ...      # Epicollect-style dated pull
 
 class MediaSourceAdapter(Protocol):
-    def download(self, name: str, dest: Path) -> bool: ...  # True=bytes, False=404/missing;
-        # transient failures raise (status kept, retried later) — never fail the run
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
+    # True=bytes, False=404/missing; transient failures raise (status kept, retried later).
+    # captured_at (ISO date from the media index) lets age-gated adapters skip stale
+    # photos without fetching; adapters without a gate ignore it.
+
+# --- Framework-owned Epicollect transport (epicollect.py; Slice 5) ---
+# One shared object per run implements both seams above off one injected session
+# + one token cache. Consumers supply credentials + a declarative pull spec —
+# no consumer domain (no windows, filenames, ref discovery) lives here.
+
+class EpicollectCredentials:   # frozen dataclass: client_id, client_secret, project_slug
+    ...                        # secret validated lazily at first fetch, never at build
+class EpicollectExport:        # frozen dataclass: ref_type ("form"|"branch"), ref, filename
+    ...
+class EpicollectPullSpec:      # frozen dataclass: entries + from_date/end_date
+    ...
+class EpicollectProject:       # constructed once per run: (credentials, session=None, log=None, max_media_age_days=None)
+    def fetch_forms(self) -> list[dict]: ...            # project structure for caller-side mapping
+    def export_csv(self, entry: EpicollectExport, from_date: str, end_date: str) -> str: ...
+    def pull_adapter(self, spec: EpicollectPullSpec) -> EpicollectPullAdapter: ...  # shares token
+    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
+        # MediaSourceAdapter + age gate: stale captures skip without fetching (EPICOLLECT_MEDIA_SKIPPED_STALE).
+class EpicollectPullAdapter:   # LiveSourceAdapter bound to one spec
+    @property
+    def spec(self) -> EpicollectPullSpec: ...
+    def get_zip(self, dest_path: Path) -> Path: ...     # exports each entry, packs the zip
 
 class SyncRunner(Protocol):
     def copy_from_remote(self, remote_id, local_root, excludes=(), subdirs=()) -> None: ...
@@ -107,7 +140,10 @@ class SyncRunner(Protocol):
 class ReleaseAdapter(Protocol):   # wraps the real SQLiteReleaseAdapter API verbatim
     def read_path(self) -> AbstractContextManager[Path]: ...
     def write_path(self) -> AbstractContextManager[Path]: ...
-ReleaseAdapterFactory = Callable[[str], ReleaseAdapter]
+class ReleaseAdapterFactory(Protocol):
+    def __call__(self, db_id: str) -> ReleaseAdapter: ...
+    def exists(self, db_id: str) -> bool: ...   # side-effect-free local presence;
+        # probing uses this — never file creation, never network
 # factory("main"), factory("media-current"), factory("media-0001"), ...
 
 class Clock(Protocol):
@@ -117,7 +153,8 @@ class CloudProvider(EmitsRunLog, ABC):
     """Single-level ABC: two abstract transport methods + shared guards. S3/Dropbox
     specialisms inherit; no deeper hierarchy until a second provider exists."""
     @abstractmethod
-    def sync(self, local_dir: Path, remote_id: str, direction: SyncDirection) -> None: ...
+    def sync(self, local_dir: Path, remote_id: str, direction: SyncDirection,
+             excludes: Sequence[str] = ()) -> None: ...
     @abstractmethod
     def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
 
@@ -129,10 +166,16 @@ class Pipeline:
                  secrets_to_redact: Sequence[str] = (),
                  release_adapter_factory: ReleaseAdapterFactory | None = None,
                  sync_runner: SyncRunner | None = None,
-                 clock: Clock | None = None) -> None: ...
+                 clock: Clock | None = None,
+                 logs_dir: str | Path | None = None) -> None: ...
     # NOTE: no dev_drive_folder_id, no data-root layout opinions — dev remotes live per-folder.
     @property
     def log(self) -> "RunLog": ...
+    def tableset(self, name: str) -> "TableSet": ...   # public lookup; fail-loud
+    def media_archive(self, archive_id: str) -> "MediaArchive": ...  # public lookup
+    @property
+    def cloud_folders(self) -> list["CloudFolder"]: ...  # registration order snapshot
+    def cloud_folder(self, local_name: str) -> "CloudFolder": ...  # by dir name, dev-aware
     def register_tableset(self, name: str, *, db_id: str,
                           publish_to_github: bool = False,   # explicit opt-in; dev forces local
                           github_repo: str | None = None, github_token: str | None = None,
@@ -143,7 +186,14 @@ class Pipeline:
                                source_adapter: MediaSourceAdapter | None = None,
                                placeholders_dir: str | Path | None = None,
                                default_placeholder: str | None = None,
-                               max_archive_bytes: int = 1_000_000_000) -> "MediaArchive": ...
+                               max_archive_bytes: int = 1_000_000_000,
+                               github_repo: str | None = None,
+                               github_token: str | None = None,
+                               code_repo_path: str | Path | None = None,
+                               release_adapter_factory: ReleaseAdapterFactory | None = None,
+                               ) -> "MediaArchive": ...
+        # Shard handles mirror the tableset rule: explicit factory wins, else the
+        # pipeline-wide factory, else the connect/local fallback (publish needs creds).
     def register_cloud_folder(self, provider: CloudProvider, local_dir: str | Path,
                               remote_id: str, *, sync_type: SyncType = "twoway",
                               dev_remote_id: str | None = None,
@@ -155,12 +205,16 @@ class Pipeline:
     def is_consumable(self) -> bool: ...     # all tablesets consumable
 
 class TableSet:
-    def register_table(self, name: str, schema: list[FieldSpec]) -> "Table": ...
+    def register_table(self, name: str, schema: list[FieldSpec], *, evolve: bool = False,
+                       media_date_field: str | None = None) -> "Table": ...
+        # media_date_field: row field captured as media_index.captured_at for this table's media.
     def register_view(self, name: str, sql: str) -> None: ...   # re-created around swaps
     def open_db(self) -> AbstractContextManager[Path]: ...  # read-only downstream access
-    def write_connection(self) -> AbstractContextManager: ...  # managed-write escape hatch
+    def write_connection(self) -> AbstractContextManager: ...  # managed-write escape hatch;
+        # auto-creates sourceless (managed-only) tables from spec; marks predicate unreceipted
     def record_managed_write(self, table_id: str, *,
                              inserted=0, updated=0, deleted=0, detail=None) -> BatchReport: ...
+        # validates against spec, writes kind='transform' receipt, clears the unreceipted mark
     def publish(self) -> None: ...
     def is_consumable(self) -> bool: ...
     def load_all(self) -> None: ...
@@ -168,7 +222,7 @@ class TableSet:
     def unfreeze(self, version: str, *, reason: str) -> None: ...   # all tables bound to it
     def delete_today_package(self, version: str) -> bool: ...
     @property
-    def media(self) -> "MediaService": ...   # serve(ref) / retry(...) against this DB's index
+    def media(self) -> "MediaService": ...   # serve(ref) / retry(...) / backfill(...) against this DB's index
 
 class Table:
     def register_data_source(self, *, version: str, source: FileSource,
@@ -189,6 +243,7 @@ class DataSource:
     def source(self) -> FileSource: ...      # .load_records() directly callable
 
 class MediaArchive: ...    # handle from register_media_archive; shards derived via factory
+    # archive_exists(seq): side-effect-free probe (factory `exists`, no create, no net)
 class CloudFolder: ...     # handle; .sync() per sync_type (deferred_subdirs only on publish)
 class RunLog: ...          # info/warn/error + span(); central redaction; engine + <PROJECT>_* codes
 ```

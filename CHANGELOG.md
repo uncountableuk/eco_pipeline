@@ -4,6 +4,122 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Slice 2: `FieldSpec` `json` type (canonical validation) + logical `fk`
+  with topological build order and explicit `on_orphan`
+  (`fail`/`quarantine`/`drop`, no auto-cascade in v1); additive-only
+  `<table>__new` schema migration with `migration` receipts (`evolve`
+  opt-in); scoped upsert transform `Table.transform_scoped(version, pks)`
+  (`TRANSFORM_SCOPED`); stdlib-only frame parity comparator (`parity.py`).
+- Slice 2.5: multi-branch `DataSource`s (`branch` alongside `version`);
+  ballast/scoping/quarantine per `(table, branch)`; `bindings` persists
+  `on_orphan` and drift-checks it.
+- Slice 3: media backfill/serve/retry (`MediaService`), size-rolling
+  numbered archive shards with rebuild re-attachment, SHA-256 placeholder
+  registry, `kind='media'` receipts (`TRANSFORM_SCOPED`, `ORPHAN_ROW_DROPPED`,
+  `LOG_PRUNED`, `MEDIA_*` log codes).
+- Slice 4: freeze ceremony (`freeze_collapse`, `unfreeze` with reason,
+  `delete_today_package`, `kind='freeze'` receipts) + remote log pruning
+  (`Pipeline.prune_remote_logs`, shared retention rule) + generic published-output
+  pruning (`Pipeline.prune_remote_dir` over `SyncRunner.list_remote_files`
+  / `rclone lsf --files-only --recursive`, guarded to a named subdir).
+- Frozen verbatim pass-through for legacy-faithful historic values
+  (unparseable strings ride through on frozen sources; live sources still
+  quarantine/fail).
+- Framework-owned Epicollect transport (`epicollect.py`, Slice 5):
+  `EpicollectProject` (one instance per run — credentials + injected
+  session + shared token) implementing `MediaSourceAdapter.download` and
+  minting per-spec `LiveSourceAdapter`s via `pull_adapter(spec)`;
+  explicit `EpicollectPullSpec` (entries + date range, zero consumer
+  rules in eco); stdlib-only (session duck-typed/injected, never
+  imported); offline-safe construction, loud first fetch.
+- `media_index.captured_at` (ISO capture date from each table's declared
+  `media_date_field`, NULL when unknown) + age-gated media fetching: the
+  engine passes each row's date to `MediaSourceAdapter.download`, and
+  `EpicollectProject(max_media_age_days=...)` skips stale captures without
+  touching the network (`EPICOLLECT_MEDIA_SKIPPED_STALE`). No filename
+  sniffing: the date comes from the survey record, and unparseable/missing
+  dates always fetch. Out-of-season rebuilds never hit the API.
+
+### Fixed
+
+- Stopped the per-photo GitHub release storm on prod backfill: one open
+  write handle per touched shard per backfill (single publish each),
+  in-memory size tracking, discovery once per run, fail-fast remote
+  probing, no empty-shard pre-publish, read-path coalescing (memoized
+  adapters, 300 s sync TTL + ETag, cached hashes), and idle runs that write
+  nothing publish nothing (lazy ingest receipts, receipt-free no-op
+  backfills). New `MEDIA_*` log codes throughout.
+- Atomic rolling-asset swap (hash-suffixed payloads, manifest-first
+  ordering, superseded pruning) with manifest-less self-healing
+  (`RELEASE_RECOVERED`); dated snapshots compare newest-only and gate on a
+  content hash (`content_sha256` in the manifest, `None` disables), with
+  `PUBLISH_DEFERRED` while an ok=0 managed write is unreceipted.
+- stdlib `http.client` pooling with cross-host auth stripping, reconnect
+  handling and proxy bypass; 429/rate-limit backoff (`GITHUB_RATE_LIMITED`),
+  300 s transfer timeouts with 3x retry + 422 ghost cleanup, gzip level 1
+  for JPEG media shards; adapter upload/download INFO logging (`RELEASE_UPLOADED`,
+  `RELEASE_DOWNLOADED`).
+
+- Pre-PR audit pass (eco#8): `freeze_collapse` aborts with the missing-PK
+  list unless the newest dated zip covers every staged `raw.source_pk`
+  (explicit `allow_partial=True` bypass), and freeze/`delete_today_package`
+  deletions propagate to the remote (a copy-only pull would otherwise
+  resurrect them); `register_media_archive` dev-reroutes a relative
+  `placeholders_dir` like `logs_dir`; `PRUNE_REMOTE` registered in
+  `codes.py` + `logging.md` + registry AST tripwire; frozen valid values
+  normalise before verbatim fallback; `transform_scoped` matches full-load
+  options (media date field, drift mode, views); no more pre-published empty
+  `seq + 1` shards; injectable `Clock` for the Epicollect age gate; blank-index
+  shard discovery falls back to an explicit error-swallowing remote probe
+  (`remote_exists`, never inside the side-effect-free `exists`).
+
+- Rebuild probing no longer materialises shards: `MediaArchive.archive_exists`
+  probes via the factory's side-effect-free `exists` (no creation, no network)
+  instead of handle construction, which resolve-or-creates. The first real
+  staging run looped forever creating thousands of empty shards without
+  storing a single photo. `ReleaseAdapterFactory` is now a Protocol with
+  `__call__` + `exists`; production and local factories implement both.
+
+- Media archives share the tableset handle fallback: without an injected
+  factory, shards resolve via the same connect/local rule (publish needs
+  repo + token, else local) instead of failing at first backfill with a
+  missing factory. New explicit per-archive `release_adapter_factory`
+  override; first real staging run exposed the gap.
+
+- Release-DB download staging now lives beside the destination (same
+  filesystem), so the atomic install rename works when the data root is a
+  different volume from system temp (first real staging run failed with
+  EXDEV `/tmp/...` → data volume).
+- RunLog console redaction leak (stdout now prints the redacted record).
+- Audit #2 transport hardening (pre-prod, offline-proven): `User-Agent`
+  on every request + `X-GitHub-Api-Version: 2022-11-28`; `_send` raises on
+  any unexpected 4xx/5xx (kills the error-payload-as-release infinite
+  shard-probe storm) with per-caller allowlists (404/304/422), status-based
+  5xx retry with file rewind, unclamped `Retry-After`/`x-ratelimit-reset`
+  backoff, and lowercase header handling (ETag/Link/rate-limit);
+  `_ConnectFactory.remote_exists` honours `api_base`/`log`, never probes
+  in dev, and maps transport errors (`status == 0`) to False; single
+  conditional GET on sync (no double fetch on ETag miss); save/connect
+  refresh the ETag baseline; shared pooled client per adapter (`close()`
+  releases sockets); `_maybe_snapshot` reuses the listing (no refetch);
+  `list_releases` reads dates from the listing (no per-release manifest
+  downloads); blank-machine sync refuses to clobber orphan remote payloads;
+  `write_path` converges when a prior save deferred; media backfill
+  registers placeholders once (deduped names) and serves prefer local
+  shards before syncing. `FakeGitHub` rejects missing `User-Agent` (403)
+  and bad API versions (400) so regressions fail offline.
+- `ZippedCSV.load_records` streams via `TextIOWrapper` (constant memory).
+- `FROZEN_WRITE_REJECTED` aggregate WARN on mistaken unfrozen scopes.
+- Unreceipted-write guard is durable across processes (`ok=0` markers).
+- Identity-scoped ballast, spk-keyed transform quarantine, frozen
+  short-circuit (no unzip/stream/fetch), `--config` on every rclone call,
+  Drive conf refresh on rotation only, single-token media fetch with
+  401 retry, dev-aware log home + log-dir dev rerouting, Clock threading
+  (RunLog, ZippedCSV, tables).
+
 ## [2026-12-10]
 
 ### Added

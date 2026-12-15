@@ -18,11 +18,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sync_skills import (
     SyncError,
     check_agent_context,
+    check_merged,
     check_tree,
     collect_projects,
     collect_technologies,
+    resolve_library,
     rmtree,
     sync_agent_context,
+    sync_merged,
     sync_tree,
     validate_canonical,
 )
@@ -30,7 +33,7 @@ from sync_skills import (
 FRONTMATTER = (
     "---\nname: {name}\ndescription: {desc}\nscope: {scope}\n{project_line}---\n\n# {title}\n"
 )
-SCRATCH_BASE = Path("/tmp/opencode/sync-skills-tests")
+SCRATCH_BASE = Path("/tmp/opencode/sync-skills-tests")  # noqa: S108 - designated scratch root
 
 
 def make_skill(
@@ -335,6 +338,87 @@ def check_context_drift():
     assert check_agent_context(case_dir) == []
 
 
+def check_upstream_project_skills_stay_home():
+    case_dir = SCRATCH_BASE / "upstream-project-stays"
+    if case_dir.exists():
+        rmtree(case_dir)
+    local = case_dir / "local" / "ai-tools" / "skills"
+    upstream = case_dir / "up" / "ai-tools" / "skills"
+    local.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    make_skill(local, "changelog", name="changelog", scope="project", project="demo")
+    make_skill(upstream, "changelog", name="changelog", scope="project", project="up")
+    make_skill(upstream, "shared", name="shared", scope="generic", project="")
+    resolved, strict = resolve_library(local, upstream)
+    assert strict is True
+    assert sorted(resolved) == ["changelog", "shared"]
+    assert resolved["changelog"][0].parent.parent.parent == local.parent.parent
+
+
+def test_upstream_pointer_file_used_when_flag_omitted():
+    from sync_skills import default_upstream
+
+    case_dir = SCRATCH_BASE / "upstream-pointer"
+    if case_dir.exists():
+        rmtree(case_dir)
+    (case_dir / "ai-tools").mkdir(parents=True)
+    assert default_upstream(case_dir) is None
+    (case_dir / "ai-tools" / "upstream.txt").write_text(
+        "# comment\n\n../eco_pipeline/ai-tools/skills\n", encoding="utf-8"
+    )
+    assert default_upstream(case_dir) == "../eco_pipeline/ai-tools/skills"
+
+
+def check_upstream_prefers_upstream_generics():
+    case_dir = SCRATCH_BASE / "upstream-resolve"
+    if case_dir.exists():
+        rmtree(case_dir)
+    local = case_dir / "local" / "ai-tools" / "skills"
+    upstream = case_dir / "up" / "ai-tools" / "skills"
+    local.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    make_skill(local, "mine", name="mine", scope="project", project="demo")
+    make_skill(upstream, "shared", name="shared", scope="generic", project="")
+    generated = case_dir / ".opencode" / "skills"
+    resolved, strict = resolve_library(local, upstream)
+    assert strict is True
+    assert sorted(resolved) == ["mine", "shared"]
+    assert sync_merged(resolved, generated, case_dir) == ["mine", "shared"]
+    shared_text = (generated / "shared" / "SKILL.md").read_text(encoding="utf-8")
+    assert "(upstream)" in shared_text
+    assert check_merged(resolved, generated, case_dir) == []
+
+
+def check_upstream_shadow_is_loud():
+    case_dir = SCRATCH_BASE / "upstream-shadow"
+    if case_dir.exists():
+        rmtree(case_dir)
+    local = case_dir / "local" / "ai-tools" / "skills"
+    upstream = case_dir / "up" / "ai-tools" / "skills"
+    local.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    make_skill(local, "shared", name="shared", scope="generic", project="")
+    make_skill(upstream, "shared", name="shared", scope="generic", project="")
+    try:
+        resolve_library(local, upstream)
+    except SyncError as exc:
+        assert "shadows the upstream copy" in str(exc)
+    else:
+        raise AssertionError("shadowing local generic must fail")
+
+
+def check_upstream_missing_falls_back_with_warning():
+    case_dir = SCRATCH_BASE / "upstream-missing"
+    if case_dir.exists():
+        rmtree(case_dir)
+    local = case_dir / "local" / "ai-tools" / "skills"
+    local.mkdir(parents=True)
+    make_skill(local, "mine", name="mine", scope="project", project="demo", requires=["shared"])
+    resolved, strict = resolve_library(local, case_dir / "nope")
+    assert strict is False  # unknown requires warn, not fail
+    assert sorted(resolved) == ["mine"]
+
+
 CASES = [
     ("round-trip layout + header", check_round_trip),
     ("idempotent double run", check_idempotent),
@@ -348,6 +432,11 @@ CASES = [
     ("list-technologies", check_list_technologies),
     ("context round-trip", check_context_round_trip),
     ("context drift", check_context_drift),
+    ("upstream prefers upstream generics", check_upstream_prefers_upstream_generics),
+    ("upstream shadow is loud", check_upstream_shadow_is_loud),
+    ("upstream missing falls back", check_upstream_missing_falls_back_with_warning),
+    ("upstream project skills stay home", check_upstream_project_skills_stay_home),
+    ("upstream pointer file", test_upstream_pointer_file_used_when_flag_omitted),
 ]
 
 

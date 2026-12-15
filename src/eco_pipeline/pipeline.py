@@ -1,0 +1,618 @@
+"""Pipeline registry + orchestration (Phase 3).
+
+The client constructs ``Pipeline`` with no storage opinions beyond the
+local base: tablesets, media archives and cloud folders register here,
+then run explicitly (sync → tablesets → reports → publish) or via the
+``run_all`` bundle sharing the same code path. Test doubles inject
+through the three protocol params — never monkeypatching.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from eco_pipeline import media as _media
+from eco_pipeline.folders import CloudFolder
+from eco_pipeline.interfaces import (
+    Clock,
+    CloudProvider,
+    MediaArchive,
+    MediaSourceAdapter,
+    Pipeline as _Pipeline,
+    ReleaseAdapter,
+    ReleaseAdapterFactory,
+    SyncRunner,
+    SyncType,
+)
+from eco_pipeline.local_adapter import LocalReleaseAdapter
+from eco_pipeline.rawstore import SystemClock
+from eco_pipeline.runlog import RunLog, retention_split
+from eco_pipeline.tables import TableSet
+
+_DB_ID_RE = re.compile(r"^[a-z0-9-]+$")
+_DEFAULT_DB_SUBDIR = "db"
+
+
+def _git_head(code_repo_path: str | Path | None) -> str | None:
+    """Best-effort consumer commit for batch provenance (None when unknown)."""
+    if code_repo_path is None:
+        return None
+    git = shutil.which("git")
+    if git is None:
+        return None
+    with suppress(Exception):
+        out = subprocess.run(  # noqa: S603 - list-form, trusted fixed args, resolved binary
+            [git, "-C", str(code_repo_path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        return out.stdout.strip() or None
+    return None
+
+
+def _require_clean_tree(code_repo_path: str | Path | None, owner: str) -> None:
+    """Fail fast on dirty checkouts before any network or Drive work.
+
+    Prod-only guard: publishing from a dirty tree would stamp releases with
+    an unrepeatable state. Skipped for dev mode and injected (test) factories
+    at the call sites — only real ``_ConnectFactory`` publishes reach here.
+    """
+
+    from eco_pipeline.sqlite_release.exceptions import DirtyGitRepoError
+    from eco_pipeline.sqlite_release.git_inspector import _GitInspector
+
+    if not _GitInspector(code_repo_path or ".").is_clean():
+        raise DirtyGitRepoError(
+            f"refusing to register {owner} with publish_to_github=True from"
+            f" {code_repo_path or '.'}: dirty tree (commit or stash first)"
+        )
+
+
+class _ConnectFactory:
+    """Production factory: resolve-or-create per db; presence is local-only.
+
+    Handles are memoized per ``db_id`` so repeated opens (per-photo probes,
+    per-parcel serves) share one adapter — sync TTL and hash caches live on
+    the shared instance instead of re-syncing and re-hashing per handle.
+    """
+
+    def __init__(
+        self,
+        data_root: Path,
+        github_repo: str,
+        github_token: str,
+        code_repo_path: Path | str,
+        dev_mode: bool,
+        *,
+        log: Any = None,
+        sync_ttl_seconds: float = 300.0,
+        gzip_level: int = 6,
+        content_hash_fn: Callable[[Path], str] | None = None,
+        can_publish_fn: Callable[[Path], bool] | None = None,
+        snapshot_cadence_days: int | None = 7,
+        api_base: str | None = None,
+    ) -> None:
+        self._data_root = data_root
+        self._github_repo = github_repo
+        self._github_token = github_token
+        self._code_repo_path = code_repo_path
+        self._dev_mode = dev_mode
+        self._log = log
+        self._sync_ttl_seconds = sync_ttl_seconds
+        self._gzip_level = gzip_level
+        self._content_hash_fn = content_hash_fn
+        self._can_publish_fn = can_publish_fn
+        self._snapshot_cadence_days = snapshot_cadence_days
+        self._api_base = api_base
+        self._handles: dict[str, ReleaseAdapter] = {}
+
+    def _db_path(self, db_id: str) -> Path:
+        return self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite"
+
+    def __call__(self, db_id: str) -> ReleaseAdapter:
+        if db_id not in self._handles:
+            from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+            self._handles[db_id] = SQLiteReleaseAdapter.connect(
+                self._db_path(db_id),
+                self._github_repo,
+                db_id,
+                min_days_between_releases=self._snapshot_cadence_days,
+                github_token=self._github_token,
+                code_repo_path=self._code_repo_path or ".",
+                dev_mode=self._dev_mode,
+                create_if_missing=True,
+                api_base=self._api_base,
+                log=self._log,
+                sync_ttl_seconds=self._sync_ttl_seconds,
+                gzip_level=self._gzip_level,
+                content_hash_fn=self._content_hash_fn,
+                can_publish_fn=self._can_publish_fn,
+            )
+        return self._handles[db_id]
+
+    def exists(self, db_id: str) -> bool:
+        """Local presence only: never creates files, never touches the network."""
+        from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+
+        probe = SQLiteReleaseAdapter(
+            db_path=self._db_path(db_id),
+            github_repo=self._github_repo,
+            db_id=db_id,
+            github_token=self._github_token,
+            code_repo_path=self._code_repo_path or ".",
+            dev_mode=self._dev_mode,
+        )
+        if self._dev_mode:
+            return probe.sandbox_path.exists() or probe.db_path.exists()
+        return probe.db_path.exists()
+
+    def remote_exists(self, db_id: str) -> bool:
+        """Network probe for blank-index shard discovery only (never in `exists`).
+
+        Transport-level failures (no network, DNS, reset; ``status == 0``)
+        report False so an offline machine keeps working; GitHub API errors
+        (401/403/503) fail fast when publishing rather than silently
+        misreading an outage as "no remote shards". Dev mode never probes.
+        """
+        if self._dev_mode:
+            return False
+        from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+        from eco_pipeline.sqlite_release.exceptions import GitHubAPIError
+
+        probe = SQLiteReleaseAdapter(
+            db_path=self._db_path(db_id),
+            github_repo=self._github_repo,
+            db_id=db_id,
+            github_token=self._github_token,
+            code_repo_path=self._code_repo_path or ".",
+            dev_mode=self._dev_mode,
+            api_base=self._api_base,
+            log=self._log,
+        )
+        try:
+            return probe._client().get_release_by_tag(probe.rolling_tag) is not None
+        except GitHubAPIError as exc:
+            if exc.status == 0:
+                return False
+            raise
+        except Exception:
+            return False
+
+
+class _LocalFactory:
+    """Local-only factory: plain files under the data root."""
+
+    def __init__(self, data_root: Path) -> None:
+        self._data_root = data_root
+
+    def _db_path(self, db_id: str) -> Path:
+        return self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite"
+
+    def __call__(self, db_id: str) -> ReleaseAdapter:
+        return LocalReleaseAdapter(self._db_path(db_id), db_id=db_id)
+
+    def exists(self, db_id: str) -> bool:
+        return self._db_path(db_id).exists()
+
+    def remote_exists(self, db_id: str) -> bool:
+        """Local-only factory: nothing is ever published, so nothing is remote."""
+        return False
+
+
+class Pipeline(_Pipeline):
+    """Rooted object graph: register tablesets, archives, folders; run."""
+
+    def __init__(
+        self,
+        data_root: str | Path,
+        *,
+        dev_mode: bool = False,
+        run_label: str = "pipeline",
+        secrets_to_redact: Sequence[str] = (),
+        release_adapter_factory: ReleaseAdapterFactory | None = None,
+        sync_runner: SyncRunner | None = None,
+        clock: Clock | None = None,
+        logs_dir: str | Path | None = None,
+    ) -> None:
+        self._data_root = Path(data_root)
+        self._dev_mode = dev_mode
+        self._factory = release_adapter_factory
+        self._sync_runner = sync_runner
+        self._clock = clock
+        # Logs default dev-aware (never mix dev runs into the prod tree).
+        # To ride the exit_sync upload, pass a dir under a synced folder
+        # (e.g. logs_dir="gdrive/logs" — auto-rerouted to "gdrive-dev/logs"
+        # in dev, same "-dev" convention as folders).
+        default_logs = "logs-dev" if dev_mode else "logs"
+        resolved_logs = Path(logs_dir) if logs_dir is not None else Path(default_logs)
+        if dev_mode and not resolved_logs.is_absolute():
+            parts = resolved_logs.parts
+            if parts and not parts[0].endswith("-dev"):
+                resolved_logs = Path(parts[0] + "-dev", *parts[1:])
+        if not resolved_logs.is_absolute():
+            resolved_logs = self._data_root / resolved_logs
+        root = self._data_root.resolve()
+        try:
+            resolved_logs.resolve().relative_to(root)
+        except ValueError:
+            raise ValueError(
+                f"logs_dir {str(logs_dir)!r} escapes the data root {str(self._data_root)!r}"
+            ) from None
+        self._log = RunLog(resolved_logs, run_label, secrets=secrets_to_redact, clock=self._clock)
+        self._tablesets: dict[str, TableSet] = {}
+        self._order: list[str] | None = None
+        self._folders: list[CloudFolder] = []
+        self._archives: dict[str, _media.MediaArchive] = {}
+
+    @property
+    def log(self) -> RunLog:
+        """This run's log (the AI reads its JSONL, never the DB)."""
+        return self._log
+
+    def tableset(self, name: str) -> TableSet:
+        """Public lookup: the registered tableset (fail-loud on unknown)."""
+        try:
+            return self._tablesets[name]
+        except KeyError:
+            known = sorted(self._tablesets) or ["<none registered>"]
+            raise ValueError(f"unknown tableset {name!r}: registered: {known}") from None
+
+    def media_archive(self, archive_id: str) -> _media.MediaArchive:
+        """Public lookup: the registered media archive (fail-loud on unknown)."""
+        try:
+            return self._archives[archive_id]
+        except KeyError:
+            known = sorted(self._archives) or ["<none registered>"]
+            raise ValueError(f"unknown media archive {archive_id!r}: registered: {known}") from None
+
+    @property
+    def cloud_folders(self) -> list[CloudFolder]:
+        """Registered folders in registration order (read-only snapshot)."""
+        return list(self._folders)
+
+    def cloud_folder(self, local_name: str) -> CloudFolder:
+        """Public lookup by folder dir name (dev-aware, e.g. ``gdrive-dev``)."""
+        for folder in self._folders:
+            if Path(folder.local_dir).name == local_name:
+                return folder
+        known = [Path(f.local_dir).name for f in self._folders] or ["<none registered>"]
+        raise ValueError(f"unknown cloud folder {local_name!r}: registered: {known}")
+
+    @property
+    def dev_mode(self) -> bool:
+        """Dev routing switch (local-only everywhere when True)."""
+        return self._dev_mode
+
+    def _factory_for(
+        self,
+        *,
+        publish: bool,
+        github_repo: str | None,
+        github_token: str | None,
+        code_repo_path: str | Path | None,
+        owner: str,
+        gzip_level: int = 6,
+        content_hash_fn: Callable[[Path], str] | None = None,
+        can_publish_fn: Callable[[Path], bool] | None = None,
+        snapshot_cadence_days: int | None = 7,
+    ) -> ReleaseAdapterFactory:
+        """Factory for one lifecycle: injected seam wins, else the production fallback.
+
+        Mirrors the tableset rule so media shards behave identically: publishing
+        needs repo + token (fail loudly otherwise), non-publishing stays local.
+        Media archives pass ``gzip_level=1`` (JPEG blobs) and
+        ``snapshot_cadence_days=None`` (rolling release only).
+        """
+        if self._factory is not None:
+            return self._factory
+        if publish:
+            if not github_repo or not github_token:
+                raise ValueError(
+                    f"{owner} sets publish_to_github=True: github_repo"
+                    " and github_token are required"
+                )
+            from eco_pipeline.rawstore import default_can_publish, default_content_hash
+
+            return _ConnectFactory(
+                self._data_root,
+                github_repo,
+                github_token,
+                code_repo_path or ".",
+                self._dev_mode,
+                log=self._log,
+                gzip_level=gzip_level,
+                content_hash_fn=content_hash_fn
+                if content_hash_fn is not None
+                else default_content_hash,
+                can_publish_fn=can_publish_fn
+                if can_publish_fn is not None
+                else default_can_publish,
+                snapshot_cadence_days=snapshot_cadence_days,
+            )
+        return _LocalFactory(self._data_root)
+
+    def _build_handle(
+        self,
+        db_id: str,
+        *,
+        publish: bool,
+        github_repo: str | None,
+        github_token: str | None,
+        code_repo_path: str | Path | None,
+    ) -> ReleaseAdapter:
+        if not _DB_ID_RE.match(db_id):
+            raise ValueError(f"invalid db_id {db_id!r}: use lowercase letters, digits, dashes")
+        return self._factory_for(
+            publish=publish,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            owner=f"tableset db_id {db_id!r}",
+        )(db_id)
+
+    def register_tableset(
+        self,
+        name: str,
+        *,
+        db_id: str,
+        publish_to_github: bool = False,
+        github_repo: str | None = None,
+        github_token: str | None = None,
+        code_repo_path: str | Path | None = None,
+        media_archive: MediaArchive | None = None,
+    ) -> TableSet:
+        """Register one database lifecycle; declarative adapter construction."""
+        if name in self._tablesets:
+            raise ValueError(f"tableset {name!r} already registered")
+        if publish_to_github and not self._dev_mode and self._factory is None:
+            _require_clean_tree(code_repo_path, f"tableset {name!r}")
+        handle = self._build_handle(
+            db_id,
+            publish=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+        )
+        tableset = TableSet(
+            name,
+            db_id,
+            handle,
+            clock=self._clock or SystemClock(),
+            log=self._log,
+            code_commit=_git_head(code_repo_path),
+            media_archive=media_archive,
+        )
+        self._tablesets[name] = tableset
+        self._order = None
+        return tableset
+
+    def register_media_archive(
+        self,
+        archive_id: str,
+        *,
+        publish_to_github: bool = False,
+        source_adapter: MediaSourceAdapter | None = None,
+        placeholders_dir: str | Path | None = None,
+        default_placeholder: str | None = None,
+        max_archive_bytes: int = 1_000_000_000,
+        github_repo: str | None = None,
+        github_token: str | None = None,
+        code_repo_path: str | Path | None = None,
+        release_adapter_factory: ReleaseAdapterFactory | None = None,
+    ) -> _media.MediaArchive:
+        """Declare a size-rolling blob archive (flows land in Slice 3)."""
+        if archive_id in self._archives:
+            raise ValueError(f"media archive {archive_id!r} already registered")
+        if not _DB_ID_RE.match(archive_id):
+            raise ValueError(
+                f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
+            )
+        if (
+            publish_to_github
+            and not self._dev_mode
+            and self._factory is None
+            and release_adapter_factory is None
+        ):
+            _require_clean_tree(code_repo_path, f"media archive {archive_id!r}")
+        if placeholders_dir is not None and not Path(placeholders_dir).is_absolute():
+            if self._dev_mode:
+                parts = Path(placeholders_dir).parts
+                if parts and not parts[0].endswith("-dev"):
+                    placeholders_dir = Path(parts[0] + "-dev", *parts[1:])
+            placeholders_dir = self._data_root / placeholders_dir
+        if release_adapter_factory is None:
+            release_adapter_factory = self._factory_for(
+                publish=publish_to_github,
+                github_repo=github_repo,
+                github_token=github_token,
+                code_repo_path=code_repo_path,
+                owner=f"media archive {archive_id!r}",
+                gzip_level=1,  # JPEG blobs barely compress; don't burn CPU on level 9
+                snapshot_cadence_days=None,  # shards are append-only: rolling release only
+            )
+        archive = _media.MediaArchive(
+            archive_id,
+            publish_to_github=publish_to_github,
+            source_adapter=source_adapter,
+            placeholders_dir=placeholders_dir,
+            default_placeholder=default_placeholder,
+            max_archive_bytes=max_archive_bytes,
+            release_adapter_factory=release_adapter_factory,
+        )
+        self._archives[archive_id] = archive
+        return archive
+
+    def register_cloud_folder(
+        self,
+        provider: CloudProvider,
+        local_dir: str | Path,
+        remote_id: str,
+        *,
+        sync_type: SyncType = "twoway",
+        dev_remote_id: str | None = None,
+        deferred_subdirs: Sequence[str] = (),
+    ) -> CloudFolder:
+        """Register a synced tree; paths resolve under the data root."""
+        folder = CloudFolder(
+            provider,
+            local_dir,
+            remote_id,
+            data_root=self._data_root,
+            sync_type=sync_type,
+            dev_remote_id=dev_remote_id,
+            deferred_subdirs=deferred_subdirs,
+            dev_mode=self._dev_mode,
+        )
+        binder = getattr(provider, "bind_runner", None)
+        if binder is not None:
+            binder(self._sync_runner)
+        self._folders.append(folder)
+        return folder
+
+    def set_tableset_order(self, *names: str) -> None:
+        """Pin execution order; default is registration order."""
+        unknown = [name for name in names if name not in self._tablesets]
+        if unknown:
+            raise ValueError(f"unknown tableset(s) in order: {unknown}")
+        if set(names) != set(self._tablesets):
+            raise ValueError("tableset order must list every registered tableset exactly once")
+        self._order = list(names)
+
+    def _ordered_tablesets(self) -> list[TableSet]:
+        if self._order is None:
+            return list(self._tablesets.values())
+        return [self._tablesets[name] for name in self._order]
+
+    def sync_cloud_folders(self) -> None:
+        """Pull side at run start, per folder."""
+        with self._log.span("sync"):
+            for folder in self._folders:
+                folder.pull()
+
+    def _push_routine(self, include_deferred: bool) -> None:
+        for folder in self._folders:
+            folder.push(include_deferred=include_deferred)
+
+    def run_all(self, tablesets: Sequence[str] | None = None) -> None:
+        """Optional bundle sharing the explicit code path: sync → tablesets → sync."""
+        self.sync_cloud_folders()
+        try:
+            if tablesets is None:
+                selected = self._ordered_tablesets()
+            else:
+                unknown = [n for n in tablesets if n not in self._tablesets]
+                if unknown:
+                    raise ValueError(f"unknown tableset(s): {unknown}")
+                selected = [self._tablesets[name] for name in tablesets]
+            for tableset in selected:
+                tableset.load_all()
+        finally:
+            try:
+                with self._log.span("exit_sync"):
+                    self._push_routine(include_deferred=False)
+            except Exception:  # noqa: S110 - span_error recorded above; never mask the original
+                pass
+
+    def publish_outputs(self) -> None:
+        """Guarded publish: every tableset consumable, then push incl. deferred."""
+        bad = sorted(name for name, ts in self._tablesets.items() if not ts.is_consumable())
+        if bad:
+            raise ValueError(f"refusing to publish: tableset(s) not consumable: {bad}")
+        self._push_routine(include_deferred=True)
+
+    def prune_remote_logs(
+        self, *, retention_days: int | None = None, retention_runs: int | None = None
+    ) -> list[str]:
+        """Delete remote log files beyond the retention window; return deleted rel paths.
+
+        Only logs under a registered synced folder can be pruned remotely —
+        otherwise fail loudly (misconfiguration, never silent local-only).
+        Mirrors ``RunLog.prune`` victims so both ends apply the same rule.
+        """
+        logs_dir = self._log.logs_dir
+        holder = next(
+            (
+                folder
+                for folder in self._folders
+                if logs_dir == folder.local_dir or folder.local_dir in logs_dir.parents
+            ),
+            None,
+        )
+        if holder is None:
+            raise ValueError(
+                f"cannot prune remote logs: {logs_dir} is under no registered cloud folder"
+            )
+        names = sorted(p.name for p in logs_dir.glob("*.jsonl"))
+        clock_now = self._clock.utcnow() if self._clock is not None else None
+        now = clock_now if clock_now is not None else datetime.now(UTC)
+        _survivors, victims = retention_split(
+            names,
+            now,
+            retention_days if retention_days is not None else self._log.retention_days,
+            retention_runs if retention_runs is not None else self._log.retention_runs,
+        )
+        deleted = []
+        for victim in victims:
+            rel = (logs_dir / victim).relative_to(holder.local_dir).as_posix()
+            holder.provider.delete_remote(holder.remote_id, rel)
+            deleted.append(rel)
+        if deleted:
+            self._log.info("LOG_PRUNED", f"pruned {len(deleted)} remote logs", {"deleted": deleted})
+        return deleted
+
+    def prune_remote_dir(self, folder: Any, rel_subdir: str, keep: Sequence[str]) -> list[str]:
+        """Prune a published output subdir to match local (copy never deletes).
+
+        ``rel_subdir`` is folder-relative (e.g. ``output/record_office_data``);
+        ``keep`` holds posix rel paths under it (basenames for flat dirs).
+        Returns folder-relative deleted paths. Never touches local files.
+        """
+        cleaned = (rel_subdir or "").strip().strip("/")
+        if not cleaned or cleaned in (".", "/"):
+            raise ValueError(f"refusing to prune drive root: {rel_subdir!r}")
+        parts = cleaned.split("/")
+        if not all(part not in ("", ".", "..") for part in parts):
+            raise ValueError(f"refusing to prune unsafe subdir: {rel_subdir!r}")
+        resolved = (Path(folder.local_dir) / cleaned).resolve()
+        try:
+            resolved.relative_to(Path(folder.local_dir).resolve())
+        except ValueError:
+            raise ValueError(
+                f"cannot prune {rel_subdir!r}: escapes folder {folder.local_dir}"
+            ) from None
+        keep_set = {k.strip().lstrip("./").replace("\\", "/") for k in keep if k.strip()}
+        if any(not k or k in (".", "/") or ".." in k.split("/") for k in keep_set):
+            raise ValueError("refusing to prune with unsafe keep entry")
+        remote = folder.provider.list_remote_files(folder.remote_id, cleaned)
+        victims = sorted(n for n in remote if n not in keep_set)
+        deleted = []
+        for victim in victims:
+            if not victim or victim in (".", "/") or ".." in victim.split("/"):
+                continue
+            rel = f"{cleaned}/{victim}"
+            folder.provider.delete_remote(folder.remote_id, rel)
+            deleted.append(rel)
+        if deleted:
+            self._log.info(
+                "PRUNE_REMOTE",
+                f"pruned {len(deleted)} stale files from {cleaned}",
+                {"deleted": deleted},
+            )
+        return deleted
+
+    def is_consumable(self) -> bool:
+        """All tablesets consumable."""
+        return all(ts.is_consumable() for ts in self._tablesets.values())
+
+
+__all__ = ["Pipeline"]

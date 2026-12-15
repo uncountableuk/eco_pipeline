@@ -24,19 +24,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Python 3.12
+      - name: Setup Python 3.14
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Install dependencies
         run: pip install --user -r requirements.txt -r requirements-dev.txt
 
+      - name: Install rclone (real-binary sync test)
+        # tests/test_sync_runner.py shells out to the real binary on local
+        # trees only (no network, no remotes) — the stock runner image does
+        # not ship it. Apt version is fine: the suite only exercises
+        # long-stable `copy` flags.
+        run: sudo apt-get update && sudo apt-get install -y rclone
+
       - name: Lint (ruff, zero warnings)
         run: make lint
+
+      - name: Types (mypy, strict, zero errors)
+        run: make mypy
 
       - name: Tests (pytest, zero skipped)
         run: make test
 
+      # NOTE: no `make sync-check` here by design. The generated harness
+      # view (AGENTS.md, .opencode/skills/) is gitignored — nothing exists
+      # to diff against on a fresh checkout, so the check can only fail.
+      # It remains a local-dev gate (boot runs `make sync` first); the sync
+      # machinery itself is unit-tested under `make test`.
       - name: Coverage gate (80%+)
         run: make coverage-gate

@@ -14,6 +14,9 @@ ts.load_all()              # tables in client-safe order; fetch+load+transform+p
 ts.open_db()               # read-only downstream access (sqlite3 or SQLAlchemy URL)
 ts.publish()               # explicit publish (prod normally via run_all/table flow)
 ts.is_consumable() -> bool # per-table predicate over this DB only
+pipe.tableset("survey_data") -> TableSet   # public lookups (never pipe._tablesets);
+pipe.cloud_folder("gdrive") -> CloudFolder # by dir name, dev-aware; pipe.cloud_folders
+pipe.media_archive("survey-media") -> MediaArchive
 ```
 
 - The tableset DB holds system tables (`versions`, `bindings`, `raw`, `batches`,
@@ -46,8 +49,8 @@ src.is_frozen(); src.source.load_records()
   callback bound to `RunLog` (structured client annotations without breaking purity —
   no DB, no network inside `map_fn`).
 - `__source_pk__` is injected into every input dict and **should** be preserved on outputs
-  (lineage + error attribution); where a mapping legitimately drops it, errors cite the
-  input ordinal instead.
+  (lineage + error attribution); where a mapping legitimately drops it, the offender
+  itself is quarantined (`source_pk` NULL) with the ordinal cited in `error_detail`.
 - A transform that reconciled a newer ingest **or** produced different rows writes its
   receipt; pure no-ops (nothing newer, identical output hash) skip. Schema evolution writes
   both `migration` and `transform` receipts in the same txn.
@@ -65,9 +68,11 @@ ts.record_managed_write(table_id, inserted=.., updated=.., deleted=..)  # kind='
 No mini-ORM: deliberately no `insert_many`/`upsert_many`/`delete_where` in v1 (clients
 already own SQLAlchemy/pandas; engine SQL-generation would duplicate it badly). Managed
 writes land through the client's own SQL; what the framework owns is the receipt
-(`record_managed_write`, mandatory — an unrecorded write breaks the predicate and fails
-`is_consumable()` loudly on next check) and optional schema validation: if the table has a
-registered `TableSpec`, `record_managed_write` validates row shapes against it first
+(`record_managed_write`, mandatory — a direct `write_connection` marks the tableset
+unreceipted and `is_consumable()` stays `False` until the receipt lands) and schema
+mechanics: `write_connection` auto-creates sourceless (managed-only) tables from the
+registered spec (drift-guarded, idempotent — never hand-duplicate DDL), and
+`record_managed_write` validates row shapes against the spec first
 (Gold tables keep schema + lineage + receipts without a DAG engine).
 
 See also: `interfaces.md` · `raw-store.md` (landing rules) ·

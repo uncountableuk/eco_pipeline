@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS media_index (
     status          TEXT NOT NULL CHECK (status IN ('pending','present','placeholder','missing')),
     archive_name    TEXT,                   -- e.g. 'media-current.sqlite' / 'media-0001.sqlite'
     blob_hash       TEXT,                   -- SHA-256 hex (archive blob or placeholder ref)
-    last_attempt_at TEXT
+    last_attempt_at TEXT,
+    captured_at     TEXT                    -- ISO capture date from the registering table's media_date_field (NULL when unknown)
 );
 
 -- Inside each archive (media-current.sqlite, media-000N.sqlite; db_ids use dashes to
@@ -53,6 +54,12 @@ CREATE TABLE IF NOT EXISTS blob_names (
   within the 10-database limit).
 - **Scratch:** a local ephemeral directory (outside the synced tree) used during download
   only. The archives *are* the durable blob store — no synced blob cache anywhere.
+- **Batched publishing:** one backfill holds one open write handle per touched
+  shard and publishes each shard exactly once at close (plus one main-DB
+  publish for the index); per-photo opens would publish per photo. Readers for
+  re-attach are held open per shard for the run. Discovery runs once per
+  backfill; a blank index additionally probes remote releases (fail-fast on
+  API errors, never on local-only factories).
 
 ## Flows (canonical)
 
@@ -66,7 +73,10 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
 - `backfill(name)`: blank → standard `NULL`, no index row. Else check archives (rebuild
   re-attach **by name** via each archive's `blob_names` table — no download needed) →
   scratch → download via the client's `MediaSourceAdapter`
-  (`download(name, dest) -> bool`; `False` = 404/missing → `missing` + `MEDIA_MISSING`).
+  (`download(name, dest, captured_at=None) -> bool`; `False` = 404/missing → `missing` +
+  `MEDIA_MISSING`). The backfill passes each index row's `captured_at`; adapters with a
+  configured `max_media_age_days` skip stale captures *before* any fetch
+  (`EPICOLLECT_MEDIA_SKIPPED_STALE`) — out-of-season rebuilds never touch the network.
   Transient failures (5xx, timeouts, connection errors — anything that raises) leave the
   prior status untouched, stamp `last_attempt_at`, and log `MEDIA_FETCH_RETRYABLE (WARN)`;
   `retry()` picks them up later. Nothing in backfill fails the run.

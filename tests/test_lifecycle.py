@@ -30,7 +30,13 @@ FUTURE_ON = "2099-01-01T00:00:00+00:00"
 
 
 def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(  # noqa: S603 - test-local git, fixed args
+        ["git", *args],  # noqa: S607 - test-local git binary
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 
@@ -110,7 +116,7 @@ def test_connect_local_returns_without_network(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         api_base=fake.api_base,
     )
@@ -124,7 +130,7 @@ def test_connect_missing_everything_raises(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             api_base=fake.api_base,
         )
@@ -137,7 +143,7 @@ def test_connect_downloads_remote(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         api_base=fake.api_base,
     )
@@ -155,7 +161,7 @@ def test_connect_stale_code_downloads_nothing(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             api_base=fake.api_base,
         )
@@ -173,29 +179,36 @@ def test_connect_tampered_payload_raises(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             api_base=fake.api_base,
         )
     assert not (tmp_path / "data" / "master.sqlite").exists()
 
 
-def test_connect_bootstrap_publishes_empty_db(tmp_path, fake, code_repo):
+def test_connect_bootstrap_creates_silently_and_first_save_publishes(tmp_path, fake, code_repo):
     adapter = SQLiteReleaseAdapter.connect(
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         create_if_missing=True,
         api_base=fake.api_base,
     )
     assert adapter.db_path.exists()
+    # No release is published on bootstrap: the first save() with real
+    # changes publishes (publishing empties here spammed a release per
+    # touched shard on every fresh backfill).
+    assert f"{DB_ID}-latest" not in fake.releases
+    with adapter.write() as conn:
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('one')")
     release = fake.releases[f"{DB_ID}-latest"]
-    assert {a["name"] for a in release["assets"].values()} == {
-        f"{DB_ID}.sqlite.gz",
-        f"{DB_ID}.metadata.json",
-    }
+    names = {a["name"] for a in release["assets"].values()}
+    gz = [n for n in names if n.endswith(".sqlite.gz")]
+    assert len(gz) == 1 and gz[0].startswith(f"{DB_ID}-") and gz[0] != f"{DB_ID}.sqlite.gz"
+    assert f"{DB_ID}.metadata.json" in names
     assert adapter.sidecar_path.exists()
 
 
@@ -206,7 +219,7 @@ def test_connect_bootstrap_dirty_tree_refuses(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             create_if_missing=True,
             api_base=fake.api_base,
@@ -223,7 +236,7 @@ def test_dev_copies_production_and_skips_network(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         api_base=fake.api_base,
@@ -242,7 +255,7 @@ def test_dev_reuses_existing_sandbox(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         api_base=fake.api_base,
@@ -257,7 +270,7 @@ def test_dev_downloads_remote_without_ancestry_check(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         api_base=fake.api_base,
@@ -270,7 +283,7 @@ def test_dev_bootstrap_creates_only_sandbox(tmp_path, fake, code_repo):
         tmp_path / "data" / "master.sqlite",
         REPO,
         DB_ID,
-        github_token="dummy",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
         code_repo_path=code_repo,
         dev_mode=True,
         create_if_missing=True,
@@ -287,7 +300,7 @@ def test_dev_missing_everything_raises(tmp_path, fake, code_repo):
             tmp_path / "data" / "master.sqlite",
             REPO,
             DB_ID,
-            github_token="dummy",
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
             code_repo_path=code_repo,
             dev_mode=True,
             api_base=fake.api_base,
@@ -376,10 +389,10 @@ def test_save_publishes_rolling(tmp_path, fake, code_repo):
     metadata = adapter.save()
     assert metadata.git_commit == _head(code_repo)
     release = fake.releases[f"{DB_ID}-latest"]
-    assert {a["name"] for a in release["assets"].values()} == {
-        f"{DB_ID}.sqlite.gz",
-        f"{DB_ID}.metadata.json",
-    }
+    names = {a["name"] for a in release["assets"].values()}
+    gz = [n for n in names if n.endswith(".sqlite.gz")]
+    assert len(gz) == 1 and gz[0].startswith(f"{DB_ID}-") and gz[0] != f"{DB_ID}.sqlite.gz"
+    assert f"{DB_ID}.metadata.json" in names
     sidecar = json.loads(adapter.sidecar_path.read_text(encoding="utf-8"))
     assert sidecar["base_sha256_uncompressed"] == metadata.sha256_uncompressed
 
@@ -465,6 +478,137 @@ def test_save_never_clobbers_existing_dated_tag(tmp_path, fake, code_repo):
     adapter.save()
     after = {aid: a["content"] for aid, a in fake.releases[f"{DB_ID}-{today}"]["assets"].items()}
     assert before == after
+
+
+def test_save_skips_snapshot_when_content_unchanged(tmp_path, fake, code_repo):
+    from eco_pipeline.rawstore import default_content_hash
+
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    adapter = _make(
+        tmp_path, fake, code_repo, min_days_between_releases=0, content_hash_fn=default_content_hash
+    )
+    adapter.save()
+    dated = [t for t in fake.releases if t != f"{DB_ID}-latest"]
+    assert len(dated) == 1
+    # Same content, later save: rolling updates, but no second dated snapshot.
+    adapter.save()
+    assert sorted(t for t in fake.releases if t != f"{DB_ID}-latest") == dated
+
+
+def _rewrite_remote_manifest(fake, tag, **fields):
+    import json as _json
+
+    for asset in fake.releases[tag]["assets"].values():
+        if asset["name"].endswith(".metadata.json"):
+            meta = _json.loads(asset["content"].decode("utf-8"))
+            meta.update(fields)
+            asset["content"] = (_json.dumps(meta, indent=2) + "\n").encode("utf-8")
+            return
+    raise AssertionError(f"no metadata asset in {tag}")
+
+
+def test_snapshot_gating_skips_on_identical_content(tmp_path, fake, code_repo):
+    from eco_pipeline.rawstore import default_content_hash
+
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    local_hash = default_content_hash(tmp_path / "data" / "master.sqlite")
+    raw = (tmp_path / "data" / "master.sqlite").read_bytes()
+    fake.seed_release(DB_ID, f"{DB_ID}-2020-01-01", raw, _head(code_repo), OLD_ON)
+    _rewrite_remote_manifest(fake, f"{DB_ID}-2020-01-01", content_sha256=local_hash)
+    adapter = _make(
+        tmp_path, fake, code_repo, min_days_between_releases=0, content_hash_fn=default_content_hash
+    )
+    adapter.save()
+    assert sorted(t for t in fake.releases if t != f"{DB_ID}-latest") == [f"{DB_ID}-2020-01-01"]
+
+
+def test_snapshot_falls_back_to_bytes_without_content_hash(tmp_path, fake, code_repo):
+
+    from eco_pipeline.rawstore import default_content_hash
+
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    local_hash = default_content_hash(tmp_path / "data" / "master.sqlite")
+    raw = (tmp_path / "data" / "master.sqlite").read_bytes()
+    fake.seed_release(DB_ID, f"{DB_ID}-2020-01-01", raw, _head(code_repo), OLD_ON)
+    _rewrite_remote_manifest(fake, f"{DB_ID}-2020-01-01", content_sha256="0" * 64)
+    assert local_hash != "0" * 64
+    adapter = _make(tmp_path, fake, code_repo, min_days_between_releases=0)
+    adapter.save()
+    # _make has no content fn: full-sha fallback sees equal bytes and skips.
+    assert sorted(t for t in fake.releases if t != f"{DB_ID}-latest") == [f"{DB_ID}-2020-01-01"]
+
+
+def test_snapshot_cuts_on_changed_content(tmp_path, fake, code_repo):
+    from datetime import UTC, datetime
+
+    from eco_pipeline.rawstore import default_content_hash
+
+    today = datetime.now(UTC).date().isoformat()
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    raw = (tmp_path / "data" / "master.sqlite").read_bytes()
+    fake.seed_release(DB_ID, f"{DB_ID}-2020-01-01", raw, _head(code_repo), OLD_ON)
+    _rewrite_remote_manifest(fake, f"{DB_ID}-2020-01-01", content_sha256="0" * 64)
+    assert default_content_hash(tmp_path / "data" / "master.sqlite") != "0" * 64
+    adapter = _make(
+        tmp_path, fake, code_repo, min_days_between_releases=0, content_hash_fn=default_content_hash
+    )
+    adapter.save()
+    assert f"{DB_ID}-{today}" in fake.releases
+
+
+def test_save_defers_publish_while_unreceipted(tmp_path, fake, code_repo):
+    from eco_pipeline.rawstore import default_can_publish, ensure_schema
+
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    adapter = _make(tmp_path, fake, code_repo, can_publish_fn=default_can_publish)
+    with sqlite3.connect(str(adapter.db_path)) as conn:
+        ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO batches (kind, ok, started_at, finished_at, detail_json)"
+            " VALUES ('transform', 0, 't', 't', '{\"origin\":\"managed-unreceipted\"}')"
+        )
+        conn.commit()
+    adapter.save()
+    assert f"{DB_ID}-latest" not in fake.releases
+    conn = sqlite3.connect(str(adapter.db_path))
+    try:
+        conn.execute("DELETE FROM batches WHERE ok = 0")
+        conn.execute(
+            "INSERT INTO batches (kind, ok, started_at, finished_at)"
+            " VALUES ('transform', 1, 't', 't')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    adapter.save()
+    assert f"{DB_ID}-latest" in fake.releases
+
+
+def test_save_recovers_manifest_less_release(tmp_path, fake, code_repo):
+    from eco_pipeline.sqlite_release.github_client import _GitHubReleaseClient
+
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    client = _GitHubReleaseClient(REPO, "dummy", fake.api_base)
+    release = client.create_release(f"{DB_ID}-latest", "orphan", "half-uploaded")
+    upload_url = str(release["upload_url"])
+    client.upload_asset(
+        upload_url, "orphan.sqlite.gz", tmp_path / "data" / "master.sqlite", "application/gzip"
+    )
+    adapter = _make(tmp_path, fake, code_repo)
+    adapter.save()
+    assets = {a["name"] for a in fake.releases[f"{DB_ID}-latest"]["assets"].values()}
+    assert f"{DB_ID}.metadata.json" in assets
+    assert sum(1 for name in assets if name.endswith(".sqlite.gz")) == 1
+
+
+def test_rolling_swap_uses_hash_named_assets_and_prunes(tmp_path, fake, code_repo):
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    adapter = _make(tmp_path, fake, code_repo)
+    adapter.save()
+    names = [a["name"] for a in fake.releases[f"{DB_ID}-latest"]["assets"].values()]
+    gz = [n for n in names if n.endswith(".sqlite.gz")]
+    assert len(gz) == 1 and gz[0] != f"{DB_ID}.sqlite.gz"
+    assert f"{DB_ID}.metadata.json" in names
 
 
 # -- client -------------------------------------------------------------------

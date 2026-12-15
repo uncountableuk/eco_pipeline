@@ -29,7 +29,7 @@ assumed knowledge, every decision recorded on the issue.
   adapter, future services beside it). Stdlib only at runtime.
 - `ai-tools/` — canonical skills library, this profile, opencode config.
 - `scripts/ai-tools/` — skill sync tooling + its tests (stdlib-only).
-- `doc/` — operator docs; `doc/design_blueprints/` holds the specs
+- `doc/` — operator docs; engine contracts live in `doc/elt/`
   (spec, not target — never implement by editing the blueprint).
 - `tests/` — unit suites (fake in-process doubles for network);
   `tests/e2e/` — live GitHub proof, excluded from `make test`.
@@ -51,7 +51,8 @@ assumed knowledge, every decision recorded on the issue.
 
 ## Gates
 
-- `make lint` — ruff, zero errors AND warnings.
+- `make lint` — ruff (incl. `S` security rules), zero errors AND warnings.
+- `make mypy` — strict types, zero errors.
 - `make test` — pytest, verbose OK, zero skipped. Never touches the
   network (E2E lives in `make e2e`, opt-in with a token).
 - `make coverage-gate` — 80%+ (day-1 bar; raise when the suite matures).
@@ -59,7 +60,8 @@ assumed knowledge, every decision recorded on the issue.
   `AGENTS.md` + `.opencode/skills/` match canonical (regen, never
   hand-edit generated files).
 - Branches: `issue-NNN` off `main`; squash-merge back with
-  `Resolves #NNN`. No milestones configured — leave Milestone unset.
+  `Resolves #NNN`. **Milestone routing (single home):** no milestones
+  configured — leave Milestone unset.
 
 ## Guardrails
 

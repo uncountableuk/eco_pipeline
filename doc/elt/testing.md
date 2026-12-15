@@ -26,21 +26,29 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
   quarantine-mode runs (bad rows land in `raw_quarantine` + `QUARANTINE_ROW`, valid rows proceed);
   consumable-predicate truth table; **rebuild-equivalence gold test** (complex lifecycle →
   canonical hash → wipe → replay → identical hash).
-- **Slice 2 (evolution, parity, drift):** `<table>__new` swap with `defer_foreign_keys`
-  (FKs + registered views survive; `foreign_key_check` empty pre-commit; unregistered
-  dependents fail loudly); migration failure intactness; `FieldSpec` new types
-  (`datetime` normalization, `json` canonicalization, `fk` REFERENCES generation);
-  `migration`+`transform` dual receipts; parity comparator fixtures
-  (null-vs-empty, float precision, missing PK); SQLAlchemy drift assertion.
+- **Slice 2 (evolution, parity, drift):** `<table>__new` additive-only swap
+  (added columns copy over, dropped/altered refuse; `migration`+`transform`
+  dual receipts); `FieldSpec` new types (`json` canonicalization, logical
+  `fk` with topological build order + `on_orphan` fail/quarantine/drop);
+  scoped upsert transform (version/pks, never deletes unmapped);
+  parity comparator fixtures (null-vs-empty, float precision/coercion,
+  missing keys, ignored metadata).
 - **Slice 3 (media):** `transform()` with a network-forbidding media double (zero-IO proof);
   tiny `max_archive_bytes` forcing multi-archive rollover (sealed archives immutable;
   routed `serve`; rebuild re-attach without re-download); placeholder/blank/retry lifecycle;
   publish-ordering faults (archive-publish failure ⇒ main never re-published; main-publish
   failure ⇒ re-run finishes idempotently).
-- **Slice 4 (folders, dev, freeze):** path-escape attempts fail; dev/prod remote confusion
-  fails before IO; dev seeding never writes prod; dev `delete_remote` targets dev only;
-  `output/` excluded from exit-syncs until `publish_outputs()`; real-`rclone`-against-tempdirs
-  smoke test (no credentials needed); log pruning deletes remote copies (no resurrection).
+- **Slice 4 (folders, dev, freeze ceremony, log pruning):** path-escape attempts
+  fail; dev/prod remote confusion fails before IO; dev seeding never writes
+  prod; dev `delete_remote` targets dev only; `output/` excluded from
+  exit-syncs until `publish_outputs()`; real-`rclone`-against-tempdirs smoke
+  test (no credentials needed); `freeze_collapse` promotes the newest dated
+  zip to the static package, removes superseded dated pulls, flips every
+  `(table, version, branch)` frozen + writes a `kind='freeze'` receipt;
+  unknown/already-frozen/never-staged versions fail loudly;
+  `allow_partial` keeps the dated dir; `unfreeze` requires a reason;
+  `delete_today_package` removes only today's pull; remote log pruning
+  mirrors local retention and refuses unsynced trees.
 - **Cross-slice:** multi-day live replay + `freeze_collapse` abort-on-gap (Day1 A,B → Day2
   B-updated+C → Day3 A-dropped); code-change-without-ingest transform updates + predicate
   holds; migration writes both receipts with predicate true immediately; 20k–50k-row

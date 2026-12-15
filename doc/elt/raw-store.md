@@ -11,22 +11,26 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS versions (
     table_id      TEXT NOT NULL,
     version_id    TEXT NOT NULL,
+    branch_id     TEXT NOT NULL DEFAULT '',
     frozen        INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),
     frozen_at     TEXT,
-    PRIMARY KEY (table_id, version_id)   -- per-table freeze lifecycles: the same version
-                                         -- string may be frozen for surveys, live for quadrats
+    PRIMARY KEY (table_id, version_id, branch_id)   -- per-table freeze lifecycles:
+                                 -- the same version string may be frozen for
+                                 -- surveys, live for quadrats; branches share it
 );
 
 CREATE TABLE IF NOT EXISTS bindings (
     table_id          TEXT NOT NULL,
-    version_id        TEXT NOT NULL,   -- REFERENCES versions(table_id, version_id); kept
+    version_id        TEXT NOT NULL,
+    branch_id         TEXT NOT NULL DEFAULT '',   -- REFERENCES versions triple; kept
                                      -- unenforced so bindings can be upserted before versions rows exist
     member            TEXT NOT NULL,
     hash_exclude_json TEXT NOT NULL DEFAULT '[]',
     merge_policy      TEXT NOT NULL DEFAULT 'first_version_wins'
                       CHECK (merge_policy IN ('first_version_wins','latest_version_wins','append_only')),
     on_error          TEXT NOT NULL DEFAULT 'fail' CHECK (on_error IN ('fail','quarantine')),
-    PRIMARY KEY (table_id, version_id)
+    on_orphan         TEXT NOT NULL DEFAULT 'fail' CHECK (on_orphan IN ('fail','quarantine','drop')),
+    PRIMARY KEY (table_id, version_id, branch_id)
 );
 
 CREATE TABLE IF NOT EXISTS batches (
@@ -49,17 +53,20 @@ CREATE TABLE IF NOT EXISTS batch_tables (
 CREATE TABLE IF NOT EXISTS raw (
     raw_id         INTEGER PRIMARY KEY AUTOINCREMENT,
     table_id       TEXT NOT NULL,
-    version_id     TEXT NOT NULL,   -- pairs with table_id against versions(table_id, version_id);
+    version_id     TEXT NOT NULL,
+    branch_id      TEXT NOT NULL DEFAULT '',  -- pairs with (table_id, version_id)
+                                 -- against versions(table_id, version_id, branch_id);
                                  -- kept unenforced (upserted before versions rows exist)
     source_pk      TEXT NOT NULL,
     payload        TEXT NOT NULL,   -- canonical JSON: sort_keys, compact separators, UTF-8
     payload_hash   TEXT NOT NULL,   -- SHA-256 hex over payload minus hash_exclude
     ingested_at    TEXT NOT NULL,   -- UTC ISO-8601 from the injected Clock
     last_batch_id  INTEGER NOT NULL REFERENCES batches(batch_id),
-    UNIQUE (table_id, version_id, source_pk)   -- latest-only business key; under
-                                                   -- merge_policy='append_only' widens to
-                                                   -- (table, version, source_pk, last_batch_id),
-                                                   -- latest = max(ingested_at), computed not stored
+    UNIQUE (table_id, version_id, branch_id, source_pk, last_batch_id)
+                               -- widened business key; Python enforces latest-only
+                               -- for first/latest_version_wins (hash-gated overwrite
+                               -- in place, never a second row); append_only
+                               -- inserts new rows, latest = max(ingested_at)
 );
 CREATE INDEX IF NOT EXISTS idx_raw_table_spk ON raw (table_id, source_pk);
 
@@ -68,6 +75,7 @@ CREATE TABLE IF NOT EXISTS raw_quarantine (
     batch_id      INTEGER NOT NULL REFERENCES batches(batch_id),
     table_id      TEXT NOT NULL,
     version_id    TEXT NOT NULL,
+    branch_id     TEXT NOT NULL DEFAULT '',
     source_pk     TEXT,
     payload       TEXT NOT NULL,          -- verbatim offending row
     error_code    TEXT NOT NULL,
@@ -79,13 +87,13 @@ CREATE TABLE IF NOT EXISTS raw_quarantine (
 
 -- Freeze enforcement: three triggers, no bypass paths (unfreeze goes through versions + audit)
 CREATE TRIGGER IF NOT EXISTS trg_raw_no_insert_frozen BEFORE INSERT ON raw
-WHEN (SELECT frozen FROM versions WHERE table_id = NEW.table_id AND version_id = NEW.version_id) = 1
+WHEN (SELECT frozen FROM versions WHERE table_id = NEW.table_id AND version_id = NEW.version_id AND branch_id = NEW.branch_id) = 1
 BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot insert into frozen version'); END;
 CREATE TRIGGER IF NOT EXISTS trg_raw_no_update_frozen BEFORE UPDATE ON raw
-WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id) = 1
+WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id AND branch_id = OLD.branch_id) = 1
 BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot update frozen version'); END;
 CREATE TRIGGER IF NOT EXISTS trg_raw_no_delete_frozen BEFORE DELETE ON raw
-WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id) = 1
+WHEN (SELECT frozen FROM versions WHERE table_id = OLD.table_id AND version_id = OLD.version_id AND branch_id = OLD.branch_id) = 1
 BEGIN SELECT RAISE(ABORT, 'FROZEN_WRITE_REJECTED: cannot delete from frozen version'); END;
 ```
 
