@@ -11,12 +11,14 @@ from __future__ import annotations
 import os
 import sqlite3
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from eco_pipeline import SQLiteReleaseAdapter
+from eco_pipeline.sqlite_release.exceptions import GitHubAPIError
 from eco_pipeline.sqlite_release.github_client import _GitHubReleaseClient
 
 pytestmark = pytest.mark.e2e
@@ -61,19 +63,28 @@ def code_repo(tmp_path):
 
 
 def _cleanup(token: str, db_id: str) -> None:
-    """Delete every release/tag/asset for ``db_id``; assert none remain."""
+    """Delete every release/tag/asset for ``db_id``; assert none remain.
+
+    The final listing polls briefly: GitHub's release listing can lag a
+    delete by a second or two, and an immediate assert would flake.
+    """
     client = _GitHubReleaseClient(REPO, token)
     for release in client.list_releases():
         tag = release.get("tag_name")
         if isinstance(tag, str) and (tag == f"{db_id}-latest" or tag.startswith(f"{db_id}-")):
             client.delete_release(release["id"])
             client.delete_tag(tag)
-    leftovers = [
-        r.get("tag_name")
-        for r in client.list_releases()
-        if isinstance(r.get("tag_name"), str)
-        and (r["tag_name"] == f"{db_id}-latest" or r["tag_name"].startswith(f"{db_id}-"))
-    ]
+    leftovers: list[str] = []
+    for _ in range(7):
+        leftovers = [
+            r.get("tag_name")
+            for r in client.list_releases()
+            if isinstance(r.get("tag_name"), str)
+            and (r["tag_name"] == f"{db_id}-latest" or r["tag_name"].startswith(f"{db_id}-"))
+        ]
+        if not leftovers:
+            return
+        time.sleep(5)
     assert leftovers == []
 
 
@@ -132,5 +143,99 @@ def test_live_round_trip(tmp_path, code_repo):
         assert status.local_sha256 == status.remote_sha256
         assert status.remote_git_commit == head
         assert status.is_code_up_to_date is True
+    finally:
+        _cleanup(token, db_id)
+
+
+def test_live_etag_conditional(tmp_path, code_repo):
+    """Live 304 + TTL coalescing: conditional GETs skip the body; repeat syncs are free."""
+    token = _token()
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    db_id = f"e2e-probe-etag-{stamp}-{os.getpid()}"
+    adapter = SQLiteReleaseAdapter.connect(
+        tmp_path / "work" / "master.sqlite",
+        REPO,
+        db_id,
+        github_token=token,
+        code_repo_path=code_repo,
+        create_if_missing=True,
+    )
+    try:
+        with adapter.write() as conn:
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES ('one')")
+
+        tag = f"{db_id}-latest"
+        client = _GitHubReleaseClient(REPO, token)
+        release, etag = client.get_release_with_etag(tag)
+        assert release is not None and etag
+
+        # Conditional GET against live GitHub: 304, no body downloaded.
+        cached, echoed = client.get_release_with_etag(tag, if_none_match=etag)
+        assert cached is None and echoed == etag
+        fresh, kept = client.release_not_modified(tag, etag)
+        assert fresh is True and kept == etag
+
+        # TTL coalescing: save() refreshed the baseline, so an immediate
+        # sync is free (no GETs at all).
+        assert adapter.sync() is False
+
+        # A TTL-free handle proves the adapter 304 path live: the first sync
+        # takes the 200 (already in sync, so False), the second hits 304.
+        polling = SQLiteReleaseAdapter.connect(
+            adapter.db_path,
+            REPO,
+            db_id,
+            github_token=token,
+            code_repo_path=code_repo,
+            sync_ttl_seconds=0,
+        )
+        assert polling.sync() is False
+        assert polling.sync() is False
+    finally:
+        _cleanup(token, db_id)
+
+
+def test_live_missing_and_idempotent_deletes(tmp_path, code_repo):
+    """404 paths: missing tags read as None; deletes of missing objects are no-ops."""
+    token = _token()
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    db_id = f"e2e-probe-missing-{stamp}-{os.getpid()}"
+    client = _GitHubReleaseClient(REPO, token)
+    assert client.get_release_by_tag(f"{db_id}-latest") is None
+    assert client.release_not_modified(f"{db_id}-latest", "stale-etag") == (False, None)
+    # Idempotent deletes never raise on 404 (would otherwise fail cleanup paths).
+    client.delete_asset(999999999)
+    client.delete_release(999999999)
+    client.delete_tag(f"{db_id}-latest")
+    # Factory probe maps "no remote" to False (never raises, never creates).
+    from eco_pipeline.pipeline import _ConnectFactory
+
+    factory = _ConnectFactory(tmp_path / "data", REPO, token, code_repo, dev_mode=False)
+    assert factory.remote_exists(db_id) is False
+
+
+def test_live_auth_failure_surfaces():
+    """A bad token must raise (never parse as a release, never probe-storm)."""
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    tag = f"e2e-probe-auth-{stamp}-{os.getpid()}-latest"
+    bad = _GitHubReleaseClient(REPO, "e2e-bogus-token")
+    with pytest.raises(GitHubAPIError) as excinfo:
+        bad.get_release_by_tag(tag)
+    assert excinfo.value.status == 401
+
+
+def test_live_create_idempotent():
+    """Double create returns the existing release (422 path) instead of raising."""
+    token = _token()
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    db_id = f"e2e-probe-create-{stamp}-{os.getpid()}"
+    client = _GitHubReleaseClient(REPO, token)
+    tag = f"{db_id}-latest"
+    try:
+        first = client.create_release(tag, f"{db_id} probe", "e2e duplicate-create probe")
+        second = client.create_release(tag, f"{db_id} probe", "e2e duplicate-create probe")
+        assert first["id"] == second["id"]
+        assert second["tag_name"] == tag
     finally:
         _cleanup(token, db_id)
