@@ -129,6 +129,7 @@ class TableSet(_TableSet):
         self._tables: dict[str, Table] = {}
         self._views: dict[str, str] = {}
         self._unreceipted_write = False
+        self._media_service: _MediaService | None = None
 
     @property
     def name(self) -> str:
@@ -555,9 +556,11 @@ class TableSet(_TableSet):
     @property
     def media(self) -> _MediaService:
         """Read side for this DB: ``serve`` / ``retry`` (serve lands Slice 3)."""
-        from eco_pipeline.media import MediaService
+        if self._media_service is None:
+            from eco_pipeline.media import MediaService
 
-        return MediaService(self)
+            self._media_service = MediaService(self)
+        return self._media_service
 
     def freeze_collapse(self, version: str, allow_partial: bool = False) -> BatchReport:
         """Freeze ceremony: one package, all tables and branches, atomically.

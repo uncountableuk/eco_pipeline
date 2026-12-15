@@ -132,6 +132,85 @@ def logical_state_hash(conn: sqlite3.Connection) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# Tables whose rows are bookkeeping, never content: excluded from the
+# snapshot-gating content hash (a receipts-only run must not mint snapshots).
+_CONTENT_EXCLUDE_TABLES = frozenset({"batches", "batch_tables"})
+
+# Volatile or derived columns excluded per table (autoincrement keys renumber
+# on replay; timestamps move; digests duplicate their payloads).
+_CONTENT_EXCLUDE_COLUMNS: dict[str, frozenset[str]] = {
+    "raw": frozenset({"raw_id", "payload_hash", "ingested_at", "last_batch_id"}),
+    "raw_quarantine": frozenset({"quarantine_id", "batch_id", "quarantined_at"}),
+    "media_index": frozenset({"media_id", "last_attempt_at"}),
+    "media_placeholders": frozenset({"blob"}),
+}
+
+
+def default_content_hash(db_path: str | Path) -> str:
+    """Canonical content hash for snapshot gating (engine tables only, no client names).
+
+    Covers every user and engine data table with deterministic
+    (sorted-column, sorted-row) dumps, excluding receipt tables and volatile
+    columns. A run that only writes receipts therefore hashes identically
+    and takes no new dated snapshot.
+    """
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tables = sorted(
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            if not r[0].startswith("sqlite_") and r[0] not in _CONTENT_EXCLUDE_TABLES
+        )
+        parts = []
+        for table in tables:
+            cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
+            keep = [c for c in cols if c not in _CONTENT_EXCLUDE_COLUMNS.get(table, ())]
+            if not keep:
+                parts.append(table)
+                continue
+            order = ", ".join(f'"{c}"' for c in keep)
+            rows = conn.execute(
+                f'SELECT {order} FROM "{table}" ORDER BY {order}'  # noqa: S608 - allowlisted table/columns from sqlite_master
+            ).fetchall()
+            parts.append(
+                table
+                + ":"
+                + json.dumps(
+                    rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+                )
+            )
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+    finally:
+        conn.close()
+
+
+def default_can_publish(db_path: str | Path) -> bool:
+    """False while an ok=0 managed-unreceipted marker row is present (defer publish).
+
+    Publishing a database whose managed write has no receipt would expose a
+    state the consumable predicate rejects; deferring lets the follow-up
+    ``record_managed_write`` publish once. Fails open (fresh DBs without a
+    ``batches`` table must still publish).
+    """
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return True
+    if conn is None:  # pragma: no cover - connect either returns or raises
+        return True
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM batches WHERE kind = 'transform' AND ok = 0"
+            " AND detail_json LIKE '%managed-unreceipted%' LIMIT 1"
+        ).fetchone()
+        return row is None
+    except sqlite3.Error:
+        return True
+    finally:
+        conn.close()
+
+
 def consumable(conn: sqlite3.Connection, table_id: str) -> bool:
     """Predicate: newest ok ``transform`` batch >= newest ``ingest`` batch.
 
@@ -202,12 +281,20 @@ class RawStore:
         ensure_schema(conn)
         conn.execute("PRAGMA foreign_keys = ON")
         started = self._clock.utcnow().isoformat()
-        batch_id = conn.execute(
-            "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES ('ingest', 1, ?, ?)",
-            (started, started),
-        ).lastrowid
-        if batch_id is None:
-            raise RuntimeError("ingest batch INSERT produced no rowid")
+        batch_id: int | None = None
+
+        def _ensure_batch() -> int:
+            """Create the ingest receipt row on first mutation (idle runs write nothing)."""
+            nonlocal batch_id
+            if batch_id is None:
+                batch_id = conn.execute(
+                    "INSERT INTO batches (kind, ok, started_at, finished_at)"
+                    " VALUES ('ingest', 1, ?, ?)",
+                    (started, started),
+                ).lastrowid
+                if batch_id is None:
+                    raise RuntimeError("ingest batch INSERT produced no rowid")
+            return batch_id
 
         inserted = updated = skipped_ballast = skipped_identical = 0
         rejected_frozen = quarantined = 0
@@ -238,7 +325,7 @@ class RawStore:
                     at = scope_index.get(src.table, 0)
                     scope_index[src.table] = at + 1
                     later = tuple(ver for (ver, br) in scope_versions[at + 1 :] if br == src.branch)
-                counts = self._load_source(src, batch_id, later)
+                counts = self._load_source(src, _ensure_batch, later)
                 if counts.get("skipped_frozen") and self._log is not None:
                     self._log.info(
                         "HASH_IDENTICAL_SKIP",
@@ -261,10 +348,8 @@ class RawStore:
                 if counts["inserted"] or counts["updated"] or counts["quarantined"]:
                     active.add(src.table)
             mutating = inserted > 0 or updated > 0 or quarantined > 0
-            if not mutating:
-                conn.execute("DELETE FROM batches WHERE batch_id = ?", (batch_id,))
-                batch_id = None
-            else:
+            if mutating:
+                batch_id = _ensure_batch()
                 for table in sorted(active):
                     conn.execute(
                         "INSERT OR IGNORE INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
@@ -350,7 +435,7 @@ class RawStore:
         counts["quarantined"] += 1
 
     def _load_source(
-        self, src: RawLoad, batch_id: int, later_versions: tuple[str, ...] = ()
+        self, src: RawLoad, get_batch_id: Callable[[], int], later_versions: tuple[str, ...] = ()
     ) -> dict:
         conn = self._conn
         now = self._clock.utcnow().isoformat()
@@ -386,25 +471,44 @@ class RawStore:
                     f"frozen contract drift on table {src.table!r} version"
                     f" {src.version!r} branch {src.branch!r}: bindings changed after freeze"
                 )
-        conn.execute(
-            "INSERT INTO bindings (table_id, version_id, branch_id, member, hash_exclude_json,"
-            " merge_policy, on_error, on_orphan) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT (table_id, version_id, branch_id) DO UPDATE SET"
-            " member = excluded.member,"
-            " hash_exclude_json = excluded.hash_exclude_json,"
-            " merge_policy = excluded.merge_policy, on_error = excluded.on_error,"
-            " on_orphan = excluded.on_orphan",
-            (
-                src.table,
-                src.version,
-                src.branch,
-                src.member,
-                exclude_json,
-                src.merge_policy,
-                src.on_error,
-                src.on_orphan,
-            ),
-        )
+        if binding is None:
+            conn.execute(
+                "INSERT INTO bindings (table_id, version_id, branch_id, member, hash_exclude_json,"
+                " merge_policy, on_error, on_orphan) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    src.table,
+                    src.version,
+                    src.branch,
+                    src.member,
+                    exclude_json,
+                    src.merge_policy,
+                    src.on_error,
+                    src.on_orphan,
+                ),
+            )
+        elif (
+            binding[0] != src.member
+            or binding[1] != exclude_json
+            or binding[2] != src.merge_policy
+            or binding[3] != src.on_error
+            or binding[4] != src.on_orphan
+        ):
+            conn.execute(
+                "UPDATE bindings SET member = ?, hash_exclude_json = ?,"
+                " merge_policy = ?, on_error = ?, on_orphan = ?"
+                " WHERE table_id = ? AND version_id = ? AND branch_id = ?",
+                (
+                    src.member,
+                    exclude_json,
+                    src.merge_policy,
+                    src.on_error,
+                    src.on_orphan,
+                    src.table,
+                    src.version,
+                    src.branch,
+                ),
+            )
+        # Identical re-registration writes nothing: idle runs stay byte-identical.
         counts: dict[str, Any] = {
             "inserted": 0,
             "updated": 0,
@@ -469,7 +573,7 @@ class RawStore:
                     payload = canonical_json(dict(record))
                     self._quarantine_or_count(
                         conn,
-                        batch_id,
+                        get_batch_id(),
                         src.table,
                         src.version,
                         src.branch,
@@ -518,7 +622,7 @@ class RawStore:
                         canonical_json(dict(record)),
                         digest,
                         now,
-                        batch_id,
+                        get_batch_id(),
                     )
                 )
                 counts["inserted"] += 1
@@ -541,7 +645,7 @@ class RawStore:
                         canonical_json(dict(record)),
                         digest,
                         now,
-                        batch_id,
+                        get_batch_id(),
                     )
                 )
                 counts["inserted"] += 1
@@ -558,7 +662,7 @@ class RawStore:
                 conn.execute(
                     "UPDATE raw SET payload = ?, payload_hash = ?, ingested_at = ?,"
                     " last_batch_id = ? WHERE raw_id = ?",
-                    (canonical_json(new), digest, now, batch_id, existing[0]),
+                    (canonical_json(new), digest, now, get_batch_id(), existing[0]),
                 )
                 counts["updated"] += 1
                 counts["overwrote"].append(
@@ -613,6 +717,8 @@ __all__ = [
     "SystemClock",
     "canonical_json",
     "consumable",
+    "default_can_publish",
+    "default_content_hash",
     "ensure_schema",
     "ensure_schema_sql",
     "logical_state_hash",

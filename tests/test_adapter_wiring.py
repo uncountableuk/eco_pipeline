@@ -149,8 +149,40 @@ def test_media_publish_without_repo_or_token_fails_loudly(tmp_path):
     pipe = Pipeline(
         tmp_path / "data",
         run_label="media-guard",
+        dev_mode=True,
         sync_runner=FakeSyncRunner(),
         clock=ManualClock(),
     )
     with pytest.raises(ValueError, match="github_repo"):
         pipe.register_media_archive("x", publish_to_github=True, github_repo="o/r")
+
+
+def test_media_archive_factory_wiring_disables_snapshots(tmp_path):
+    from eco_pipeline.pipeline import Pipeline
+    from tests.fakes import FakeSyncRunner, ManualClock
+
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="media-wire",
+        dev_mode=True,
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    archive = pipe.register_media_archive(
+        "media",
+        publish_to_github=True,
+        github_repo="o/r",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
+        code_repo_path=tmp_path,
+    )
+    assert archive._factory._gzip_level == 1
+    assert archive._factory._snapshot_cadence_days is None
+    tableset_factory = pipe._factory_for(
+        publish=True,
+        github_repo="o/r",
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
+        code_repo_path=tmp_path,
+        owner="x",
+    )
+    assert tableset_factory._gzip_level == 6
+    assert tableset_factory._snapshot_cadence_days == 7

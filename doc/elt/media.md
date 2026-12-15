@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS blob_names (
   within the 10-database limit).
 - **Scratch:** a local ephemeral directory (outside the synced tree) used during download
   only. The archives *are* the durable blob store — no synced blob cache anywhere.
+- **Batched publishing:** one backfill holds one open write handle per touched
+  shard and publishes each shard exactly once at close (plus one main-DB
+  publish for the index); per-photo opens would publish per photo. Readers for
+  re-attach are held open per shard for the run. Discovery runs once per
+  backfill; a blank index additionally probes remote releases (fail-fast on
+  API errors, never on local-only factories).
 
 ## Flows (canonical)
 

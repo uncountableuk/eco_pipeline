@@ -378,7 +378,7 @@ def test_publish_guard_and_order_validation(tmp_path):
 
 
 def test_publish_tableset_needs_repo_and_token(tmp_path):
-    pipe = Pipeline(tmp_path / "data", run_label="pub")
+    pipe = Pipeline(tmp_path / "data", run_label="pub", dev_mode=True)
     with pytest.raises(ValueError, match="github_repo"):
         pipe.register_tableset("ts", db_id="ts-pub", publish_to_github=True)
 

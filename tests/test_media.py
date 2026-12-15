@@ -8,6 +8,7 @@ import pytest
 
 from eco_pipeline.interfaces import FieldSpec
 from eco_pipeline.pipeline import Pipeline
+from eco_pipeline.sqlite_release.exceptions import GitHubAPIError
 from tests.fakes import (
     DictSource,
     FakeReleaseAdapterFactory,
@@ -139,7 +140,15 @@ def test_remote_exists_reports_factory_support_and_errors(tmp_path):
             raise ConnectionError("offline")
 
     flaky = MediaArchive("survey-media", release_adapter_factory=_Flaky())
-    assert flaky.remote_exists(1) is False
+    with pytest.raises(ConnectionError):
+        flaky.remote_exists(1)
+
+    class _ApiDown:
+        def remote_exists(self, db_id):
+            raise GitHubAPIError(503, "https://api.github.com/x", "outage")
+
+    with pytest.raises(GitHubAPIError):
+        MediaArchive("survey-media", release_adapter_factory=_ApiDown()).remote_exists(1)
 
     class _Legacy:
         pass
@@ -309,7 +318,7 @@ def test_archive_without_factory_falls_back_to_local(tmp_path):
 
 
 def test_archive_publish_without_credentials_fails_loudly(tmp_path):
-    pipe = _dev_pipe(tmp_path)
+    pipe = _dev_pipe(tmp_path, dev_mode=True)
     with pytest.raises(ValueError, match="github_repo"):
         pipe.register_media_archive("survey-media", publish_to_github=True)
 

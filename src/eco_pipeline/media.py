@@ -101,8 +101,9 @@ class MediaArchive(_MediaArchive):
         """Remote shard presence for blank-index discovery (network-touching).
 
         Only consulted when the local index is blank; factories without
-        support report False, and transport errors also report False —
-        probing must never fail a backfill that local seeds can satisfy.
+        support report False. Transport errors report False, but GitHub API
+        errors (bad token, rate limit, outage) propagate and fail the run
+        fast rather than misreading them as "no remote shards".
         """
         if self._factory is None:
             raise RuntimeError(
@@ -112,10 +113,170 @@ class MediaArchive(_MediaArchive):
         probe = getattr(self._factory, "remote_exists", None)
         if probe is None:
             return False
+        return bool(probe(self.shard_db_id(seq)))
+
+
+class _ShardWriter:
+    """One open write handle per touched seq; closed (published) once per backfill.
+
+    Opening a shard is what publishes it (on ``write_path`` exit), so holding
+    exactly one open writer per touched shard turns N photo publishes into one
+    publish per shard. Sizes are tracked in memory (initial stat + added
+    payload bytes); the target seq always accepts at least one blob before a
+    seal check, so rollover can never spin on fresh/empty shards.
+    """
+
+    def __init__(self, archive: MediaArchive, seq: int) -> None:
+        self._archive = archive
+        self.seq = seq
+        self._ctx: Any = None
+        self.conn: sqlite3.Connection | None = None
+        self.blobs = 0
+        self.added = 0
+        self._seen: set[str] = set()
+        self.initial = 0
+
+    def store(self, name: str, digest: str, data: bytes, stored_at: str) -> None:
+        """Append one blob (idempotent by hash); commit per blob for durability."""
+        conn = self.conn
+        if self._ctx is None or conn is None:
+            handle = self._archive.archive_handle(self.seq)
+            ctx = handle.write_path()
+            path = ctx.__enter__()
+            self._ctx = ctx
+            self.initial = Path(path).stat().st_size if Path(path).exists() else 0
+            conn = sqlite3.connect(str(path))
+            try:
+                ensure_archive_schema(conn)
+            except Exception:
+                conn.close()
+                raise
+            self.conn = conn
+        conn.execute(
+            "INSERT OR IGNORE INTO blobs (blob_hash, data, stored_at) VALUES (?, ?, ?)",
+            (digest, data, stored_at),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO blob_names (name, blob_hash) VALUES (?, ?)",
+            (name, digest),
+        )
+        conn.commit()
+        if digest not in self._seen:
+            self._seen.add(digest)
+            self.added += len(data)
+        self.blobs += 1
+
+    @property
+    def size(self) -> int:
+        """Current shard bytes as tracked in memory (no re-stat, no network)."""
+        return self.initial + self.added
+
+    def close(self) -> None:
+        """Commit, close, and publish once (no-op when never opened)."""
+        if self._ctx is None:
+            return
+        ctx, self._ctx = self._ctx, None
         try:
-            return bool(probe(self.shard_db_id(seq)))
-        except Exception:
-            return False
+            if self.conn is not None:
+                self.conn.close()
+                self.conn = None
+        finally:
+            ctx.__exit__(None, None, None)
+
+
+class _ShardSet:
+    """Per-backfill shard handles: held-open readers + one writer per touched seq."""
+
+    def __init__(
+        self,
+        archive: MediaArchive,
+        seqs: list[int],
+        sealed: set[int],
+    ) -> None:
+        self._archive = archive
+        self.seqs = list(seqs)
+        self._sealed = sealed
+        self._readers: dict[int, sqlite3.Connection | None] = {}
+        self._writers: dict[int, _ShardWriter] = {}
+
+    def probe(self, name: str) -> tuple[int, str, bytes] | None:
+        """First ``(seq, blob_hash, data)`` holding ``name``; each shard opened once."""
+        for seq in self.seqs:
+            if seq not in self._readers:
+                self._readers[seq] = self._open_reader(seq)
+            reader = self._readers[seq]
+            if reader is None:
+                continue
+            try:
+                row = reader.execute(
+                    "SELECT blob_hash FROM blob_names WHERE name = ?", (name,)
+                ).fetchone()
+            except sqlite3.OperationalError:
+                continue  # uninitialized/partial shard file: treat as absent
+            if row is None:
+                continue
+            blob = reader.execute(
+                "SELECT data FROM blobs WHERE blob_hash = ?", (row[0],)
+            ).fetchone()
+            if blob is None:
+                continue
+            return seq, row[0], blob[0]
+        return None
+
+    def _open_reader(self, seq: int) -> sqlite3.Connection | None:
+        handle = self._archive.archive_handle(seq)
+        with handle.read_path() as path:
+            if not Path(path).exists():
+                return None
+            probe = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                probe.execute("SELECT 1 FROM blob_names LIMIT 1")
+            except sqlite3.OperationalError:
+                probe.close()
+                return None
+            return probe
+
+    def store_new(self, name: str, digest: str, data: bytes, stored_at: str) -> int:
+        """Store one fetched blob in the current target seq (sealing past max).
+
+        The target always accepts at least one blob before any seal check, so
+        rollover terminates even when a fresh shard already exceeds the cap.
+        """
+        candidates = [s for s in self.seqs if s not in self._sealed]
+        if candidates:
+            seq = max(candidates)
+        else:
+            seq = max(self.seqs) + 1 if self.seqs else 1
+            self.seqs.append(seq)
+        writer = self._writers.get(seq)
+        if writer is None:
+            writer = _ShardWriter(self._archive, seq)
+            self._writers[seq] = writer
+        writer.store(name, digest, data, stored_at)
+        if writer.size > self._archive.max_archive_bytes:
+            self._sealed.add(seq)
+        return seq
+
+    def close_readers(self) -> None:
+        for reader in self._readers.values():
+            if reader is not None:
+                reader.close()
+        self._readers.clear()
+
+    def close_writers(self, log: Any) -> list[dict[str, Any]]:
+        """Publish each touched shard exactly once; report per-shard stats."""
+        reports = []
+        for seq in sorted(self._writers):
+            writer = self._writers[seq]
+            writer.close()
+            reports.append({"seq": seq, "blobs": writer.blobs, "bytes": writer.added})
+            log.info(
+                "MEDIA_SHARD_PUBLISHED",
+                f"media shard {seq:04d} published ({writer.blobs} blobs)",
+                {"archive": self._archive.archive_id, "seq": seq, "blobs": writer.blobs},
+            )
+        self._writers.clear()
+        return reports
 
 
 class MediaService(_MediaService):
@@ -368,21 +529,41 @@ class MediaService(_MediaService):
                         ).fetchall()
                         if r[0] in wanted_set
                     }
+                log.info(
+                    "MEDIA_BACKFILL_STARTED",
+                    f"media backfill: {len(wanted)} pending",
+                    {"archive": archive.archive_id, "requested": len(wanted)},
+                )
+                if not wanted:
+                    return BatchReport(batch_id=None, kind="media", tables_affected=[])
+                placeholders = self._register_placeholders(conn, archive)
+                seqs = self._discover_seqs(conn, archive)
+                shards = _ShardSet(archive, seqs, self._sealed)
                 attached = downloaded = flagged = missing = retried = 0
-                for name in wanted:
-                    outcome = self._backfill_one(
-                        conn, archive, adapter, name, log, captured_by_name.get(name)
-                    )
-                    if outcome == "attached":
-                        attached += 1
-                    elif outcome == "downloaded":
-                        downloaded += 1
-                    elif outcome == "placeholder":
-                        flagged += 1
-                    elif outcome == "missing":
-                        missing += 1
-                    else:
-                        retried += 1
+                try:
+                    for name in wanted:
+                        outcome = self._backfill_one(
+                            conn,
+                            archive,
+                            adapter,
+                            name,
+                            log,
+                            captured_by_name.get(name),
+                            shards,
+                        )
+                        if outcome == "attached":
+                            attached += 1
+                        elif outcome == "downloaded":
+                            downloaded += 1
+                        elif outcome == "placeholder":
+                            flagged += 1
+                        elif outcome == "missing":
+                            missing += 1
+                        else:
+                            retried += 1
+                finally:
+                    shards.close_readers()
+                    shards.close_writers(log)
                 detail = {
                     "archive": archive.archive_id,
                     "requested": len(wanted),
@@ -401,6 +582,11 @@ class MediaService(_MediaService):
                 if batch_id is None:
                     raise RuntimeError("media batch INSERT produced no rowid")
                 conn.commit()
+                log.info(
+                    "MEDIA_BACKFILL_COMPLETE",
+                    f"media backfill: {attached + downloaded} stored",
+                    {"archive": archive.archive_id, "batch_id": batch_id, **detail},
+                )
                 return BatchReport(
                     batch_id=batch_id,
                     kind="media",
@@ -420,34 +606,19 @@ class MediaService(_MediaService):
         adapter: Any,
         name: str,
         log: Any,
-        captured_at: str | None = None,
+        captured_at: str | None,
+        shards: _ShardSet,
     ) -> str:
         """Resolve one name; returns attached/downloaded/placeholder/missing/retried."""
-        for seq in self._discover_seqs(conn, archive):
-            handle = archive.archive_handle(seq)
-            with handle.read_path() as path:
-                if not Path(path).exists():
-                    continue
-                probe = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-                try:
-                    row = probe.execute(
-                        "SELECT blob_hash FROM blob_names WHERE name = ?", (name,)
-                    ).fetchone()
-                    if row is None:
-                        continue
-                    blob = probe.execute(
-                        "SELECT data FROM blobs WHERE blob_hash = ?", (row[0],)
-                    ).fetchone()
-                    if blob is None:
-                        continue
-                finally:
-                    probe.close()
+        hit = shards.probe(name)
+        if hit is not None:
+            seq, digest, _data = hit
             conn.execute(
                 "UPDATE media_index SET status = 'present', archive_name = ?,"
                 " blob_hash = ?, last_attempt_at = ? WHERE name = ?",
                 (
                     archive.shard_db_id(seq),
-                    row[0],
+                    digest,
                     self._tableset._clock.utcnow().isoformat(),
                     name,
                 ),
@@ -491,48 +662,20 @@ class MediaService(_MediaService):
                     {"name": name},
                 )
                 return "placeholder"
-            self._store_blob(conn, archive, name, digest, dest.read_bytes())
+            self._store_new_blob(conn, archive, name, digest, dest.read_bytes(), shards)
             return "downloaded"
 
-    def _shard_size(self, archive: MediaArchive, seq: int) -> int:
-        """Current archive file size (0 when absent)."""
-        with archive.archive_handle(seq).read_path() as path:
-            if not Path(path).exists():
-                return 0
-            return Path(path).stat().st_size
-
-    def _store_blob(
+    def _store_new_blob(
         self,
         conn: sqlite3.Connection,
         archive: MediaArchive,
         name: str,
         digest: str,
         data: bytes,
+        shards: _ShardSet,
     ) -> None:
-        """Store bytes in the current shard, sealing past ``max_archive_bytes``."""
-        seqs = self._discover_seqs(conn, archive)
-        seq = max(seqs) if seqs else 1
-        while seq in self._sealed or self._shard_size(archive, seq) > archive.max_archive_bytes:
-            seq += 1
-        handle = archive.archive_handle(seq)
-        with handle.write_path() as path:
-            path = Path(path)
-            store = sqlite3.connect(str(path))
-            try:
-                ensure_archive_schema(store)
-                store.execute(
-                    "INSERT OR IGNORE INTO blobs (blob_hash, data, stored_at) VALUES (?, ?, ?)",
-                    (digest, data, self._tableset._clock.utcnow().isoformat()),
-                )
-                store.execute(
-                    "INSERT OR IGNORE INTO blob_names (name, blob_hash) VALUES (?, ?)",
-                    (name, digest),
-                )
-                store.commit()
-            finally:
-                store.close()
-            if path.exists() and path.stat().st_size > archive.max_archive_bytes:
-                self._sealed.add(seq)
+        """Store fetched bytes in the current target shard (sealing past max)."""
+        seq = shards.store_new(name, digest, data, self._tableset._clock.utcnow().isoformat())
         conn.execute(
             "UPDATE media_index SET status = 'present', archive_name = ?,"
             " blob_hash = ?, last_attempt_at = ? WHERE name = ?",

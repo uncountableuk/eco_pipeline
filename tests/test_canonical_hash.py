@@ -7,6 +7,7 @@ loudly instead of silently widening identity.
 """
 
 import json
+import sqlite3
 
 import pytest
 
@@ -36,6 +37,65 @@ def test_canonical_json_nests_deterministically():
 def test_payload_hash_is_sha256_hex_over_canonical():
     digest = payload_hash({"b": 1, "a": 2})
     assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+
+
+def _content_db(tmp_path):
+    import sqlite3
+
+    from eco_pipeline.rawstore import ensure_schema
+
+    path = tmp_path / "content.sqlite"
+    conn = sqlite3.connect(str(path))
+    ensure_schema(conn)
+    batch_id = conn.execute(
+        "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES ('ingest', 1, 't', 't')"
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO raw (table_id, version_id, branch_id, source_pk, payload,"
+        " payload_hash, ingested_at, last_batch_id)"
+        " VALUES ('t', 'v1', '', 'A', '{\"id\":\"A\"}', 'd', '2026-01-01T00:00:00+00:00', ?)",
+        (batch_id,),
+    )
+    conn.execute(
+        "INSERT INTO media_index (name, status, archive_name, blob_hash, captured_at)"
+        " VALUES ('a.jpg', 'present', 'm-0001', 'abc', '2026-05-01')"
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_default_content_hash_ignores_receipts_and_volatile_columns(tmp_path):
+    from eco_pipeline.rawstore import default_content_hash
+
+    path = _content_db(tmp_path)
+    baseline = default_content_hash(path)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            "INSERT INTO batches (kind, ok, started_at, finished_at) VALUES ('ingest', 1, 't', 't')"
+        )
+        conn.execute("UPDATE media_index SET last_attempt_at = '2026-12-15T00:00:00+00:00'")
+        conn.commit()
+    finally:
+        conn.close()
+    assert default_content_hash(path) == baseline
+
+
+def test_default_content_hash_moves_with_real_changes(tmp_path):
+    import sqlite3
+
+    from eco_pipeline.rawstore import default_content_hash
+
+    path = _content_db(tmp_path)
+    baseline = default_content_hash(path)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("UPDATE media_index SET status = 'missing' WHERE name = 'a.jpg'")
+        conn.commit()
+    finally:
+        conn.close()
+    assert default_content_hash(path) != baseline
 
 
 def test_payload_hash_ignores_key_order():

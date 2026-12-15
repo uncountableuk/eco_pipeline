@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,8 +59,31 @@ def _git_head(code_repo_path: str | Path | None) -> str | None:
     return None
 
 
+def _require_clean_tree(code_repo_path: str | Path | None, owner: str) -> None:
+    """Fail fast on dirty checkouts before any network or Drive work.
+
+    Prod-only guard: publishing from a dirty tree would stamp releases with
+    an unrepeatable state. Skipped for dev mode and injected (test) factories
+    at the call sites — only real ``_ConnectFactory`` publishes reach here.
+    """
+
+    from eco_pipeline.sqlite_release.exceptions import DirtyGitRepoError
+    from eco_pipeline.sqlite_release.git_inspector import _GitInspector
+
+    if not _GitInspector(code_repo_path or ".").is_clean():
+        raise DirtyGitRepoError(
+            f"refusing to register {owner} with publish_to_github=True from"
+            f" {code_repo_path or '.'}: dirty tree (commit or stash first)"
+        )
+
+
 class _ConnectFactory:
-    """Production factory: resolve-or-create per db; presence is local-only."""
+    """Production factory: resolve-or-create per db; presence is local-only.
+
+    Handles are memoized per ``db_id`` so repeated opens (per-photo probes,
+    per-parcel serves) share one adapter — sync TTL and hash caches live on
+    the shared instance instead of re-syncing and re-hashing per handle.
+    """
 
     def __init__(
         self,
@@ -69,28 +92,53 @@ class _ConnectFactory:
         github_token: str,
         code_repo_path: Path | str,
         dev_mode: bool,
+        *,
+        log: Any = None,
+        sync_ttl_seconds: float = 300.0,
+        gzip_level: int = 6,
+        content_hash_fn: Callable[[Path], str] | None = None,
+        can_publish_fn: Callable[[Path], bool] | None = None,
+        snapshot_cadence_days: int | None = 7,
+        api_base: str | None = None,
     ) -> None:
         self._data_root = data_root
         self._github_repo = github_repo
         self._github_token = github_token
         self._code_repo_path = code_repo_path
         self._dev_mode = dev_mode
+        self._log = log
+        self._sync_ttl_seconds = sync_ttl_seconds
+        self._gzip_level = gzip_level
+        self._content_hash_fn = content_hash_fn
+        self._can_publish_fn = can_publish_fn
+        self._snapshot_cadence_days = snapshot_cadence_days
+        self._api_base = api_base
+        self._handles: dict[str, ReleaseAdapter] = {}
 
     def _db_path(self, db_id: str) -> Path:
         return self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite"
 
     def __call__(self, db_id: str) -> ReleaseAdapter:
-        from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+        if db_id not in self._handles:
+            from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
 
-        return SQLiteReleaseAdapter.connect(
-            self._db_path(db_id),
-            self._github_repo,
-            db_id,
-            github_token=self._github_token,
-            code_repo_path=self._code_repo_path or ".",
-            dev_mode=self._dev_mode,
-            create_if_missing=True,
-        )  # pragma: no cover - network path, covered by make e2e
+            self._handles[db_id] = SQLiteReleaseAdapter.connect(
+                self._db_path(db_id),
+                self._github_repo,
+                db_id,
+                min_days_between_releases=self._snapshot_cadence_days,
+                github_token=self._github_token,
+                code_repo_path=self._code_repo_path or ".",
+                dev_mode=self._dev_mode,
+                create_if_missing=True,
+                api_base=self._api_base,
+                log=self._log,
+                sync_ttl_seconds=self._sync_ttl_seconds,
+                gzip_level=self._gzip_level,
+                content_hash_fn=self._content_hash_fn,
+                can_publish_fn=self._can_publish_fn,
+            )
+        return self._handles[db_id]
 
     def exists(self, db_id: str) -> bool:
         """Local presence only: never creates files, never touches the network."""
@@ -111,10 +159,13 @@ class _ConnectFactory:
     def remote_exists(self, db_id: str) -> bool:
         """Network probe for blank-index shard discovery only (never in `exists`).
 
-        Swallows transport errors (no creds, offline, unknown tag) and reports
-        False — probing must never fail a backfill that local seeds can satisfy.
+        Transport-level failures (no network, DNS, reset) report False so an
+        offline machine keeps working; GitHub API errors (401/403/503) fail
+        fast when publishing rather than silently misreading an outage as
+        "no remote shards".
         """
         from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
+        from eco_pipeline.sqlite_release.exceptions import GitHubAPIError
 
         probe = SQLiteReleaseAdapter(
             db_path=self._db_path(db_id),
@@ -126,6 +177,8 @@ class _ConnectFactory:
         )
         try:
             return probe._client().get_release_by_tag(probe.rolling_tag) is not None
+        except GitHubAPIError:
+            raise
         except Exception:
             return False
 
@@ -242,11 +295,17 @@ class Pipeline(_Pipeline):
         github_token: str | None,
         code_repo_path: str | Path | None,
         owner: str,
+        gzip_level: int = 6,
+        content_hash_fn: Callable[[Path], str] | None = None,
+        can_publish_fn: Callable[[Path], bool] | None = None,
+        snapshot_cadence_days: int | None = 7,
     ) -> ReleaseAdapterFactory:
         """Factory for one lifecycle: injected seam wins, else the production fallback.
 
         Mirrors the tableset rule so media shards behave identically: publishing
         needs repo + token (fail loudly otherwise), non-publishing stays local.
+        Media archives pass ``gzip_level=1`` (JPEG blobs) and
+        ``snapshot_cadence_days=None`` (rolling release only).
         """
         if self._factory is not None:
             return self._factory
@@ -256,8 +315,23 @@ class Pipeline(_Pipeline):
                     f"{owner} sets publish_to_github=True: github_repo"
                     " and github_token are required"
                 )
+            from eco_pipeline.rawstore import default_can_publish, default_content_hash
+
             return _ConnectFactory(
-                self._data_root, github_repo, github_token, code_repo_path or ".", self._dev_mode
+                self._data_root,
+                github_repo,
+                github_token,
+                code_repo_path or ".",
+                self._dev_mode,
+                log=self._log,
+                gzip_level=gzip_level,
+                content_hash_fn=content_hash_fn
+                if content_hash_fn is not None
+                else default_content_hash,
+                can_publish_fn=can_publish_fn
+                if can_publish_fn is not None
+                else default_can_publish,
+                snapshot_cadence_days=snapshot_cadence_days,
             )
         return _LocalFactory(self._data_root)
 
@@ -294,6 +368,8 @@ class Pipeline(_Pipeline):
         """Register one database lifecycle; declarative adapter construction."""
         if name in self._tablesets:
             raise ValueError(f"tableset {name!r} already registered")
+        if publish_to_github and not self._dev_mode and self._factory is None:
+            _require_clean_tree(code_repo_path, f"tableset {name!r}")
         handle = self._build_handle(
             db_id,
             publish=publish_to_github,
@@ -335,6 +411,13 @@ class Pipeline(_Pipeline):
             raise ValueError(
                 f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
             )
+        if (
+            publish_to_github
+            and not self._dev_mode
+            and self._factory is None
+            and release_adapter_factory is None
+        ):
+            _require_clean_tree(code_repo_path, f"media archive {archive_id!r}")
         if placeholders_dir is not None and not Path(placeholders_dir).is_absolute():
             if self._dev_mode:
                 parts = Path(placeholders_dir).parts
@@ -348,6 +431,8 @@ class Pipeline(_Pipeline):
                 github_token=github_token,
                 code_repo_path=code_repo_path,
                 owner=f"media archive {archive_id!r}",
+                gzip_level=1,  # JPEG blobs barely compress; don't burn CPU on level 9
+                snapshot_cadence_days=None,  # shards are append-only: rolling release only
             )
         archive = _media.MediaArchive(
             archive_id,

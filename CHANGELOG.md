@@ -45,6 +45,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Stopped the per-photo GitHub release storm on prod backfill: one open
+  write handle per touched shard per backfill (single publish each),
+  in-memory size tracking, discovery once per run, fail-fast remote
+  probing, no empty-shard pre-publish, read-path coalescing (memoized
+  adapters, 300 s sync TTL + ETag, cached hashes), and idle runs that write
+  nothing publish nothing (lazy ingest receipts, receipt-free no-op
+  backfills). New `MEDIA_*` log codes throughout.
+- Atomic rolling-asset swap (hash-suffixed payloads, manifest-first
+  ordering, superseded pruning) with manifest-less self-healing
+  (`RELEASE_RECOVERED`); dated snapshots compare newest-only and gate on a
+  content hash (`content_sha256` in the manifest, `None` disables), with
+  `PUBLISH_DEFERRED` while an ok=0 managed write is unreceipted.
+- stdlib `http.client` pooling with cross-host auth stripping, reconnect
+  handling and proxy bypass; 429/rate-limit backoff (`GITHUB_RATE_LIMITED`),
+  300 s transfer timeouts with 3x retry + 422 ghost cleanup, gzip level 1
+  for JPEG media shards; adapter upload/download INFO logging (`RELEASE_UPLOADED`,
+  `RELEASE_DOWNLOADED`).
+
 - Pre-PR audit pass (eco#8): `freeze_collapse` aborts with the missing-PK
   list unless the newest dated zip covers every staged `raw.source_pk`
   (explicit `allow_partial=True` bypass), and freeze/`delete_today_package`

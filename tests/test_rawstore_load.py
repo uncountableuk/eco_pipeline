@@ -199,6 +199,15 @@ def test_batch_and_batch_tables_receipts(conn):
     assert tables == [("surveys",)]
 
 
+def test_idle_reload_writes_no_batch_row(conn):
+    first = _load(conn, [{"id": "A"}], table="surveys", version="v1")
+    assert first.batch_id is not None
+    before = conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+    second = _load(conn, [{"id": "A"}], table="surveys", version="v1")
+    assert second.batch_id is None
+    assert conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == before
+
+
 def test_ballast_ignores_later_versions_with_table_order(conn):
     # Out-of-order repair flow: v2 staged first, then v1 arrives.
     # first_version_wins keys on *registered* order, so v1 (earlier) wins.
