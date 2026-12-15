@@ -62,30 +62,39 @@ def code_repo(tmp_path):
     return repo
 
 
-def _cleanup(token: str, db_id: str) -> None:
+def _cleanup(client: _GitHubReleaseClient, db_id: str) -> None:
     """Delete every release/tag/asset for ``db_id``; assert none remain.
 
-    The final listing polls briefly: GitHub's release listing can lag a
-    delete by a second or two, and an immediate assert would flake.
+    Deletes are re-issued while matches persist: a DELETE round can
+    occasionally report success without taking effect server-side
+    (observed live — a release survived a full delete-then-poll cycle),
+    so the loop deletes-then-verifies instead of assuming one shot
+    worked. Takes a built client (never the raw token) so failure
+    tracebacks can't echo the secret. Verification uses both the
+    listing and a direct tag fetch.
     """
-    client = _GitHubReleaseClient(REPO, token)
-    for release in client.list_releases():
-        tag = release.get("tag_name")
-        if isinstance(tag, str) and (tag == f"{db_id}-latest" or tag.startswith(f"{db_id}-")):
-            client.delete_release(release["id"])
-            client.delete_tag(tag)
-    leftovers: list[str] = []
-    for _ in range(7):
-        leftovers = [
-            r.get("tag_name")
+    rolling = f"{db_id}-latest"
+    for _ in range(6):
+        matches = [
+            r
             for r in client.list_releases()
             if isinstance(r.get("tag_name"), str)
-            and (r["tag_name"] == f"{db_id}-latest" or r["tag_name"].startswith(f"{db_id}-"))
+            and (r["tag_name"] == rolling or str(r["tag_name"]).startswith(f"{db_id}-"))
         ]
-        if not leftovers:
+        if not matches and client.get_release_by_tag(rolling) is None:
             return
+        for release in matches:
+            client.delete_release(release["id"])  # type: ignore[arg-type]
+            client.delete_tag(str(release["tag_name"]))
         time.sleep(5)
+    leftovers = [
+        r.get("tag_name")
+        for r in client.list_releases()
+        if isinstance(r.get("tag_name"), str)
+        and (r["tag_name"] == rolling or str(r["tag_name"]).startswith(f"{db_id}-"))
+    ]
     assert leftovers == []
+    assert client.get_release_by_tag(rolling) is None
 
 
 def test_live_round_trip(tmp_path, code_repo):
@@ -144,7 +153,7 @@ def test_live_round_trip(tmp_path, code_repo):
         assert status.remote_git_commit == head
         assert status.is_code_up_to_date is True
     finally:
-        _cleanup(token, db_id)
+        _cleanup(_GitHubReleaseClient(REPO, token), db_id)
 
 
 def test_live_etag_conditional(tmp_path, code_repo):
@@ -193,7 +202,7 @@ def test_live_etag_conditional(tmp_path, code_repo):
         assert polling.sync() is False
         assert polling.sync() is False
     finally:
-        _cleanup(token, db_id)
+        _cleanup(_GitHubReleaseClient(REPO, token), db_id)
 
 
 def test_live_missing_and_idempotent_deletes(tmp_path, code_repo):
@@ -238,4 +247,4 @@ def test_live_create_idempotent():
         assert first["id"] == second["id"]
         assert second["tag_name"] == tag
     finally:
-        _cleanup(token, db_id)
+        _cleanup(_GitHubReleaseClient(REPO, token), db_id)
