@@ -32,6 +32,13 @@ jobs:
       - name: Install dependencies
         run: pip install --user -r requirements.txt -r requirements-dev.txt
 
+      - name: Install rclone (real-binary sync test)
+        # tests/test_sync_runner.py shells out to the real binary on local
+        # trees only (no network, no remotes) — the stock runner image does
+        # not ship it. Apt version is fine: the suite only exercises
+        # long-stable `copy` flags.
+        run: sudo apt-get update && sudo apt-get install -y rclone
+
       - name: Lint (ruff, zero warnings)
         run: make lint
 
