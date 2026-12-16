@@ -17,6 +17,7 @@ from eco_pipeline.sqlite_release.exceptions import (
     DatabaseNotFoundError,
     DevModeError,
     DirtyGitRepoError,
+    GitHubAPIError,
     RemoteConflictError,
     StaleCodeError,
 )
@@ -243,6 +244,32 @@ def test_connect_rejects_merged_pr_not_in_current_head(tmp_path, fake, code_repo
     fake.seed_release(DB_ID, f"{DB_ID}-latest", raw, source_commit, OLD_ON)
 
     with pytest.raises(StaleCodeError, match="directly or through an associated merged PR"):
+        SQLiteReleaseAdapter.connect(
+            tmp_path / "data" / "master.sqlite",
+            REPO,
+            DB_ID,
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
+            code_repo_path=code_repo,
+            api_base=fake.api_base,
+        )
+
+    assert not (tmp_path / "data" / "master.sqlite").exists()
+
+
+def test_connect_fails_closed_when_pr_provenance_api_fails(tmp_path, fake, code_repo):
+    source_commit, _ = _make_squash_history(code_repo)
+    raw = _db_bytes(["unverifiable"], tmp_path)
+    fake.seed_release(DB_ID, f"{DB_ID}-latest", raw, source_commit, OLD_ON)
+    fake.fail_plan.append(
+        {
+            "method": "GET",
+            "path": f"/repos/o/r/commits/{source_commit}/pulls",
+            "status": 403,
+            "body": {"message": "pull request metadata permission denied"},
+        }
+    )
+
+    with pytest.raises(GitHubAPIError, match="pull request metadata permission denied"):
         SQLiteReleaseAdapter.connect(
             tmp_path / "data" / "master.sqlite",
             REPO,
@@ -545,13 +572,17 @@ def test_save_cuts_snapshot_when_due(tmp_path, fake, code_repo):
     assert len(dated) == 1
 
 
-def test_save_skips_snapshot_when_recent(tmp_path, fake, code_repo):
+def test_save_skips_snapshot_when_recent(tmp_path, fake, code_repo, monkeypatch):
     _write_db(tmp_path / "data" / "master.sqlite", ["a"])
     other = _db_bytes(["other"], tmp_path, "other.sqlite")
     fake.seed_release(
         DB_ID, f"{DB_ID}-2026-12-09", other, _head(code_repo), "2026-12-09T00:00:00+00:00"
     )
-    adapter = _make(tmp_path, fake, code_repo, min_days_between_releases=8)
+    monkeypatch.setattr(
+        "eco_pipeline.sqlite_release.adapter._utc_now_iso",
+        lambda: "2026-12-10T00:00:00+00:00",
+    )
+    adapter = _make(tmp_path, fake, code_repo)
     adapter.save()
     assert f"{DB_ID}-2026-12-09" in fake.releases
     assert len(fake.releases) == 2  # rolling + the seeded formal only
