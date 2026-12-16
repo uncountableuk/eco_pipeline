@@ -277,6 +277,44 @@ def test_status_flags_stale_code(tmp_path, fake, code_repo):
     assert status.remote_git_commit == "0" * 40
 
 
+def test_status_recognizes_squash_merged_release_commit(tmp_path, fake, code_repo):
+    base_branch = _git(code_repo, "branch", "--show-current")
+    _git(code_repo, "checkout", "-b", "release-source")
+    (code_repo / "release.txt").write_text("released code\n", encoding="utf-8")
+    _git(code_repo, "add", ".")
+    _git(code_repo, "commit", "-m", "source branch commit")
+    source_commit = _head(code_repo)
+
+    _git(code_repo, "checkout", base_branch)
+    (code_repo / "release.txt").write_text("released code\n", encoding="utf-8")
+    _git(code_repo, "add", ".")
+    _git(code_repo, "commit", "-m", "squash merge")
+    squash_commit = _head(code_repo)
+
+    _write_db(tmp_path / "data" / "master.sqlite", ["local"])
+    remote_db = tmp_path / "remote.sqlite"
+    _write_db(remote_db, ["remote"])
+    fake.seed_release(
+        DB_ID,
+        f"{DB_ID}-latest",
+        remote_db.read_bytes(),
+        source_commit,
+        OLD_ON,
+    )
+    fake.pull_requests_by_commit[source_commit] = [
+        {
+            "number": 12,
+            "state": "closed",
+            "merged_at": "2026-12-15T00:00:00Z",
+            "merge_commit_sha": squash_commit,
+        }
+    ]
+
+    status = _make(tmp_path, fake, code_repo).status()
+
+    assert status.is_code_up_to_date is True
+
+
 def test_list_releases_reports_tags(tmp_path, fake, code_repo):
     _write_db(tmp_path / "data" / "master.sqlite", ["a"])
     adapter = _make(tmp_path, fake, code_repo, min_days_between_releases=0)

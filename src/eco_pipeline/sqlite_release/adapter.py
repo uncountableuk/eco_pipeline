@@ -405,13 +405,40 @@ class SQLiteReleaseAdapter:
             client.upload_asset(upload_url, self.metadata_asset_name, meta_tmp, "application/json")
         return tag
 
-    def _check_ancestry(self, remote_commit: str, tag: str) -> None:
-        """Enforce the production integrity gate (no download on failure)."""
-        if not self.git.is_ancestor(remote_commit):
+    def _code_is_in_current_history(
+        self,
+        remote_commit: str,
+        client: _GitHubReleaseClient,
+    ) -> bool:
+        """Check direct ancestry or provenance through an integrated merged PR."""
+        if self.git.is_ancestor(remote_commit):
+            return True
+        for pull_request in client.list_pull_requests_for_commit(remote_commit):
+            merged_at = pull_request.get("merged_at")
+            merge_commit = pull_request.get("merge_commit_sha")
+            if (
+                isinstance(merged_at, str)
+                and merged_at
+                and isinstance(merge_commit, str)
+                and self.git.is_ancestor(merge_commit)
+            ):
+                return True
+        return False
+
+    def _check_ancestry(
+        self,
+        remote_commit: str,
+        tag: str,
+        client: _GitHubReleaseClient,
+    ) -> None:
+        """Enforce production provenance without downloading on failure."""
+        if not self._code_is_in_current_history(remote_commit, client):
             raise StaleCodeError(
-                f"Local analysis repository at `{self.code_repo_path}` is behind "
-                f"remote release `{tag}` (commit `{remote_commit}`). "
-                "Run `git pull` before accessing production data."
+                f"Local analysis repository at `{self.code_repo_path}` does not contain "
+                f"release `{tag}` code commit `{remote_commit}` directly or through an "
+                "associated merged PR in its HEAD history. Fetch the merged PR's base "
+                "branch or check out a branch containing its merge commit; `git pull` "
+                "on an unrelated/current feature branch may not resolve this."
             )
 
     # -- entry point -----------------------------------------------------
@@ -481,7 +508,7 @@ class SQLiteReleaseAdapter:
             adapter.files.create_empty_db(adapter.db_path)
             return adapter
         metadata = adapter._fetch_metadata(client, release)
-        adapter._check_ancestry(metadata.git_commit, adapter.rolling_tag)
+        adapter._check_ancestry(metadata.git_commit, adapter.rolling_tag, client)
         adapter._download_release_db(client, release, metadata)
         adapter._last_synced_monotonic = time.monotonic()
         try:
@@ -568,7 +595,7 @@ class SQLiteReleaseAdapter:
             self._last_synced_monotonic = now
             return False
         metadata = self._fetch_metadata(client, release)
-        self._check_ancestry(metadata.git_commit, self.rolling_tag)
+        self._check_ancestry(metadata.git_commit, self.rolling_tag, client)
         if not self.db_path.exists():
             self._download_release_db(client, release, metadata)
             self._last_synced_monotonic = time.monotonic()
@@ -647,7 +674,7 @@ class SQLiteReleaseAdapter:
             else:
                 if remote is not None:
                     remote_meta = self._fetch_metadata(client, remote)
-                    self._check_ancestry(remote_meta.git_commit, self.rolling_tag)
+                    self._check_ancestry(remote_meta.git_commit, self.rolling_tag, client)
                     if remote_meta.released_on >= metadata.released_on:
                         raise RemoteConflictError(
                             f"remote `{self.rolling_tag}` ({remote_meta.released_on}) is not "
@@ -829,6 +856,7 @@ class SQLiteReleaseAdapter:
         remote_sha: str | None = None
         remote_on: str | None = None
         remote_commit: str | None = None
+        client: _GitHubReleaseClient | None = None
         if not self.dev_mode:
             client = self._client()
             release = client.get_release_by_tag(self.rolling_tag)
@@ -841,11 +869,9 @@ class SQLiteReleaseAdapter:
                     remote_sha = meta.sha256_uncompressed
                     remote_on = meta.released_on
                     remote_commit = meta.git_commit
-        up_to_date = (
-            self.git.is_ancestor(remote_commit)
-            if (remote_commit is not None and local_commit is not None)
-            else None
-        )
+        up_to_date = None
+        if remote_commit is not None and local_commit is not None and client is not None:
+            up_to_date = self._code_is_in_current_history(remote_commit, client)
         return AdapterStatus(
             db_id=self.db_id,
             dev_mode=self.dev_mode,

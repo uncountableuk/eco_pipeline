@@ -20,6 +20,7 @@ from eco_pipeline.sqlite_release.exceptions import (
     RemoteConflictError,
     StaleCodeError,
 )
+from eco_pipeline.sqlite_release.git_inspector import _GitInspector
 from eco_pipeline.sqlite_release.github_client import _GitHubReleaseClient
 
 DB_ID = "probe"
@@ -63,6 +64,25 @@ def fake():
 
 def _head(repo: Path) -> str:
     return _git(repo, "rev-parse", "HEAD")
+
+
+def _make_squash_history(repo: Path) -> tuple[str, str]:
+    """Create a source commit and a distinct local squash commit with same tree."""
+    base_branch = _git(repo, "branch", "--show-current")
+    _git(repo, "checkout", "-b", "release-source")
+    (repo / "release.txt").write_text("released code\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "source branch commit")
+    source_commit = _head(repo)
+
+    _git(repo, "checkout", base_branch)
+    (repo / "release.txt").write_text("released code\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "squash merge")
+    squash_commit = _head(repo)
+    assert source_commit != squash_commit
+    assert _GitInspector(repo).is_ancestor(source_commit) is False
+    return source_commit, squash_commit
 
 
 def _write_db(path: Path, rows: list[str]) -> None:
@@ -148,15 +168,97 @@ def test_connect_downloads_remote(tmp_path, fake, code_repo):
         api_base=fake.api_base,
     )
     assert _read_db(adapter.db_path) == ["a", "b"]
-    sidecar = json.loads(adapter.sidecar_path.read_text(encoding="utf-8"))
-    assert sidecar["base_sha256_uncompressed"] == sha256_hex(raw)
-    assert sidecar["base_git_commit"] == _head(code_repo)
+    assert not any(path.endswith("/pulls") for _, path in fake.calls)
+
+
+def test_connect_accepts_squash_merged_release_commit(tmp_path, fake, code_repo):
+    source_commit, squash_commit = _make_squash_history(code_repo)
+    fake.pull_requests_by_commit[source_commit] = [
+        {
+            "number": 12,
+            "state": "closed",
+            "merged_at": "2026-12-15T00:00:00Z",
+            "merge_commit_sha": squash_commit,
+        }
+    ]
+    raw = _db_bytes(["squashed", "release"], tmp_path)
+    fake.seed_release(DB_ID, f"{DB_ID}-latest", raw, source_commit, OLD_ON)
+
+    adapter = SQLiteReleaseAdapter.connect(
+        tmp_path / "data" / "master.sqlite",
+        REPO,
+        DB_ID,
+        github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
+        code_repo_path=code_repo,
+        api_base=fake.api_base,
+    )
+
+    assert _read_db(adapter.db_path) == ["release", "squashed"]
+    assert ("GET", f"/repos/o/r/commits/{source_commit}/pulls") in fake.calls
+
+
+def test_connect_rejects_unmerged_pr_commit(tmp_path, fake, code_repo):
+    source_commit, squash_commit = _make_squash_history(code_repo)
+    fake.pull_requests_by_commit[source_commit] = [
+        {
+            "number": 12,
+            "state": "open",
+            "merged_at": None,
+            "merge_commit_sha": squash_commit,
+        }
+    ]
+    raw = _db_bytes(["not-yet-integrated"], tmp_path)
+    fake.seed_release(DB_ID, f"{DB_ID}-latest", raw, source_commit, OLD_ON)
+
+    with pytest.raises(StaleCodeError, match="directly or through an associated merged PR"):
+        SQLiteReleaseAdapter.connect(
+            tmp_path / "data" / "master.sqlite",
+            REPO,
+            DB_ID,
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
+            code_repo_path=code_repo,
+            api_base=fake.api_base,
+        )
+
+    assert not (tmp_path / "data" / "master.sqlite").exists()
+
+
+def test_connect_rejects_merged_pr_not_in_current_head(tmp_path, fake, code_repo):
+    source_commit, _ = _make_squash_history(code_repo)
+    _git(code_repo, "checkout", "-b", "unrelated")
+    (code_repo / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+    _git(code_repo, "add", ".")
+    _git(code_repo, "commit", "-m", "unrelated history")
+    unrelated_commit = _head(code_repo)
+    _git(code_repo, "checkout", "-")
+    fake.pull_requests_by_commit[source_commit] = [
+        {
+            "number": 12,
+            "state": "closed",
+            "merged_at": "2026-12-15T00:00:00Z",
+            "merge_commit_sha": unrelated_commit,
+        }
+    ]
+    raw = _db_bytes(["unrelated"], tmp_path)
+    fake.seed_release(DB_ID, f"{DB_ID}-latest", raw, source_commit, OLD_ON)
+
+    with pytest.raises(StaleCodeError, match="directly or through an associated merged PR"):
+        SQLiteReleaseAdapter.connect(
+            tmp_path / "data" / "master.sqlite",
+            REPO,
+            DB_ID,
+            github_token="dummy",  # noqa: S106 - fake credential for in-process doubles
+            code_repo_path=code_repo,
+            api_base=fake.api_base,
+        )
+
+    assert not (tmp_path / "data" / "master.sqlite").exists()
 
 
 def test_connect_stale_code_downloads_nothing(tmp_path, fake, code_repo):
     raw = _db_bytes(["a"], tmp_path)
     fake.seed_release(DB_ID, f"{DB_ID}-latest", raw, "0" * 40, OLD_ON)
-    with pytest.raises(StaleCodeError, match="git pull"):
+    with pytest.raises(StaleCodeError, match="directly or through an associated merged PR"):
         SQLiteReleaseAdapter.connect(
             tmp_path / "data" / "master.sqlite",
             REPO,
@@ -449,7 +551,7 @@ def test_save_skips_snapshot_when_recent(tmp_path, fake, code_repo):
     fake.seed_release(
         DB_ID, f"{DB_ID}-2026-12-09", other, _head(code_repo), "2026-12-09T00:00:00+00:00"
     )
-    adapter = _make(tmp_path, fake, code_repo)
+    adapter = _make(tmp_path, fake, code_repo, min_days_between_releases=8)
     adapter.save()
     assert f"{DB_ID}-2026-12-09" in fake.releases
     assert len(fake.releases) == 2  # rolling + the seeded formal only

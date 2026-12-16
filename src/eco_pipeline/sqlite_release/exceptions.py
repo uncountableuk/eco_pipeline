@@ -33,7 +33,8 @@ class StaleCodeError(SQLiteAdapterError):
     """Local code is behind the code that produced the remote dataset.
 
     Raised without downloading or modifying any local files when the
-    remote release's ``git_commit`` is not an ancestor of local ``HEAD``.
+    remote release's ``git_commit`` is neither a direct ancestor of local
+    ``HEAD`` nor part of a merged PR whose merge commit is in that history.
     """
 
 
