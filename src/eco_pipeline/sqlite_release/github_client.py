@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +37,7 @@ _MAX_ATTEMPTS = 3
 _MAX_REDIRECTS = 3
 _RATE_LIMIT_CEILING = 120
 _RETRYABLE = (500, 502, 503, 504)
+_COMMIT_SHA_RE = re.compile(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\Z")
 
 
 def _expand_upload_url(template: str, filename: str) -> str:
@@ -396,6 +398,33 @@ class _GitHubReleaseClient:
             releases.extend(data)
             url = _next_link(headers.get("link"))
         return releases
+
+    def list_pull_requests_for_commit(
+        self, commit_sha: str, *, per_page: int = 100
+    ) -> list[dict[str, object]]:
+        """Return PRs associated with a commit, following GitHub pagination.
+
+        This is used only when a release's source commit is not a direct
+        ancestor of HEAD. The adapter can then verify that an associated
+        merged PR's merge commit is in the local history.
+        """
+        if not _COMMIT_SHA_RE.fullmatch(commit_sha):
+            raise ValueError("commit_sha must be a 40- or 64-character hexadecimal SHA")
+        if isinstance(per_page, bool) or not isinstance(per_page, int) or not 1 <= per_page <= 100:
+            raise ValueError("per_page must be between 1 and 100")
+        encoded_sha = urllib.parse.quote(commit_sha, safe="")
+        url: str | None = self._repo_url(f"/commits/{encoded_sha}/pulls?per_page={per_page}")
+        pull_requests: list[dict[str, object]] = []
+        while url is not None:
+            _, headers, raw = self._send("GET", url, self._auth_headers())
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
+                raise GitHubAPIError(
+                    0, url, "commit pull-request response was not a list of objects"
+                )
+            pull_requests.extend(payload)
+            url = _next_link(headers.get("link"))
+        return pull_requests
 
     def create_release(self, tag: str, name: str, body: str) -> dict[str, object]:
         """Create a release; a 422 (tag already taken) returns the existing one."""
