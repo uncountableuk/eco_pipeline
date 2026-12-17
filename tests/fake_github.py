@@ -116,6 +116,13 @@ class _Handler(BaseHTTPRequestHandler):
         elif (
             len(parts) == 6
             and parts[0] == "repos"
+            and parts[3] == "commits"
+            and parts[5] == "pulls"
+        ):
+            self._list_pull_requests(parts[4], query)
+        elif (
+            len(parts) == 6
+            and parts[0] == "repos"
             and parts[3] == "releases"
             and parts[5] == "assets"
             and parts[4].isdigit()
@@ -201,6 +208,20 @@ class _Handler(BaseHTTPRequestHandler):
                 f'<{base}{self.path.split("?")[0]}?per_page={per_page}&page={page + 1}>; rel="next"'
             )
         self._send_json(200, [self._release_json(r) for r in chunk], extra)
+
+    def _list_pull_requests(self, commit_sha: str, query: dict[str, str]) -> None:
+        """Return associated PRs with the same pagination shape as GitHub."""
+        per_page = int(query.get("per_page", "100"))
+        page = int(query.get("page", "1"))
+        associated = self._fake.pull_requests_by_commit.get(commit_sha, [])
+        chunk = associated[(page - 1) * per_page : page * per_page]
+        extra: dict[str, str] = {}
+        if len(associated) > page * per_page:
+            base = self._fake.api_base
+            extra["Link"] = (
+                f'<{base}{self.path.split("?")[0]}?per_page={per_page}&page={page + 1}>; rel="next"'
+            )
+        self._send_json(200, chunk, extra)
 
     def _redirect_download(self, asset_id: str) -> None:
         asset = self._fake.find_asset(int(asset_id))
@@ -344,6 +365,7 @@ class FakeGitHub:
 
     def __init__(self) -> None:
         self.releases: dict[str, dict] = {}
+        self.pull_requests_by_commit: dict[str, list[dict]] = {}
         self.calls: list[tuple[str, str]] = []
         self.fail_plan: list[dict] = []
         self.auth_seen: list[str | None] = []

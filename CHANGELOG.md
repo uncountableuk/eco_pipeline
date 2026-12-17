@@ -45,6 +45,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
+- Production SQLite release ancestry now accepts a source commit from a
+  squash-merged PR only when that PR's merge commit is in local `HEAD`
+  history; unmerged or unverifiable provenance remains blocked.
+- `MediaService._index_row` returns an explicitly typed tuple instead of
+  an untyped `fetchone()` result, so strict mypy stays green on mypy 2.5
+  (CI resolves the unpinned `mypy>=2.4` dev dependency to the newest release).
 - Stopped the per-photo GitHub release storm on prod backfill: one open
   write handle per touched shard per backfill (single publish each),
   in-memory size tracking, discovery once per run, fail-fast remote

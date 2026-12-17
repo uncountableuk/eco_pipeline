@@ -73,6 +73,18 @@ def test_unknown_commit_is_not_ancestor(repo):
     assert _GitInspector(repo).is_ancestor("0" * 40) is False
 
 
+def test_non_sha_input_is_not_passed_to_git(repo, monkeypatch):
+    inspector = _GitInspector(repo)
+    monkeypatch.setattr(
+        inspector,
+        "_run",
+        lambda *_args: pytest.fail("invalid commit reference must not reach git"),
+    )
+
+    assert inspector.is_ancestor("--help") is False
+    assert inspector.is_ancestor("not-a-sha") is False
+
+
 def test_not_a_repo_raises(tmp_path):
     with pytest.raises(RuntimeError):
         _GitInspector(tmp_path).is_clean()

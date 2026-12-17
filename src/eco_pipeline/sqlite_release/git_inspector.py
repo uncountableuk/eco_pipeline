@@ -8,9 +8,12 @@ every call is list-form with caller-controlled fixed args.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
+
+_COMMIT_SHA_RE = re.compile(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\Z")
 
 
 class _GitInspector:
@@ -52,8 +55,12 @@ class _GitInspector:
         """Return True iff ``commit_sha`` is an ancestor of (or equal to) HEAD.
 
         Exit ``0`` maps to True; exit ``1`` (not an ancestor) and ``128``
-        (commit unknown locally) map to False. Any other failure raises.
+        (commit unknown locally) map to False. Only full SHA-1/SHA-256 object
+        IDs are accepted; any other value maps to False before invoking Git.
+        Any other Git failure raises.
         """
+        if not _COMMIT_SHA_RE.fullmatch(commit_sha):
+            return False
         proc = self._run("merge-base", "--is-ancestor", commit_sha, "HEAD")
         if proc.returncode == 0:
             return True
