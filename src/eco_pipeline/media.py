@@ -387,20 +387,21 @@ class MediaService(_MediaService):
     def _index_row(self, conn: sqlite3.Connection, ref: int | str) -> tuple[Any, ...] | None:
         if isinstance(ref, bool):
             raise KeyError(f"unknown media ref {ref!r}")
-        row: tuple[Any, ...] | None
         if isinstance(ref, int):
-            row = conn.execute(
+            fetched = conn.execute(
                 "SELECT media_id, name, status, archive_name, blob_hash FROM media_index"
                 " WHERE media_id = ?",
                 (ref,),
             ).fetchone()
         else:
-            row = conn.execute(
+            fetched = conn.execute(
                 "SELECT media_id, name, status, archive_name, blob_hash FROM media_index"
                 " WHERE name = ?",
                 (ref,),
             ).fetchone()
-        return row
+        # fetchone() is untyped (Any); materialise the tuple so the declared
+        # return type stays honest under strict mypy (warn_return_any).
+        return tuple(fetched) if fetched is not None else None
 
     def _blob_from_archive(
         self, archive: MediaArchive, archive_name: str, blob_hash: str
