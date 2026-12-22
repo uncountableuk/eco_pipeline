@@ -10,7 +10,7 @@ from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
 def _make(tmp_path, **overrides):
     kwargs = {
         "db_path": tmp_path / "data" / "master.sqlite",
-        "github_repo": "connectedblue/eco_pipeline",
+        "github_repo": "uncountableuk/eco_pipeline",
         "db_id": "master",
         "github_token": "dummy",
         "code_repo_path": tmp_path,

@@ -14,7 +14,7 @@ help:
 	@echo "  test          Pytest, offline only (excludes live E2E)"
 	@echo "  coverage-gate Pytest with coverage (fail under 80%)"
 	@echo "  mypy          Static types, strict (zero errors)"
-	@echo "  e2e           Live GitHub proof (needs GH_TOKEN, self-cleaning)"
+	@echo "  e2e           Live GitHub proof (needs GH_TOKEN; default uncountableuk/eco_pipeline, self-cleaning)"
 	@echo "  sync          Regenerate harness view from canonical skills (as boot does)"
 	@echo "  sync-check    Canonical -> harness skill sync is up to date"
 

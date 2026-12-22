@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2026-12-22] - v0.2.1
+
+### Added
+- MIT `LICENSE` (`Copyright (c) 2026 Uncountable.uk`), public-facing
+  `README.md`, `CONTRIBUTING.md`, and `SECURITY.md` (GitHub Private
+  Vulnerability Reporting only).
+- Public package metadata in `pyproject.toml` (version `0.2.1`, SPDX
+  `license = "MIT"`, `uncountableuk/eco_pipeline` project URLs, Python 3.14
+  classifiers) plus `src/eco_pipeline/py.typed` and packaged `schema.sql`.
+- Public-readiness and repository-hygiene tests covering metadata, community
+  files, devcontainer configuration, and fatal secret/private-ID patterns.
+
+### Changed
+- Public-facing repository, docs, `ai-tools/` profile/auth, and E2E references
+  now point at `uncountableuk/eco_pipeline`; `make e2e` defaults to that
+  repository and accepts `ECO_PIPELINE_E2E_REPO` for fork runs.
+
 ## [2026-12-22] - v0.2.0
 
 ### Added

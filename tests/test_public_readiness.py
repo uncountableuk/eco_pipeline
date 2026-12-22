@@ -1,0 +1,145 @@
+"""Public-readiness and repository hygiene contract tests."""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SELF = Path(__file__).resolve()
+
+SKIP_DIRS = {
+    ".git",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+    "build",
+    "dist",
+    "*.egg-info",
+}
+
+FATAL_PATTERNS = {
+    "GitHub token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})\b"),
+    "Google OAuth token": re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}\b"),
+    "Google API key": re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    "AWS access key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    "OpenAI key": re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+    "Slack token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    "private key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+    "private Drive URL": re.compile(r"drive\.google\.com/(?:drive/)?folders/[A-Za-z0-9_-]+"),
+    "private Sheets URL": re.compile(r"docs\.google\.com/spreadsheets/d/[A-Za-z0-9_-]+"),
+}
+
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
+def _pyproject() -> dict:
+    return tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+def _iter_text_files() -> list[tuple[Path, str]]:
+    files: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
+        for filename in filenames:
+            path = Path(dirpath) / filename
+            if path.resolve() == SELF:
+                continue
+            data = path.read_bytes()
+            if b"\0" in data[:1024]:
+                continue
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            files.append((path, text))
+    return files
+
+
+def test_pyproject_public_metadata():
+    data = _pyproject()
+    project = data["project"]
+    assert project["name"] == "eco-pipeline"
+    assert project["version"] == "0.2.1"
+    assert project["license"] == "MIT"
+    assert project["requires-python"] == ">=3.14"
+    assert project["dependencies"] == []
+    assert project["readme"] == "README.md"
+    assert "LICENSE" in project["license-files"]
+    assert project["urls"] == {
+        "Homepage": "https://github.com/uncountableuk/eco_pipeline",
+        "Repository": "https://github.com/uncountableuk/eco_pipeline",
+        "Issues": "https://github.com/uncountableuk/eco_pipeline/issues",
+    }
+    package_data = data["tool"]["setuptools"]["package-data"]["eco_pipeline"]
+    assert "py.typed" in package_data
+    assert "schema.sql" in package_data
+
+
+def test_license_and_py_typed_exist():
+    license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert license_text.startswith("MIT License")
+    assert "Copyright (c) 2026 Uncountable.uk" in license_text
+    assert (REPO_ROOT / "src" / "eco_pipeline" / "py.typed").is_file()
+
+
+def test_community_files_are_public_facing():
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    contributing = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    security = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+
+    assert "pip install git+https://github.com/uncountableuk/eco_pipeline.git@v0.2.1" in readme
+    assert "doc/elt/" in readme
+    assert "stdlib" in readme.lower()
+    assert "MIT" in readme
+    assert "make e2e" in readme
+
+    for command in ("make lint", "make mypy", "make test", "make coverage-gate"):
+        assert command in contributing
+    assert "sync_skills.py --check" in contributing
+    assert "make e2e" in contributing
+    assert "Python 3.14" in contributing
+    assert "Never commit secrets" in contributing or "never commit" in contributing.lower()
+
+    assert "GitHub Private Vulnerability Reporting" in security
+    assert "security/advisories/new" in security
+    assert EMAIL_RE.search(security) is None
+
+
+def test_no_legacy_repo_slug_in_current_files():
+    legacy = "connectedblue" + "/eco_pipeline"
+    offenders = [
+        str(path.relative_to(REPO_ROOT)) for path, text in _iter_text_files() if legacy in text
+    ]
+    assert offenders == []
+
+
+def test_ai_tools_point_at_public_home():
+    profile = (REPO_ROOT / "ai-tools" / "projects" / "eco-pipeline.md").read_text(encoding="utf-8")
+    agent = (REPO_ROOT / "ai-tools" / "agent-initial-context.md").read_text(encoding="utf-8")
+    design = (REPO_ROOT / "ai-tools" / "skills" / "eco-design-pipeline" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for text in (profile, agent, design):
+        assert "uncountableuk/eco_pipeline" in text
+        assert "connectedblue" not in text
+    assert "public" in profile.lower()
+    assert "anonymous clone" in " ".join(profile.lower().split())
+    assert "clone and install need no token" in " ".join(agent.lower().split())
+
+
+def test_e2e_repo_default_and_override():
+    e2e = (REPO_ROOT / "tests" / "e2e" / "test_live_release.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("ECO_PIPELINE_E2E_REPO", "uncountableuk/eco_pipeline")' in e2e
+
+
+def test_no_fatal_secret_or_private_id_patterns():
+    findings: list[str] = []
+    for path, text in _iter_text_files():
+        for label, pattern in FATAL_PATTERNS.items():
+            if pattern.search(text):
+                findings.append(f"{path.relative_to(REPO_ROOT)}: {label}")
+    assert findings == [], "fatal secret/private-ID patterns found:\n" + "\n".join(findings)

@@ -1,8 +1,8 @@
 # ELT spec set — index (engine)
 
-Part of `connectedblue/eco_pipeline`, `doc/elt/`, branch `issue-7`. Cold-reader rule: these
+Part of `uncountableuk/eco_pipeline`, `doc/elt/`, branch `issue-7`. Cold-reader rule: these
 docs are implementable with no knowledge of any issue thread. (Decision history lives on
-`connectedblue/eco_pipeline#7` and `gloriousgrasslands/glorious-grasslands#27`; it explains
+`uncountableuk/eco_pipeline#7` and `gloriousgrasslands/glorious-grasslands#27`; it explains
 *why*, never required to build.)
 
 ## The object model (read this first — every doc below uses these names)
