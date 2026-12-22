@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [2026-12-22] - v0.2.0
+
 ### Added
 - Slice 2: `FieldSpec` `json` type (canonical validation) + logical `fk`
   with topological build order and explicit `on_orphan`
