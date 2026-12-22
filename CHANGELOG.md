@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   classifiers) plus `src/eco_pipeline/py.typed` and packaged `schema.sql`.
 - Public-readiness and repository-hygiene tests covering metadata, community
   files, devcontainer configuration, and fatal secret/private-ID patterns.
+- Standalone `.devcontainer/` (Python 3.14 dev image, GitHub CLI feature,
+  `rclone`, editable install and pre-commit hooks) with no GG secrets, volumes,
+  or dependencies.
 
 ### Changed
 - Public-facing repository, docs, `ai-tools/` profile/auth, and E2E references

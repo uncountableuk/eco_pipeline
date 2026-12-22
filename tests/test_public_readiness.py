@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tomllib
@@ -134,6 +135,31 @@ def test_ai_tools_point_at_public_home():
 def test_e2e_repo_default_and_override():
     e2e = (REPO_ROOT / "tests" / "e2e" / "test_live_release.py").read_text(encoding="utf-8")
     assert 'os.environ.get("ECO_PIPELINE_E2E_REPO", "uncountableuk/eco_pipeline")' in e2e
+
+
+def test_devcontainer_is_standalone():
+    dev = REPO_ROOT / ".devcontainer"
+    config = json.loads((dev / "devcontainer.json").read_text(encoding="utf-8"))
+    assert config["build"]["dockerfile"] == "Dockerfile"
+    assert "ghcr.io/devcontainers/features/github-cli:1" in config["features"]
+    assert config["postCreateCommand"] == "bash .devcontainer/post-create.sh"
+    assert config["remoteUser"] == "vscode"
+    assert not {"dockerComposeFile", "mounts", "containerEnv", "remoteEnv"} & set(config)
+
+    config_text = json.dumps(config).lower()
+    for forbidden in ("eco_pipeline_token", "gg_", "glorious", "glorious-app-data"):
+        assert forbidden not in config_text
+
+    dockerfile = (dev / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM uncountableuk/mcr-python:3.14-trixie-dev" in dockerfile
+    assert "rclone" in dockerfile.lower()
+
+    post_create = (dev / "post-create.sh").read_text(encoding="utf-8")
+    assert "make install" in post_create
+    assert "pre-commit install" in post_create
+
+    lock = json.loads((dev / "devcontainer-lock.json").read_text(encoding="utf-8"))
+    assert "ghcr.io/devcontainers/features/github-cli:1" in lock["features"]
 
 
 def test_no_fatal_secret_or_private_id_patterns():
