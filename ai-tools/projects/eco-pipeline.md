@@ -40,14 +40,15 @@ assumed knowledge, every decision recorded on the issue.
   Codespaces), this repo knows nothing about glorious-grasslands. From
   the GG checkout, this repo is also visible at `../eco_pipeline`, but
   that direction is GG's business — nothing here depends on it.
-- **Auth:** `connectedblue/eco_pipeline`, token `ECO_PIPELINE_TOKEN`
-  (fine-grained PAT as `connectedblue`, `Contents` + `Issues` + `Pull
-  requests` read/write, plus `Workflows` scope whenever a branch touches
-  `.github/workflows/`). Non-interactive shells (agents, scripts) use
-  explicit per-command prefixes (`GH_TOKEN="$ECO_PIPELINE_TOKEN" gh
-  ...`); never export or print tokens. A 403/404 means the wrong token,
-  never a broken remote — confirm identity with `gh api user --jq
-  .login` under the same env.
+- **Auth:** `uncountableuk/eco_pipeline` is public — anonymous clone and
+  install require no token. Maintainer pushes use `ECO_PIPELINE_TOKEN`
+  mapped to `GH_TOKEN`/`GITHUB_TOKEN` (fine-grained PAT with `Contents`
+  + `Issues` + `Pull requests` read/write, plus `Workflows` scope
+  whenever a branch touches `.github/workflows/`). Non-interactive
+  shells (agents, scripts) use explicit per-command prefixes
+  (`GH_TOKEN="$ECO_PIPELINE_TOKEN" gh ...`); never export or print
+  tokens. A 403/404 means the wrong token, never a broken remote —
+  confirm identity with `gh api user --jq .login` under the same env.
 
 ## Gates
 

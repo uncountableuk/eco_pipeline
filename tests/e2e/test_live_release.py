@@ -23,7 +23,7 @@ from eco_pipeline.sqlite_release.github_client import _GitHubReleaseClient
 
 pytestmark = pytest.mark.e2e
 
-REPO = "connectedblue/eco_pipeline"
+REPO = os.environ.get("ECO_PIPELINE_E2E_REPO", "uncountableuk/eco_pipeline")
 
 
 def _token() -> str:

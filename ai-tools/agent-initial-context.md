@@ -14,12 +14,13 @@ Workflows drive via `workflows` (router) and `workflow-create` (builder).
   generic pipeline engine (`src/eco_pipeline/`), skills, scripts, tests.
   Opened alone (`code .` in this root, local or Codespaces) it knows
   nothing about glorious-grasslands by design.
-* **Terminal context:** all engine work runs in the container. Live
-  GitHub calls use the container env only — the token arrives as
-  `GH_TOKEN`/`GITHUB_TOKEN` from `ECO_PIPELINE_TOKEN` (fine-grained PAT
-  as `connectedblue`) at runtime, never from files. Unit tests never
-  touch the network (fake in-process doubles); live proof is a separate
-  E2E suite that cleans up after itself.
+* **Terminal context:** all engine work runs in the container. The
+  repository is public at `uncountableuk/eco_pipeline`, so clone and
+  install need no token. Maintainer pushes and live GitHub calls use the
+  container env only — the token arrives as `GH_TOKEN`/`GITHUB_TOKEN`
+  from `ECO_PIPELINE_TOKEN` (fine-grained PAT) at runtime, never from
+  files. Unit tests never touch the network (fake in-process doubles);
+  live proof is a separate E2E suite that cleans up after itself.
 * **Tooling limits:** container Python is the engine runtime (stdlib
   only — no runtime dependencies; dev tools per `requirements-dev.txt`).
   Init/sync scripts are stdlib-only. Never install system packages

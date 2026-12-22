@@ -8,7 +8,7 @@ requires: workflow-contract, issue-management, testing, implementation
 
 # Eco Design Pipeline (workflow)
 
-Bootstrap for a new wildlife project on the eco engine (`connectedblue/eco_pipeline`).
+Bootstrap for a new wildlife project on the eco engine (`uncountableuk/eco_pipeline`).
 The operator is an ecologist (or an AI assisting one) with survey exports in hand —
 Epicollect5, KoboToolbox, Fulcrum, Survey123, bat-acoustic CSVs, Camtrap DP —
 not a software project. Quiz in plain language, inspect one real sample, and
