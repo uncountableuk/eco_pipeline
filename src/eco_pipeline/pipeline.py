@@ -16,10 +16,12 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from eco_pipeline import media as _media
-from eco_pipeline.folders import CloudFolder
+from eco_pipeline.config import SiteConfig
+from eco_pipeline.database import Database
+from eco_pipeline.folders import CloudFolder, LocalDir, LocalFile
 from eco_pipeline.google_auth import GoogleOAuth
 from eco_pipeline.interfaces import (
     Clock,
@@ -258,10 +260,14 @@ class Pipeline(_Pipeline):
             ) from None
         self._log = RunLog(resolved_logs, run_label, secrets=secrets_to_redact, clock=self._clock)
         self._tablesets: dict[str, TableSet] = {}
+        self._databases: dict[str, Database] = {}
         self._order: list[str] | None = None
         self._folders: list[CloudFolder] = []
         self._archives: dict[str, _media.MediaArchive] = {}
         self._google_auths: dict[str, GoogleOAuth] = {}
+        self._site_config: SiteConfig | None = None
+        self._workflows: dict[str, Any] = {}
+        self._step_fields: dict[str, Any] = {}
 
     @property
     def log(self) -> RunLog:
@@ -301,6 +307,75 @@ class Pipeline(_Pipeline):
     def dev_mode(self) -> bool:
         """Dev routing switch (local-only everywhere when True)."""
         return self._dev_mode
+
+    def register_site_config(self, site_config: SiteConfig) -> SiteConfig:
+        """Register the frozen sitewide identity/rules object."""
+        if not isinstance(site_config, SiteConfig):
+            raise ValueError("register_site_config expects a SiteConfig instance")
+        self._site_config = site_config
+        return site_config
+
+    @property
+    def site_config(self) -> SiteConfig:
+        """Registered SiteConfig, or a minimal default when none is registered."""
+        if self._site_config is not None:
+            return self._site_config
+        return SiteConfig(org_name="eco_pipeline", client_repo="local/local")
+
+    def get_client_repo_name(self) -> str:
+        """Registered client repo slug (raises when SiteConfig is unregistered)."""
+        if self._site_config is None:
+            raise RuntimeError("SiteConfig is not registered; call register_site_config first")
+        return self._site_config.client_repo
+
+    def get_eco_pipeline_repo_name(self) -> str:
+        """Engine repo slug from SiteConfig (defaults to canonical upstream)."""
+        if self._site_config is not None:
+            return self._site_config.eco_pipeline_repo
+        return "uncountableuk/eco_pipeline"
+
+    def _check_tableset_name_free(self, name: str) -> None:
+        if name in self._tablesets:
+            raise ValueError(f"tableset {name!r} already registered")
+
+    def _note_tableset(self, tableset: TableSet) -> None:
+        if tableset.name in self._tablesets:
+            raise ValueError(f"tableset {tableset.name!r} already registered")
+        self._tablesets[tableset.name] = tableset
+        self._order = None
+
+    def database(self, name: str) -> Database:
+        """Public lookup for a registered Database."""
+        try:
+            return self._databases[name]
+        except KeyError:
+            known = sorted(self._databases) or ["<none registered>"]
+            raise ValueError(f"unknown database {name!r}: registered: {known}") from None
+
+    @property
+    def databases(self) -> dict[str, Database]:
+        """Registered Databases by name (snapshot)."""
+        return dict(self._databases)
+
+    def local_file(
+        self, rel_path: str | Path, *, repo_static: Path | str | None = None
+    ) -> LocalFile:
+        """Declare a purely local file asset (or read-only repo static file)."""
+        return LocalFile(
+            rel_path,
+            data_root=self._data_root,
+            dev_mode=self._dev_mode,
+            repo_static=repo_static,
+        )
+
+    def local_dir(self, rel_path: str | Path, *, repo_static: Path | str | None = None) -> LocalDir:
+        """Declare a purely local directory asset (or read-only repo static dir)."""
+        return LocalDir(
+            rel_path,
+            data_root=self._data_root,
+            dev_mode=self._dev_mode,
+            repo_static=repo_static,
+        )
 
     def _factory_for(
         self,
@@ -369,6 +444,49 @@ class Pipeline(_Pipeline):
             owner=f"tableset db_id {db_id!r}",
         )(db_id)
 
+    def register_database(
+        self,
+        name: str,
+        *,
+        db_id: str,
+        publish_to_github: bool = False,
+        github_repo: str | None = None,
+        github_token: str | None = None,
+        code_repo_path: str | Path | None = None,
+        media_archive: MediaArchive | None = None,
+    ) -> Database:
+        """Register a physical database lifecycle; TableSets register inside it."""
+        if name in self._databases:
+            raise ValueError(f"database {name!r} already registered")
+        if publish_to_github and github_repo is None and self._site_config is not None:
+            github_repo = self.get_client_repo_name()
+        if publish_to_github and not self._dev_mode and self._factory is None:
+            _require_clean_tree(code_repo_path, f"database {name!r}")
+        handle = self._build_handle(
+            db_id,
+            publish=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+        )
+        database = Database(
+            name,
+            db_id,
+            handle,
+            clock=self._clock or SystemClock(),
+            log=self._log,
+            code_commit=_git_head(code_repo_path),
+            media_archive=media_archive,
+            publish_to_github=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            factory_injected=self._factory is not None,
+            pipeline=self,
+        )
+        self._databases[name] = database
+        return database
+
     def register_tableset(
         self,
         name: str,
@@ -380,9 +498,11 @@ class Pipeline(_Pipeline):
         code_repo_path: str | Path | None = None,
         media_archive: MediaArchive | None = None,
     ) -> TableSet:
-        """Register one database lifecycle; declarative adapter construction."""
+        """Legacy flat registration: one TableSet backed by its own Database."""
         if name in self._tablesets:
             raise ValueError(f"tableset {name!r} already registered")
+        if publish_to_github and github_repo is None and self._site_config is not None:
+            github_repo = self.get_client_repo_name()
         if publish_to_github and not self._dev_mode and self._factory is None:
             _require_clean_tree(code_repo_path, f"tableset {name!r}")
         handle = self._build_handle(
@@ -392,7 +512,7 @@ class Pipeline(_Pipeline):
             github_token=github_token,
             code_repo_path=code_repo_path,
         )
-        tableset = TableSet(
+        database = Database(
             name,
             db_id,
             handle,
@@ -400,7 +520,15 @@ class Pipeline(_Pipeline):
             log=self._log,
             code_commit=_git_head(code_repo_path),
             media_archive=media_archive,
+            publish_to_github=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            factory_injected=self._factory is not None,
+            pipeline=self,
         )
+        self._databases[name] = database
+        tableset = cast(TableSet, database._register_legacy_tableset(name))
         self._tablesets[name] = tableset
         self._order = None
         return tableset
@@ -426,6 +554,8 @@ class Pipeline(_Pipeline):
             raise ValueError(
                 f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
             )
+        if publish_to_github and github_repo is None and self._site_config is not None:
+            github_repo = self.get_client_repo_name()
         if (
             publish_to_github
             and not self._dev_mode
@@ -458,6 +588,10 @@ class Pipeline(_Pipeline):
             max_archive_bytes=max_archive_bytes,
             release_adapter_factory=release_adapter_factory,
         )
+        archive.code_repo_path = code_repo_path
+        archive.github_repo = github_repo
+        archive.github_token = github_token
+        archive.factory_injected = release_adapter_factory is not None or self._factory is not None
         self._archives[archive_id] = archive
         return archive
 

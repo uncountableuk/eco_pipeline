@@ -84,6 +84,30 @@ class GoogleSheetsWorkbook:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
 
+    @property
+    def asset_id(self) -> str:
+        return f"api:gsheets/{self.spreadsheet_id}"
+
+    @property
+    def kind(self) -> str:
+        return "api"
+
+    @property
+    def label(self) -> str:
+        return f"Google Sheets workbook: {self.spreadsheet_id}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        return "\n".join(
+            [
+                f"### {self.label}",
+                "",
+                f"- **Asset ID:** `{self.asset_id}`",
+                f"- **Kind:** `{self.kind}`",
+                f"- **Spreadsheet:** `{self.spreadsheet_id}`",
+                f"- **Tabs:** {', '.join(f'`{tab}`' for tab in self.tabs)}",
+            ]
+        )
+
     def bind_log(self, log: Any) -> GoogleSheetsWorkbook:
         """Attach the run log after construction."""
         self._log = log

@@ -726,6 +726,10 @@ class SQLiteReleaseAdapter:
         self._publish_rolling(client, remote, gz_tmp, metadata)
         self._maybe_snapshot(client, gz_tmp, metadata)
 
+    def publish(self) -> ReleaseMetadata:
+        """Explicit publish seam used by workflow Phase 5."""
+        return self.save()
+
     # -- path layers (tool-agnostic) --------------------------------------
 
     @contextmanager
@@ -743,7 +747,7 @@ class SQLiteReleaseAdapter:
         yield self.db_path
 
     @contextmanager
-    def write_path(self) -> Iterator[Path]:
+    def write_path(self, *, defer_publish: bool = False) -> Iterator[Path]:
         """Yield the database path for writing (publishes when bytes changed).
 
         The caller MUST close every database handle opened on the yielded
@@ -753,13 +757,23 @@ class SQLiteReleaseAdapter:
         saves when the post-write bytes differ from the pre-write bytes.
         Publishing defers while an ok=0 managed-unreceipted marker row is
         present. Exceptions propagate with no publish. Dev mode yields the
-        sandbox and never publishes.
+        sandbox and never publishes. ``defer_publish=True`` suppresses the
+        automatic save (workflow callers publish once in Phase 5).
         """
         if self.dev_mode:
             self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)
             yield self.sandbox_path
             if self.sandbox_path.exists():
                 self.files.wal_checkpoint(self.sandbox_path)
+            return
+        if defer_publish:
+            if not self.git.is_clean():
+                raise DirtyGitRepoError(
+                    f"refusing to open write path from {self.code_repo_path}: dirty tree"
+                )
+            self.sync()
+            yield self.db_path
+            self.files.wal_checkpoint(self.db_path)
             return
         if not self.git.is_clean():
             raise DirtyGitRepoError(

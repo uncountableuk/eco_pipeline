@@ -9,7 +9,10 @@ zero network) works against ``media_index``.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import os
+import shutil
 import sqlite3
 import tempfile
 from collections.abc import Sequence
@@ -64,6 +67,35 @@ class MediaArchive(_MediaArchive):
         self.default_placeholder = default_placeholder
         self.max_archive_bytes = max_archive_bytes
         self._factory = release_adapter_factory
+        self.code_repo_path: str | Path | None = None
+        self.github_repo: str | None = None
+        self.github_token: str | None = None
+        self.factory_injected = False
+
+    @property
+    def asset_id(self) -> str:
+        return f"media:{self.archive_id}"
+
+    @property
+    def kind(self) -> str:
+        return "media"
+
+    @property
+    def label(self) -> str:
+        return f"Media archive: {self.archive_id}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        return "\n".join(
+            [
+                f"### {self.label}",
+                "",
+                f"- **Asset ID:** `{self.asset_id}`",
+                f"- **Kind:** `{self.kind}`",
+                f"- **Publish to GitHub:** `{self.publish_to_github}`",
+                f"- **Repo:** `{self.github_repo or 'default'}`",
+                f"- **Max archive bytes:** `{self.max_archive_bytes}`",
+            ]
+        )
 
     def shard_db_id(self, seq: int) -> str:
         """Release db_id for a numbered shard (adapter-safe dashes)."""
@@ -481,12 +513,52 @@ class MediaService(_MediaService):
             finally:
                 conn.close()
 
-    def retry(self, names: Sequence[str] | None = None) -> BatchReport:
+    def blob_hash(self, ref: int | str) -> str | None:
+        """Index-only blob hash lookup (no media-shard I/O)."""
+        with self._tableset._handle.read_path() as db_path:
+            if not Path(db_path).exists():
+                return None
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                if isinstance(ref, int) and not isinstance(ref, bool):
+                    row = conn.execute(
+                        "SELECT blob_hash FROM media_index WHERE media_id = ?", (ref,)
+                    ).fetchone()
+                elif isinstance(ref, str):
+                    row = conn.execute(
+                        "SELECT blob_hash FROM media_index WHERE name = ?", (ref,)
+                    ).fetchone()
+                else:
+                    return None
+            except sqlite3.OperationalError:
+                return None
+            finally:
+                conn.close()
+        if row is None or row[0] is None:
+            return None
+        return str(row[0])
+
+    def retry(
+        self,
+        names: Sequence[str] | None = None,
+        *,
+        max_age_days: int | None = None,
+    ) -> BatchReport:
         """Client-paced re-request of missing/placeholder rows."""
-        return self.backfill(names=names, only_statuses=("missing", "placeholder"))
+        return self.backfill(
+            names=names,
+            only_statuses=("missing", "placeholder"),
+            max_age_days=max_age_days,
+        )
 
     def backfill(
-        self, names: Sequence[str] | None = None, only_statuses: tuple[str, ...] = ("pending",)
+        self,
+        names: Sequence[str] | None = None,
+        only_statuses: tuple[str, ...] = ("pending",),
+        *,
+        max_age_days: int | None = None,
+        export_new_dir: str | Path | None = None,
+        _write_path: Any = None,
     ) -> BatchReport:
         """Fetch pending blobs into size-rolling shards; never fails the run.
 
@@ -508,7 +580,10 @@ class MediaService(_MediaService):
         log = self._tableset._log
         clock_now = self._tableset._clock.utcnow().isoformat()
         code_commit = self._tableset._code_commit
-        with self._tableset._handle.write_path() as db_path:
+        write_ctx = (
+            _write_path() if _write_path is not None else self._tableset._handle.write_path()
+        )
+        with write_ctx as db_path:
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
@@ -566,6 +641,8 @@ class MediaService(_MediaService):
                             log,
                             captured_by_name.get(name),
                             shards,
+                            max_age_days=max_age_days,
+                            export_new_dir=export_new_dir,
                         )
                         if outcome == "attached":
                             attached += 1
@@ -624,6 +701,9 @@ class MediaService(_MediaService):
         log: Any,
         captured_at: str | None,
         shards: _ShardSet,
+        *,
+        max_age_days: int | None = None,
+        export_new_dir: str | Path | None = None,
     ) -> str:
         """Resolve one name; returns attached/downloaded/placeholder/missing/retried."""
         hit = shards.probe(name)
@@ -643,7 +723,9 @@ class MediaService(_MediaService):
         with tempfile.TemporaryDirectory(prefix="eco-media-") as scratch:
             dest = Path(scratch) / name
             try:
-                fetched = adapter.download(name, dest, captured_at=captured_at)
+                fetched = _call_download(
+                    adapter, name, dest, captured_at=captured_at, max_age_days=max_age_days
+                )
             except Exception as exc:
                 conn.execute(
                     "UPDATE media_index SET last_attempt_at = ? WHERE name = ?",
@@ -679,6 +761,13 @@ class MediaService(_MediaService):
                 )
                 return "placeholder"
             self._store_new_blob(conn, archive, name, digest, dest.read_bytes(), shards)
+            if export_new_dir is not None:
+                export_root = Path(export_new_dir)
+                target = export_root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + ".tmp")
+                shutil.copyfile(dest, tmp)
+                os.replace(tmp, target)
             return "downloaded"
 
     def _store_new_blob(
@@ -702,6 +791,33 @@ class MediaService(_MediaService):
                 name,
             ),
         )
+
+
+def _call_download(
+    adapter: Any,
+    name: str,
+    dest: Path,
+    *,
+    captured_at: str | None,
+    max_age_days: int | None,
+) -> bool:
+    """Call adapter.download with max_age_days when the adapter supports it."""
+    if max_age_days is not None:
+        try:
+            signature = inspect.signature(adapter.download)
+        except TypeError, ValueError:
+            signature = None
+        if signature is not None and (
+            "max_age_days" in signature.parameters
+            or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in signature.parameters.values()
+            )
+        ):
+            return bool(
+                adapter.download(name, dest, captured_at=captured_at, max_age_days=max_age_days)
+            )
+    return bool(adapter.download(name, dest, captured_at=captured_at))
 
 
 __all__ = ["MediaArchive", "MediaService"]

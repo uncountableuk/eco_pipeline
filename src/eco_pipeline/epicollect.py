@@ -154,6 +154,29 @@ class EpicollectProject:
         self._max_media_age_days = max_media_age_days
         self._clock = clock
 
+    @property
+    def asset_id(self) -> str:
+        return f"api:epicollect/{self.credentials.project_slug}"
+
+    @property
+    def kind(self) -> str:
+        return "api"
+
+    @property
+    def label(self) -> str:
+        return f"Epicollect project: {self.credentials.project_slug}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        return "\n".join(
+            [
+                f"### {self.label}",
+                "",
+                f"- **Asset ID:** `{self.asset_id}`",
+                f"- **Kind:** `{self.kind}`",
+                f"- **Project slug:** `{self.credentials.project_slug}`",
+            ]
+        )
+
     def bind_log(self, log: RunLog) -> EpicollectProject:
         """Attach the run log after construction (client wires pipe.log here)."""
         self._log = log
@@ -261,15 +284,24 @@ class EpicollectProject:
         """Mint a ``LiveSourceAdapter`` bound to one pull spec (shares token)."""
         return EpicollectPullAdapter(self, spec)
 
-    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool:
+    def download(
+        self,
+        name: str,
+        dest: Path,
+        captured_at: str | None = None,
+        *,
+        max_age_days: int | None = None,
+    ) -> bool:
         """Fetch one photo; True=bytes written, False=404/missing, else raise.
 
-        With ``max_media_age_days`` set, captures older than the grace are
+        With ``max_media_age_days`` (construction default overridden by the
+        runtime ``max_age_days`` keyword) captures older than the grace are
         skipped without touching the network (old placeholders are never
         replaced: re-fetching them only burns quota). A missing or
         unparseable date always fetches — never skip what cannot be dated.
         """
-        if self._max_media_age_days is not None and captured_at is not None:
+        effective_limit = max_age_days if max_age_days is not None else self._max_media_age_days
+        if effective_limit is not None and captured_at is not None:
             try:
                 captured = date.fromisoformat(captured_at)
                 if self._clock is not None:
@@ -279,17 +311,17 @@ class EpicollectProject:
                 age_days = (today - captured).days
             except ValueError:
                 captured, age_days = None, None
-            if age_days is not None and age_days > self._max_media_age_days:
+            if age_days is not None and age_days > effective_limit:
                 self._emit(
                     "info",
                     "EPICOLLECT_MEDIA_SKIPPED_STALE",
                     f"epicollect photo skipped as stale ({name}: "
-                    f"{age_days}d old, limit {self._max_media_age_days}d)",
+                    f"{age_days}d old, limit {effective_limit}d)",
                     {
                         "name": name,
                         "captured_at": captured.isoformat() if captured else captured_at,
                         "age_days": age_days,
-                        "limit_days": self._max_media_age_days,
+                        "limit_days": effective_limit,
                     },
                 )
                 return False

@@ -141,6 +141,8 @@ class RcloneSyncRunner:
                 "--exclude",
                 ".DS_Store",
                 "--drive-skip-gdocs",
+                "--exclude",
+                ".keep_manifest.json",
             ]
             for pattern in excludes:
                 cmd += ["--exclude", pattern]
