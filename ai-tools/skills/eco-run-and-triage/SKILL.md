@@ -8,9 +8,10 @@ requires: workflow-contract, issue-management
 
 # Eco Run and Triage (operational workflow)
 
-The generic base for every pipeline run (consumer runners like GG
-`run-pipeline` specialise it). Running is executing; triaging is reading.
-The agent never edits data to fix a run — it reports, the operator decides.
+The generic base for every pipeline run (consumer repositories
+specialise it with their own run workflows). Running is executing;
+triaging is reading. The agent never edits data to fix a run — it
+reports, the operator decides.
 
 ## Session protocol
 

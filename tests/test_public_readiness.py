@@ -132,6 +132,22 @@ def test_ai_tools_point_at_public_home():
     assert "clone and install need no token" in " ".join(agent.lower().split())
 
 
+def test_public_docs_have_no_consumer_specific_references():
+    """Public blueprints and top-level docs must stay consumer-agnostic."""
+    forbidden = ("glorious", "eastleach", "bradwell", "macaroni", "gcg-botanical")
+    targets = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"]
+    blueprints = REPO_ROOT / "doc" / "blueprints"
+    if blueprints.is_dir():
+        targets.extend(sorted(blueprints.rglob("*.md")))
+    findings: list[str] = []
+    for path in targets:
+        text = path.read_text(encoding="utf-8").lower()
+        for token in forbidden:
+            if token in text:
+                findings.append(f"{path.relative_to(REPO_ROOT)}: {token}")
+    assert findings == [], "consumer-specific references in public docs:\n" + "\n".join(findings)
+
+
 def test_e2e_repo_default_and_override():
     e2e = (REPO_ROOT / "tests" / "e2e" / "test_live_release.py").read_text(encoding="utf-8")
     assert 'os.environ.get("ECO_PIPELINE_E2E_REPO", "uncountableuk/eco_pipeline")' in e2e

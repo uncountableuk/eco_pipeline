@@ -59,12 +59,12 @@ options reminder.
    clean; docs audit (profile's doc set vs current code). Below-bar
    results get a time-boxed top-up or a written waiver with reasons —
    never silent. Nothing merges from a red gate.
-3. **Consumer check.** Engine releases land in a consumer (today:
-   glorious-grasslands pins or checkouts of this repo). Verify the
-   consumer still imports and its gates still pass against the release
-   branch (editable-install hot-load counts for a pre-release check;
-   the pinned-consumer update itself is a consumer-side companion
-   issue). Anything found becomes a separate sub-issue under the hold
+3. **Consumer check.** Engine releases land in downstream consumer
+   repositories (they pin or check out this repo). Verify the consumer
+   still imports and its gates still pass against the release branch
+   (editable-install hot-load counts for a pre-release check; the
+   pinned-consumer update itself is a consumer-side companion issue).
+   Anything found becomes a separate sub-issue under the hold
    (`issue-management` rule 4) — the release branch is not interrupted.
 4. **Release PR (only on request, last-minute).** Per `pr-management`
    (mechanics: title, `Resolves`, operator merges) with this job's

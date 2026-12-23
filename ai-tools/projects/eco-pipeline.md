@@ -1,9 +1,8 @@
 # Project profile: eco-pipeline
 
 Single-project repo. Generic, stdlib-only Python engine for ecologist
-workflow pipelines (consumed by project repos such as
-glorious-grasslands, which wires its own forms, Drive/Sheets, and
-analysis on top).
+workflow pipelines (consumed by downstream project repositories, which
+wire their own forms, Drive/Sheets, and analysis on top).
 
 ## Operating modes (philosophy)
 
@@ -14,11 +13,10 @@ Two consumers, one direction of travel:
   merges). The AI pushes branches and cleans up after merges; merging
   itself is the operator's call. Skills exist to make the AI's execution
   rigorous and recorded, not to replace the operator's decisions.
-- **Downstream consumer (later).** Project repos (e.g.
-  glorious-grasslands) consume this engine as a library. Engine changes
-  that need consumer-side wiring get companion issues over there
-  (`issue-management` rules 6–7); the engine never inlines
-  consumer-specific logic.
+- **Downstream consumer (later).** Project repositories consume this
+  engine as a library. Engine changes that need consumer-side wiring get
+  companion issues over there (`issue-management` rules 6–7); the engine
+  never inlines consumer-specific logic.
 
 Write every skill so the downstream mode stays clean: explicit steps, no
 assumed knowledge, every decision recorded on the issue.
@@ -31,15 +29,24 @@ assumed knowledge, every decision recorded on the issue.
 - `scripts/ai-tools/` — skill sync tooling + its tests (stdlib-only).
 - `doc/` — operator docs; engine contracts live in `doc/elt/`
   (spec, not target — never implement by editing the blueprint).
+- `doc/blueprints/` — standalone, numbered, append-only architecture
+  blueprints (`NNN-YYYY-MM-slug.md`); start with `001` state of the
+  union. Binding guidance for engine issues and the public-standalone
+  rule.
 - `tests/` — unit suites (fake in-process doubles for network);
   `tests/e2e/` — live GitHub proof, excluded from `make test`.
 
 ## Operation
 
 - **Standalone repo.** Opened alone (`code .` in this root, local or
-  Codespaces), this repo knows nothing about glorious-grasslands. From
-  the GG checkout, this repo is also visible at `../eco_pipeline`, but
-  that direction is GG's business — nothing here depends on it.
+  Codespaces), this repo knows nothing about any downstream consumer
+  repository or its history. Downstream checkouts may also see this repo
+  as a sibling, but that direction is theirs — nothing here depends on
+  it. Every artifact in this repo (code, comments, tests, fixtures,
+  commits, issues, PRs, docs, blueprints) must read and make complete
+  sense to a public reader who knows nothing about any consumer
+  repository: never write consumer names, IDs, domain schemas, history,
+  or backlinks here.
 - **Auth:** `uncountableuk/eco_pipeline` is public — anonymous clone and
   install require no token. Maintainer pushes use `ECO_PIPELINE_TOKEN`
   mapped to `GH_TOKEN`/`GITHUB_TOKEN` (fine-grained PAT with `Contents`
@@ -61,8 +68,9 @@ assumed knowledge, every decision recorded on the issue.
   `AGENTS.md` + `.opencode/skills/` match canonical (regen, never
   hand-edit generated files).
 - Branches: `issue-NNN` off `main`; squash-merge back with
-  `Resolves #NNN`. **Milestone routing (single home):** no milestones
-  configured — leave Milestone unset.
+  `Resolves #NNN`. **Milestone routing (single home):** use target-version
+  engine SemVer milestones per `doc/blueprints/001` — `v0.3.0` (Wave 2),
+  `v0.4.0` (Wave 3), `v0.5.0` (Wave 4).
 
 ## Guardrails
 

@@ -11,8 +11,8 @@ requires: workflow-contract, issue-management, pr-management, changelog
 For new features or bug fixes on the **active project**. Resolves the
 project first, loads its profile (`ai-tools/projects/eco-pipeline.md`),
 and every repo-specific value below binds to that profile. Consumer-repo
-work (glorious-grasslands wiring, other projects' code, cross-cutting
-tooling) is redirected — this run owns one project's gates only.
+work (downstream wiring, other projects' code, cross-cutting tooling)
+is redirected — this run owns one project's gates only.
 
 Contract: `workflow-contract` (session protocol, issue management,
 phased commits, PR/abandon/close-issue endings). Job specifics below.
@@ -50,9 +50,19 @@ options reminder.
    Resolve the active project: this repo is single-project
    (`eco-pipeline`, per `python3 scripts/ai-tools/sync_skills.py
    --list-projects`); consumer work goes to its own repo's issue
-   (`issue-management` rules 6–7). No milestones are configured — leave
-   Milestone unset. Load `ai-tools/projects/eco-pipeline.md` — its
-   paths, commands, and guardrails bind every step below.
+   (`issue-management` rules 6–7). Route milestones per the profile:
+   target engine SemVer milestones (`v0.3.0` Wave 2, `v0.4.0` Wave 3,
+   `v0.5.0` Wave 4 per `doc/blueprints/001`). Load
+   `ai-tools/projects/eco-pipeline.md` — its paths, commands, and
+   guardrails bind every step below.
+   Blueprint check before planning: read the `doc/blueprints/` that bear
+   on the issue; a blueprint cited by the issue is binding. If the plan
+   would drift from one, halt and ask the operator (or propose a
+   blueprint activity). All public artifacts — issues, PRs, commits,
+   code, tests, docs, and blueprints — must remain standalone and make
+   complete sense to a public reader who knows nothing about any
+   consumer repository or its history; never include consumer names,
+   IDs, domain schemas, or backlinks.
    Then open the `issue-NNN` branch (sub-issue branch off the parent
    `issue-NNN` where one applies per `issue-management` rule 4, else off
    `main`) and write the implementation plan into the issue —
@@ -90,6 +100,10 @@ options reminder.
 
 ## Rules
 
+- Public standalone boundary: all engine issues, PRs, commits, code,
+  tests, docs, and blueprints must be consumer-agnostic and free of
+  consumer names, identifiers, history, or backlinks; cross-references
+  are one-way from consumer artifacts to public engine artifacts only.
 - Profile gates are non-negotiable (lint-zero, suites-OK-zero-skips,
   coverage bar, no per-test skips, plan-first, E2E decision recorded).
 - The profile has no human-only paths and no live deploy targets: E2E
