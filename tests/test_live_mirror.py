@@ -246,6 +246,49 @@ def test_public_table_empty_source_breaker_preserves_prior_state(tmp_path):
             conn.close()
 
 
+def test_public_table_allow_empty_opt_in_prunes_all_rows(tmp_path):
+    pipe, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    source = _MutableSource([{"id": "A"}, {"id": "B"}])
+    _wire_live(tableset, source, allow_empty=True)
+    tableset.load_all()
+    source.rows = []
+    tableset.load_all()
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (0,)
+            assert conn.execute("SELECT COUNT(*) FROM raw").fetchone() == (0,)
+            detail = json.loads(
+                conn.execute(
+                    "SELECT detail_json FROM batches WHERE kind = 'ingest'"
+                    " ORDER BY batch_id DESC LIMIT 1"
+                ).fetchone()[0]
+            )
+            assert detail["deleted"] == 2
+            assert detail["deleted_pks"] == ["A", "B"]
+        finally:
+            conn.close()
+
+
+def test_public_scoped_transform_honours_allow_empty(tmp_path):
+    pipe, _, _ = _pipe(tmp_path)
+    tableset = pipe.register_tableset("ts", db_id="ts-db")
+    source = _MutableSource([{"id": "A"}])
+    table = _wire_live(tableset, source, allow_empty=True)
+    tableset.load_all()
+    source.rows = []
+    table.transform_scoped("v1")
+    with tableset.open_db() as db_path:
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM raw").fetchone() == (0,)
+            # Scoped upsert never deletes unmapped standard rows.
+            assert conn.execute("SELECT id FROM items").fetchall() == [("A",)]
+        finally:
+            conn.close()
+
+
 def test_public_table_stale_transform_quarantine_cleared_on_correction(tmp_path):
     pipe, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")

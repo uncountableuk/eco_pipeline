@@ -61,6 +61,7 @@ ENGINE_CODES: dict[str, str] = {
     "LOG_PRUNED": "INFO",
     "PRUNE_REMOTE": "INFO",
     "RAW_MIRROR_PRUNED": "INFO",
+    "RECORD_CORRECTION_APPLIED": "INFO",
 }
 
 
