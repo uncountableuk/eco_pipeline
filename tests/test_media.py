@@ -1,14 +1,17 @@
-"""Media backfill/serve/retry (Slice 3): shards, re-attach, placeholders, receipts."""
+"""Media backfill/serve/retry: shards, re-attach, placeholders, receipts."""
 
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from eco_pipeline.interfaces import FieldSpec
 from eco_pipeline.pipeline import Pipeline
 from eco_pipeline.sqlite_release.exceptions import GitHubAPIError
+from eco_pipeline.steps import archive_media
+from eco_pipeline.workflow import Step, Workflow
 from tests.fakes import (
     DictSource,
     FakeReleaseAdapterFactory,
@@ -522,3 +525,185 @@ def test_gated_adapter_skips_stale_without_network(tmp_path):
     assert got["old.jpg"] == "missing"
     assert got["fresh.jpg"] == "present"
     assert got["unknown.jpg"] == "missing"
+
+
+def test_media_blob_hash_export_and_legacy_max_age(tmp_path):
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    clock = ManualClock()
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="media-blob-hash",
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=clock,
+    )
+    db = pipe.register_database("records", db_id="primary")
+    adapter_calls: list[tuple[str, Any]] = []
+
+    class _LegacyAdapter:
+        def download(self, name, dest, captured_at=None):
+            adapter_calls.append((name, captured_at))
+            dest.write_bytes(b"data")
+            return True
+
+    archive = pipe.register_media_archive(
+        "media",
+        source_adapter=_LegacyAdapter(),
+        max_archive_bytes=10_000,
+    )
+    assert "Media archive" in archive.describe_markdown()
+    ts = db.register_tableset("field", media_archive=archive)
+    table = ts.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("photo", "media_ref"),
+        ],
+    )
+    table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "photo": "p.jpg"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "photo": row["photo"], "__source_pk__": row["__source_pk__"]}
+            for row in rows
+        ],
+        frozen=True,
+    )
+    ts.load_all()
+    export_dir = tmp_path / "exported"
+    report = ts.media.backfill(max_age_days=5, export_new_dir=export_dir)
+    assert report.inserted == 1
+    assert adapter_calls == [("p.jpg", None)]
+    assert (export_dir / "p.jpg").read_bytes() == b"data"
+    assert ts.media.blob_hash("p.jpg") is not None
+    assert ts.media.blob_hash(1) == ts.media.blob_hash("p.jpg")
+    assert ts.media.blob_hash("missing.jpg") is None
+    assert ts.media.blob_hash(999) is None
+    assert ts.media.blob_hash(True) is None
+    # retry accepts runtime max_age_days path
+    ts.media.backfill(names=["p.jpg"], only_statuses=("missing", "placeholder"))
+    ts.media.retry()
+
+
+def test_workflow_defers_media_shard_publish_and_discards_on_failure(tmp_path):
+    events: list[tuple[str, Any]] = []
+
+    class _ShardHandle:
+        def __init__(self, path: Path, db_id: str) -> None:
+            self.path = path
+            self.db_id = db_id
+
+        @contextmanager
+        def read_path(self, sync: bool = True):
+            yield self.path
+
+        @contextmanager
+        def write_path(self, *, defer_publish: bool = False):
+            events.append(("open", self.db_id, defer_publish))
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            yield self.path
+            if not defer_publish:
+                events.append(("publish-close", self.db_id))
+
+        def publish(self):
+            events.append(("publish", self.db_id))
+
+    class _ShardFactory:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+            self.handles: dict[str, _ShardHandle] = {}
+
+        def __call__(self, db_id: str):
+            if db_id not in self.handles:
+                self.handles[db_id] = _ShardHandle(self.root / f"{db_id}.sqlite", db_id)
+            return self.handles[db_id]
+
+        def exists(self, db_id: str) -> bool:
+            return (self.root / f"{db_id}.sqlite").exists()
+
+        def remote_exists(self, db_id: str) -> bool:
+            return False
+
+    class _MediaAdapter:
+        def __init__(self) -> None:
+            self.names: list[str] = []
+
+        def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool:
+            self.names.append(name)
+            dest.write_bytes(b"blob-" + name.encode())
+            return True
+
+    def build(run_name: str):
+        root = tmp_path / run_name
+        factory = FakeReleaseAdapterFactory(root / "releases")
+        pipe = Pipeline(
+            root / "data",
+            run_label=run_name,
+            release_adapter_factory=factory,
+            sync_runner=FakeSyncRunner(),
+            clock=ManualClock(),
+        )
+        archive = pipe.register_media_archive(
+            "media",
+            source_adapter=_MediaAdapter(),
+            max_archive_bytes=10_000,
+            release_adapter_factory=_ShardFactory(root / "shards"),
+        )
+        db = pipe.register_database("records", db_id=f"{run_name}-db")
+        ts = db.register_tableset("field", media_archive=archive)
+        table = ts.register_table(
+            "items",
+            schema=[
+                FieldSpec("id", "str", nullable=False, pk=True),
+                FieldSpec("photo", "media_ref"),
+            ],
+        )
+        table.register_data_source(
+            version="v1",
+            source=DictSource([{"id": "A", "photo": "p.jpg"}]),
+            pk_rule=lambda row: row["id"],
+            map_fn=lambda rows: [
+                {
+                    "id": row["id"],
+                    "photo": row["photo"],
+                    "__source_pk__": row["__source_pk__"],
+                }
+                for row in rows
+            ],
+            frozen=True,
+        )
+        ts.load_all()
+        return pipe, db, archive
+
+    # Success: shard context defer true, published once at guarded publish.
+    pipe, db, archive = build("ok")
+    events.clear()
+    pipe.register_workflow(
+        Workflow("media_ok", [archive_media("archive", database=db, media_archive=archive)])
+    )
+    pipe.run_workflow("media_ok")
+    assert ("open", "media-0001", True) in events
+    assert ("publish", "media-0001") in events
+    assert not any(event[0] == "publish-close" for event in events)
+
+    # Failure after the media step: shard never published.
+    pipe2, db2, archive2 = build("fail")
+    events.clear()
+
+    def fail() -> None:
+        raise RuntimeError("after-media")
+
+    pipe2.register_workflow(
+        Workflow(
+            "media_fail",
+            [
+                archive_media("archive", database=db2, media_archive=archive2),
+                Step("fail", {}, {}, fail),
+            ],
+        )
+    )
+    with pytest.raises(RuntimeError, match="after-media"):
+        pipe2.run_workflow("media_fail")
+    assert ("open", "media-0001", True) in events
+    assert not any(event[0] == "publish" for event in events)

@@ -1,4 +1,4 @@
-"""TableSet / Table / DataSource lifecycle (Phase 3).
+"""TableSet / Table / DataSource lifecycle.
 
 One database, one lifecycle: a ``TableSet`` owns its tables, runs
 fetch → load → transform in one atomic transaction plus one publish,
@@ -26,17 +26,12 @@ from eco_pipeline.corrections import CorrectionSet
 from eco_pipeline.interfaces import (
     BatchReport,
     Clock,
-    DataSource as _DataSource,
     FieldSpec,
     FileSource,
-    MediaArchive,
-    MediaService as _MediaService,
     MergePolicy,
     OnError,
     OnOrphan,
     ReleaseAdapter,
-    Table as _Table,
-    TableSet as _TableSet,
 )
 from eco_pipeline.rawstore import RawLoad, RawStore, ensure_schema
 from eco_pipeline.runlog import RunLog
@@ -108,8 +103,53 @@ class _BoundSource:
     allow_empty: bool = False
 
 
-class TableSet(_TableSet):
-    """One database, one lifecycle (concrete)."""
+class _StagedRecordsSource:
+    """Network-free record stream for already-staged archive/JSON files."""
+
+    def __init__(self, source: FileSource) -> None:
+        self.source = source
+
+    def load_records(self) -> Any:
+        from eco_pipeline.interfaces import ZippedCSV
+
+        source = self.source
+        if isinstance(source, ZippedCSV) and source.zip_dir is not None:
+            if not source.csv_file:
+                raise ValueError("ZippedCSV needs csv_file (inner member)")
+            dated_dir = source._base_dir() / source.zip_dir
+            zips = (
+                sorted(
+                    [p for p in dated_dir.iterdir() if p.is_file() and p.suffix == ".zip"],
+                    key=lambda p: p.name,
+                )
+                if dated_dir.is_dir()
+                else []
+            )
+            if not zips:
+                raise FileNotFoundError(f"no staged zip in {dated_dir}")
+            zip_path = zips[-1]
+            try:
+                archive = zipfile.ZipFile(zip_path)
+            except FileNotFoundError:
+                raise ValueError(f"zip not found: {zip_path}") from None
+            try:
+                member = archive.open(source.csv_file)
+            except KeyError:
+                archive.close()
+                raise ValueError(f"{zip_path}: member {source.csv_file!r} not in zip") from None
+            with (
+                archive,
+                member,
+                io.TextIOWrapper(member, encoding="utf-8-sig", newline="") as text,
+            ):
+                for row in csv.DictReader(text):
+                    yield {key: ("" if value is None else value) for key, value in row.items()}
+            return
+        yield from source.load_records()
+
+
+class TableSet:
+    """One logical namespace inside a physical Database."""
 
     def __init__(
         self,
@@ -120,7 +160,8 @@ class TableSet(_TableSet):
         clock: Clock,
         log: RunLog,
         code_commit: str | None = None,
-        media_archive: MediaArchive | None = None,
+        media_archive: Any | None = None,
+        database: Any = None,
     ) -> None:
         self._name = name
         self._db_id = db_id
@@ -129,15 +170,76 @@ class TableSet(_TableSet):
         self._log = log
         self._code_commit = code_commit
         self._media_archive = media_archive
+        self._database = database
         self._tables: dict[str, Table] = {}
         self._views: dict[str, str] = {}
         self._unreceipted_write = False
-        self._media_service: _MediaService | None = None
+        self._media_service: Any = None
 
     @property
     def name(self) -> str:
         """Tableset name (registration handle)."""
         return self._name
+
+    @property
+    def database(self) -> Any:
+        """Owning Database (or None for directly constructed test objects)."""
+        return self._database
+
+    @property
+    def db_id(self) -> str:
+        """Physical database identifier."""
+        return self._db_id
+
+    @property
+    def handle(self) -> ReleaseAdapter:
+        """Underlying release/local adapter handle."""
+        return self._handle
+
+    @property
+    def tables(self) -> dict[str, Table]:
+        """Registered tables by name (snapshot)."""
+        return dict(self._tables)
+
+    @property
+    def views(self) -> dict[str, str]:
+        """Registered views by name (snapshot)."""
+        return dict(self._views)
+
+    @property
+    def asset_id(self) -> str:
+        db_name = getattr(self._database, "name", None) or self._name
+        return f"db:{db_name}/tableset:{self._name}"
+
+    @property
+    def kind(self) -> str:
+        return "tableset"
+
+    @property
+    def label(self) -> str:
+        return f"TableSet: {self._name}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        lines = [
+            f"### {self.label}",
+            "",
+            f"- **Asset ID:** `{self.asset_id}`",
+            f"- **Kind:** `{self.kind}`",
+            f"- **Database:** `{getattr(self._database, 'name', self._db_id)}`",
+            f"- **Publish to GitHub:** `{getattr(self._database, 'publish_to_github', False)}`",
+            "",
+            "#### Tables",
+            "",
+        ]
+        if not self._tables:
+            lines.append("_No tables registered._")
+        for table in self._tables.values():
+            lines.append(table.describe_markdown(dev_mode=dev_mode))
+        if self._views:
+            lines.extend(["", "#### Views", ""])
+            for view_name, sql in self._views.items():
+                lines.append(f"- `{view_name}`: `{sql}`")
+        return "\n".join(lines)
 
     def register_table(
         self,
@@ -149,7 +251,7 @@ class TableSet(_TableSet):
     ) -> Table:
         """Register a standard table; duplicates and unsupported types fail.
 
-        ``evolve=True`` opts into additive-only schema migration (Slice 2):
+        ``evolve=True`` opts into additive-only schema migration:
         a drifted spec swaps the table via ``<table>__new`` with a
         ``migration`` receipt instead of failing loudly.
         ``media_date_field`` names the row field whose value becomes the
@@ -176,6 +278,171 @@ class TableSet(_TableSet):
             raise ValueError(f"tableset {self._name!r} view {name!r} needs SQL text")
         self._views[name] = sql
 
+    def _select_tables(self, tables: Sequence[str | Table] | None) -> list[Table]:
+        if tables is None:
+            return list(self._tables.values())
+        selected: list[Table] = []
+        for item in tables:
+            if isinstance(item, str):
+                try:
+                    selected.append(self._tables[item])
+                except KeyError:
+                    raise ValueError(f"unknown table {item!r} in tableset {self._name!r}") from None
+            elif isinstance(item, Table) and item in self._tables.values():
+                selected.append(item)
+            else:
+                raise ValueError(f"unknown table {item!r} in tableset {self._name!r}")
+        return selected
+
+    @staticmethod
+    def _latest_unreconciled_ingest(conn: sqlite3.Connection, table_id: str) -> int | None:
+        ingest = conn.execute(
+            "SELECT MAX(bt.batch_id) FROM batch_tables bt JOIN batches b"
+            " ON b.batch_id = bt.batch_id WHERE bt.table_id = ? AND b.kind = 'ingest'"
+            " AND b.ok = 1",
+            (table_id,),
+        ).fetchone()
+        transform = conn.execute(
+            "SELECT MAX(bt.batch_id) FROM batch_tables bt JOIN batches b"
+            " ON b.batch_id = bt.batch_id WHERE bt.table_id = ? AND b.kind = 'transform'"
+            " AND b.ok = 1",
+            (table_id,),
+        ).fetchone()
+        ingest_id = int(ingest[0]) if ingest and ingest[0] is not None else None
+        transform_id = int(transform[0]) if transform and transform[0] is not None else None
+        if ingest_id is None:
+            return None
+        if transform_id is not None and transform_id >= ingest_id:
+            return None
+        return ingest_id
+
+    def _stage_raw_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        tables: Sequence[str | Table] | None = None,
+        *,
+        frozen_only: bool | None = None,
+    ) -> BatchReport:
+        ensure_schema(conn)
+        selected = self._select_tables(tables)
+        rawloads: list[RawLoad] = []
+        table_order: dict[str, list[tuple[str, str]]] = {}
+        for table in selected:
+            table_order[table.name] = [(src.version, src.branch) for src in table.ordered_sources()]
+            for bound in table.ordered_sources():
+                if frozen_only is not None and bound.frozen is not frozen_only:
+                    continue
+                bound.source.bind_log(self._log)
+                if self._clock is not None:
+                    bound.source.bind_clock(self._clock)
+                rawloads.append(
+                    RawLoad(
+                        table=table.name,
+                        version=bound.version,
+                        source=_StagedRecordsSource(bound.source),  # type: ignore[arg-type]
+                        pk_rule=bound.pk_rule,
+                        member=bound.member,
+                        merge_policy=bound.merge_policy,
+                        on_error=bound.on_error,
+                        on_orphan=bound.on_orphan,
+                        branch=bound.branch,
+                        hash_exclude=bound.hash_exclude,
+                        frozen=bound.frozen,
+                        allow_empty=bound.allow_empty,
+                    )
+                )
+        if not rawloads:
+            return BatchReport(batch_id=None, kind="ingest", tables_affected=[])
+        store = RawStore(conn, clock=self._clock, log=self._log)
+        return store.load(rawloads, _commit=False, table_order=table_order)
+
+    def stage_raw(
+        self,
+        tables: Sequence[str | Table] | None = None,
+        *,
+        frozen_only: bool | None = None,
+    ) -> BatchReport:
+        """Stage raw rows from files already on disk (never fetches network)."""
+        with self._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                report = self._stage_raw_on_conn(conn, tables, frozen_only=frozen_only)
+                conn.commit()
+                return report
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _transform_staged_on_conn(
+        self, conn: sqlite3.Connection, tables: Sequence[str | Table] | None = None
+    ) -> BatchReport | None:
+        ensure_schema(conn)
+        selected = self._select_tables(tables)
+        self._check_registration(conn, selected)
+        for table in selected:
+            for bound in table.ordered_sources():
+                bound.source.bind_log(self._log)
+                if self._clock is not None:
+                    bound.source.bind_clock(self._clock)
+        last_report: BatchReport | None = None
+        for table in self._order_for_fk(selected):
+            ingest_batch = self._latest_unreconciled_ingest(conn, table.name)
+            report = orchestrator.run_table_transform(
+                conn,
+                table_id=table.name,
+                spec=table.spec,
+                media_date_field=table.media_date_field,
+                plans=[
+                    orchestrator._VersionPlan(
+                        version=src.version,
+                        map_fn=src.map_fn,
+                        on_error=src.on_error,
+                        merge_policy=src.merge_policy,
+                        on_orphan=src.on_orphan,
+                        branch=src.branch,
+                        frozen=src.frozen,
+                        corrections=src.corrections,
+                    )
+                    for src in table.ordered_sources()
+                ],
+                clock_now=self._clock.utcnow().isoformat(),
+                log=self._log,
+                ingest_batch_id=ingest_batch,
+                code_commit=self._code_commit,
+                on_schema_drift="migrate" if table._evolve else "fail",
+            )
+            last_report = report
+            for view_name, sql in self._views.items():
+                conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
+                conn.execute(f'CREATE VIEW "{view_name}" AS {sql}')
+        return last_report
+
+    def transform_staged(self, tables: Sequence[str | Table] | None = None) -> BatchReport | None:
+        """Project already-staged raw rows into standard tables (no network)."""
+        with self._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                report = self._transform_staged_on_conn(conn, tables)
+                conn.commit()
+                return report
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _recreate_views_on_conn(self, conn: sqlite3.Connection) -> None:
+        """Drop and recreate every registered SQL view on ``conn``."""
+        for view_name, sql in self._views.items():
+            conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
+            conn.execute(f'CREATE VIEW "{view_name}" AS {sql}')
+
     def open_db(self) -> AbstractContextManager[Path]:
         """Sanctioned read path: the factory handle's ``read_path``."""
         return self._handle.read_path()
@@ -196,6 +463,7 @@ class TableSet(_TableSet):
             path = self._stack.__enter__()
             self._conn = sqlite3.connect(str(path))
             self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
             ensure_schema(self._conn)
             for table in self._tableset._tables.values():
                 if not table.ordered_sources():
@@ -315,6 +583,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 ensure_schema(conn)
                 self._check_registration(conn, tables)
                 store = RawStore(conn, clock=self._clock, log=self._log)
@@ -435,6 +704,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 ensure_schema(conn)
                 self._check_registration(conn, [table])
                 store = RawStore(conn, clock=self._clock, log=self._log)
@@ -561,8 +831,8 @@ class TableSet(_TableSet):
         """Explicit publish (production handles publish via ``write_path``)."""
 
     @property
-    def media(self) -> _MediaService:
-        """Read side for this DB: ``serve`` / ``retry`` (serve lands Slice 3)."""
+    def media(self) -> Any:
+        """Read side for this DB: ``serve`` / ``retry``."""
         if self._media_service is None:
             from eco_pipeline.media import MediaService
 
@@ -604,6 +874,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 ensure_schema(conn)
                 if not self._version_rows(conn, version):
                     raise ValueError(
@@ -737,7 +1008,7 @@ class TableSet(_TableSet):
         ).fetchall()
 
     def unfreeze(self, version: str, *, reason: str) -> None:
-        """Audited re-open (Slice 4): every branch of the version, one reason.
+        """Audited re-open: every branch of the version, one reason.
 
         The reason is mandatory and lands in the run log — silent thaws
         don't exist. Re-freezing afterwards is a fresh ceremony.
@@ -790,7 +1061,7 @@ class TableSet(_TableSet):
                 conn.close()
 
     def delete_today_package(self, version: str) -> bool:
-        """Delete today's dated pull (Slice 4); True if anything was deleted.
+        """Delete today's dated pull; True if anything was deleted.
 
         Removes ``<zip_dir>/<today>.zip`` for every live ``ZippedCSV``
         bound to the version (all branches). Yesterday and earlier stay
@@ -841,7 +1112,7 @@ class TableSet(_TableSet):
         return deleted_any
 
 
-class Table(_Table):
+class Table:
     """Versioned sources, explicit order, free-form mapping (concrete)."""
 
     def __init__(
@@ -875,6 +1146,61 @@ class Table(_Table):
         """Registered field list."""
         return self._spec
 
+    @property
+    def schema(self) -> list[FieldSpec]:
+        """Alias for :attr:`spec`."""
+        return self._spec
+
+    @property
+    def tableset(self) -> TableSet:
+        """Owning logical TableSet."""
+        return self._tableset
+
+    @property
+    def database(self) -> Any:
+        """Owning physical Database (when registered through one)."""
+        return self._tableset.database
+
+    @property
+    def asset_id(self) -> str:
+        db = self._tableset.database
+        db_name = getattr(db, "name", None) or self._tableset.name
+        return f"db:{db_name}/table:{self._name}"
+
+    @property
+    def kind(self) -> str:
+        return "table"
+
+    @property
+    def label(self) -> str:
+        return f"Table: {self._name}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        db = self._tableset.database
+        path = None
+        if db is not None and hasattr(db, "active_db_path"):
+            path = db.active_db_path()
+        location = str(path) if path is not None else f"database {self._tableset.db_id!r}"
+        lines = [
+            f"#### {self._name}",
+            "",
+            f"- **Asset ID:** `{self.asset_id}`",
+            f"- **Kind:** `{self.kind}`",
+            f"- **Location:** `{location}`",
+            f"- **Publish to GitHub:** `{getattr(db, 'publish_to_github', False)}`",
+            "",
+            "| Column | Type | Nullable | PK | FK |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for field_spec in self._spec:
+            fk = f"{field_spec.fk[0]}.{field_spec.fk[1]}" if field_spec.fk else ""
+            lines.append(
+                f"| {field_spec.name} | {field_spec.type} |"
+                f" {'yes' if field_spec.nullable else 'no'} |"
+                f" {'yes' if field_spec.pk else 'no'} | {fk} |"
+            )
+        return "\n".join(lines)
+
     def register_data_source(
         self,
         *,
@@ -895,7 +1221,8 @@ class Table(_Table):
         """Bind one version: validated, no silent defaults.
 
         ``branch`` shares a ``version`` across sibling streams of one zip
-        (e.g. ``lcg``/``lm`` quadrats): identity is ``(version, branch)``.
+        (e.g. woodland/meadow sub-forms in one survey archive): identity is
+        ``(version, branch)``.
         ``corrections`` is frozen-only (audited patches/drops applied between
         raw fetch and ``map_fn``); a non-empty set on a live source fails.
         ``allow_empty=True`` opts a live source into pruning every row when
@@ -948,7 +1275,7 @@ class Table(_Table):
         self._order = None
         return DataSource(bound, self)
 
-    def data_source_load_order(self, *sources: _DataSource) -> None:
+    def data_source_load_order(self, *sources: Any) -> None:
         """Pin the load order: exactly the registered set, no silent subsets."""
         ordered: list[_BoundSource] = []
         for s in sources:
@@ -984,7 +1311,7 @@ class Table(_Table):
             return self._tableset._run_scoped(self, version, pks)
 
 
-class DataSource(_DataSource):
+class DataSource:
     """One source's binding against one table version (concrete)."""
 
     def __init__(self, bound: _BoundSource, table: Table) -> None:

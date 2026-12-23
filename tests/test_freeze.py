@@ -1,4 +1,4 @@
-"""Freeze ceremony (Slice 4): collapse, unfreeze, today-package delete, log prune."""
+"""Freeze ceremony: collapse, unfreeze, today-package delete, log prune."""
 
 import sqlite3
 import zipfile

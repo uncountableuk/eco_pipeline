@@ -1,11 +1,10 @@
-"""Transform orchestrator (Phase 3).
+"""Transform orchestrator.
 
 Executes client-declared mappings inside the tableset's transaction:
 read staged ``raw`` per version → ``map_fn`` (free-form: 1:1, filters,
 fan-outs, aggregations) → media-name resolution → schema validation →
 full-table replace. Registration arrives via ``tableset.register_table`` /
-``table.register_data_source``. Scoped runs and ``<table>__new`` migration
-arrive in Slice 2 — full-table runs only here.
+``table.register_data_source``.
 """
 
 from __future__ import annotations
@@ -50,7 +49,7 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 def check_spec_supported(table_id: str, spec: Sequence[FieldSpec]) -> None:
-    """Fail loudly on not-yet-implemented types (``json`` landed in Slice 2)."""
+    """Fail loudly on unsupported field types."""
     if not spec:
         raise ValueError(f"table {table_id!r} registered an empty schema")
     if not _IDENTIFIER_RE.match(table_id):
@@ -143,7 +142,7 @@ def _spec_signature(table_id: str, spec: Sequence[FieldSpec]) -> tuple:
 def ensure_standard_table(
     conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
 ) -> None:
-    """Create the standard table, or fail loudly on schema drift (Slice 2)."""
+    """Create the standard table, or fail loudly on schema drift."""
     live = _live_signature(conn, table_id)
     if live is None:
         conn.execute(ddl_for_table(table_id, spec))
@@ -462,7 +461,7 @@ def run_table_transform(
     Writes a ``transform`` receipt when this run reconciled a newer ingest
     (``ingest_batch_id`` covers the table) or the rows changed; pure no-ops
     skip with ``batch_id=None``. Per-source ``on_error='quarantine'`` ALSO
-    applies here (Slice-1 trap (c)): bad values quarantine with payload +
+    applies here: bad values quarantine with payload +
     error while valid rows proceed; ``'fail'`` (default) fails the run.
     ``latest_version_wins`` sources skip ``source_pk``s superseded by a
     later version; ``append_only`` stages every row (history preserved) and

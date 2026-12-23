@@ -1,4 +1,4 @@
-"""Frame parity comparator (Slice 2): dims, keyed diffs, numeric tolerance."""
+"""Frame parity comparator: dims, keyed diffs, numeric tolerance."""
 
 import pytest
 

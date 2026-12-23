@@ -1,4 +1,4 @@
-"""Epicollect transport (Slice 5): stubbed sessions only, zero live calls."""
+"""Epicollect transport: stubbed sessions only, zero live calls."""
 
 from __future__ import annotations
 
@@ -382,3 +382,21 @@ def test_skip_boundary_is_inclusive(tmp_path):
     project = _gated_project(21, session)
     assert project.download("p.jpg", tmp_path / "p.jpg", captured_at=fresh_day) is True
     assert len(session.gets) == 1
+
+
+def test_epicollect_project_and_pull_adapter_binding_surface(tmp_path):
+    from tests.fakes import ManualClock
+
+    project = EpicollectProject(_creds(), _Session())
+    clock = ManualClock()
+    assert project.bind_clock(clock) is project
+    assert project._clock is clock
+    adapter = project.pull_adapter(_spec())
+    assert adapter.kind == "api"
+    assert adapter.asset_id.startswith("api:epicollect-pull/2026-05-01/2026-05-31/")
+    assert "Epicollect pull" in adapter.label
+    assert "survey.csv" in adapter.describe_markdown()
+    log = object()
+    assert adapter.bind_log(log) is adapter
+    assert adapter.bind_clock(clock) is adapter
+    assert project._clock is clock

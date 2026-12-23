@@ -1,4 +1,4 @@
-"""Normative load rule (eco#8 Phase 0 harness).
+"""Normative raw-store load rule.
 
 Pins ``doc/elt/raw-store.md`` §Load rule against ``RawStore``: versions
 row lifecycle, bindings upsert + frozen-drift guard, streaming single-pass

@@ -4,10 +4,10 @@ Encodes ``doc/elt/interfaces.md``. Value objects, protocols and ABCs are
 the contract; the ``FileSource`` family also carries its small stdlib IO
 (CSV/JSON decoding, fetch rules) beside the class definitions, since
 clients construct these directly and the logic is inseparable from the
-shape. Entry-point orchestration (``Pipeline``, ``TableSet`` …) declares
-the full public signatures here and raises until its phase lands; runtime
-logic lives beside each entry point (``runlog.py``, ``rawstore.py``,
-``tables.py``, ``pipeline.py``, ``media.py``, ``folders.py``).
+shape. Concrete orchestration and services live in ``runlog.py``,
+``rawstore.py``, ``tables.py``, ``pipeline.py``, ``media.py``, ``folders.py``,
+``workflow.py``, ``steps.py`` and ``database.py`` and are re-exported through
+``eco_pipeline``.
 """
 
 from __future__ import annotations
@@ -23,8 +23,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
-
-from eco_pipeline.corrections import CorrectionSet
 
 FieldType = Literal["int", "float", "str", "bool", "date", "datetime", "media_ref", "json"]
 MediaStatus = Literal["pending", "present", "placeholder", "missing"]
@@ -127,7 +125,7 @@ class EmitsRunLog(ABC):  # noqa: B024 - interface class; most subclasses never e
 class FileSource(EmitsRunLog, ABC):
     """Anything a table can ingest: streams records, batches writes."""
 
-    def __init__(self, folder: CloudFolder | None, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, folder: Any | None, *args: Any, **kwargs: Any) -> None:
         super().__init__()
         self.folder = folder
 
@@ -145,7 +143,7 @@ class FileSource(EmitsRunLog, ABC):
     @abstractmethod
     def load_records(self) -> Iterable[dict[str, Any]]:
         """Yield canonical raw payload dicts (generators welcome)."""
-        raise NotImplementedError("eco#8 Phase 2+: source decoding")
+        raise NotImplementedError("source must implement load_records()")
 
 
 def _read_csv_rows(path: Path) -> Iterable[dict[str, Any]]:
@@ -212,7 +210,7 @@ class LiveFileSource(FileSource):
     @abstractmethod
     def fetch_new(self, dest_path: Path) -> Path:
         """Perform the actual fetch (transport-specific)."""
-        raise NotImplementedError("eco#8 Phase 6: fetch transport")
+        raise NotImplementedError("transport must implement fetch_new()")
 
 
 class ZippedCSV(LiveFileSource):
@@ -220,7 +218,7 @@ class ZippedCSV(LiveFileSource):
 
     def __init__(
         self,
-        folder: CloudFolder | None,
+        folder: Any | None,
         zip_file: str | Path | None,
         *,
         zip_dir: str | Path | None = None,
@@ -281,7 +279,7 @@ class ZippedCSV(LiveFileSource):
 class CSVFile(FileSource):
     """Plain CSV file inside a registered folder."""
 
-    def __init__(self, folder: CloudFolder | None, path: str | Path, **kwargs: Any) -> None:
+    def __init__(self, folder: Any | None, path: str | Path, **kwargs: Any) -> None:
         super().__init__(folder)
         self.path = path
 
@@ -293,7 +291,7 @@ class CSVFile(FileSource):
 class JSONFile(FileSource):
     """JSON/NDJSON file inside a registered folder."""
 
-    def __init__(self, folder: CloudFolder | None, path: str | Path, **kwargs: Any) -> None:
+    def __init__(self, folder: Any | None, path: str | Path, **kwargs: Any) -> None:
         super().__init__(folder)
         self.path = path
 
@@ -315,7 +313,14 @@ class MediaSourceAdapter(Protocol):
     adapters with an age gate may skip stale photos without fetching.
     """
 
-    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
+    def download(
+        self,
+        name: str,
+        dest: Path,
+        captured_at: str | None = None,
+        *,
+        max_age_days: int | None = None,
+    ) -> bool: ...
 
 
 class SyncRunner(Protocol):
@@ -379,263 +384,17 @@ class CloudProvider(EmitsRunLog, ABC):
         excludes: Sequence[str] = (),
     ) -> None:
         """One transport call (``rclone copy`` for GoogleDrive)."""
-        raise NotImplementedError("eco#8 Phase 6: provider transports")
+        raise NotImplementedError("provider must implement this transport method")
 
     @abstractmethod
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         """Explicit remote delete (freeze collapse, log pruning)."""
-        raise NotImplementedError("eco#8 Phase 6: provider transports")
+        raise NotImplementedError("provider must implement this transport method")
 
     @abstractmethod
     def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
         """List remote files under ``rel_dir`` (posix rel paths, files only)."""
-        raise NotImplementedError("eco#8 Phase 6: provider transports")
-
-
-_STUB = "eco#8 Phase 1+: entry-point implementation"
-
-
-class Pipeline:
-    """Rooted object graph: register tablesets, archives, folders; run."""
-
-    def __init__(
-        self,
-        data_root: str | Path,
-        *,
-        dev_mode: bool = False,
-        run_label: str = "pipeline",
-        secrets_to_redact: Sequence[str] = (),
-        release_adapter_factory: ReleaseAdapterFactory | None = None,
-        sync_runner: SyncRunner | None = None,
-        clock: Clock | None = None,
-        logs_dir: str | Path | None = None,
-    ) -> None:
-        raise NotImplementedError(_STUB)
-
-    @property
-    def log(self) -> RunLog:
-        raise NotImplementedError(_STUB)
-
-    def tableset(self, name: str) -> TableSet:
-        raise NotImplementedError(_STUB)
-
-    def media_archive(self, archive_id: str) -> MediaArchive:
-        raise NotImplementedError(_STUB)
-
-    @property
-    def cloud_folders(self) -> Sequence[CloudFolder]:
-        raise NotImplementedError(_STUB)
-
-    def cloud_folder(self, local_name: str) -> CloudFolder:
-        raise NotImplementedError(_STUB)
-
-    def register_tableset(
-        self,
-        name: str,
-        *,
-        db_id: str,
-        publish_to_github: bool = False,
-        github_repo: str | None = None,
-        github_token: str | None = None,
-        code_repo_path: str | Path | None = None,
-        media_archive: MediaArchive | None = None,
-    ) -> TableSet:
-        raise NotImplementedError(_STUB)
-
-    def register_media_archive(
-        self,
-        archive_id: str,
-        *,
-        publish_to_github: bool = False,
-        source_adapter: MediaSourceAdapter | None = None,
-        placeholders_dir: str | Path | None = None,
-        default_placeholder: str | None = None,
-        max_archive_bytes: int = 1_000_000_000,
-    ) -> MediaArchive:
-        raise NotImplementedError(_STUB)
-
-    def register_cloud_folder(
-        self,
-        provider: CloudProvider,
-        local_dir: str | Path,
-        remote_id: str,
-        *,
-        sync_type: SyncType = "twoway",
-        dev_remote_id: str | None = None,
-        deferred_subdirs: Sequence[str] = (),
-    ) -> CloudFolder:
-        raise NotImplementedError(_STUB)
-
-    def set_tableset_order(self, *names: str) -> None:
-        raise NotImplementedError(_STUB)
-
-    def sync_cloud_folders(self) -> None:
-        raise NotImplementedError(_STUB)
-
-    def run_all(self, tablesets: Sequence[str] | None = None) -> None:
-        raise NotImplementedError(_STUB)
-
-    def publish_outputs(self) -> None:
-        raise NotImplementedError(_STUB)
-
-    def prune_remote_logs(
-        self, *, retention_days: int | None = None, retention_runs: int | None = None
-    ) -> list[str]:
-        raise NotImplementedError(_STUB)
-
-    def prune_remote_dir(
-        self, folder: CloudFolder, rel_subdir: str, keep: Sequence[str]
-    ) -> list[str]:
-        raise NotImplementedError(_STUB)
-
-    def is_consumable(self) -> bool:
-        raise NotImplementedError(_STUB)
-
-
-class TableSet:
-    """One database, one lifecycle: tables, managed writes, publish."""
-
-    def register_table(
-        self,
-        name: str,
-        schema: list[FieldSpec],
-        *,
-        evolve: bool = False,
-        media_date_field: str | None = None,
-    ) -> Table:
-        raise NotImplementedError(_STUB)
-
-    def register_view(self, name: str, sql: str) -> None:
-        raise NotImplementedError(_STUB)
-
-    def open_db(self) -> AbstractContextManager[Path]:
-        raise NotImplementedError(_STUB)
-
-    def write_connection(self) -> AbstractContextManager:
-        raise NotImplementedError(_STUB)
-
-    def record_managed_write(
-        self,
-        table_id: str,
-        *,
-        inserted: int = 0,
-        updated: int = 0,
-        deleted: int = 0,
-        detail: dict | None = None,
-    ) -> BatchReport:
-        raise NotImplementedError(_STUB)
-
-    def publish(self) -> None:
-        raise NotImplementedError(_STUB)
-
-    def is_consumable(self) -> bool:
-        raise NotImplementedError(_STUB)
-
-    def load_all(self) -> None:
-        raise NotImplementedError(_STUB)
-
-    def freeze_collapse(self, version: str, allow_partial: bool = False) -> BatchReport:
-        raise NotImplementedError(_STUB)
-
-    def unfreeze(self, version: str, *, reason: str) -> None:
-        raise NotImplementedError(_STUB)
-
-    def delete_today_package(self, version: str) -> bool:
-        raise NotImplementedError(_STUB)
-
-    @property
-    def media(self) -> MediaService:
-        raise NotImplementedError(_STUB)
-
-
-class Table:
-    """Versioned sources, explicit order, free-form mapping."""
-
-    def register_data_source(
-        self,
-        *,
-        version: str,
-        source: FileSource,
-        pk_rule: Callable,
-        map_fn: Callable,
-        merge_policy: MergePolicy = "first_version_wins",
-        on_error: OnError = "fail",
-        on_orphan: OnOrphan = "fail",
-        branch: str = "",
-        hash_exclude: Sequence[str] = (),
-        decoder: Callable | None = None,
-        corrections: CorrectionSet | None = None,
-        allow_empty: bool = False,
-        frozen: bool,
-    ) -> DataSource:
-        raise NotImplementedError(_STUB)
-
-    def data_source_load_order(self, *sources: DataSource) -> None:
-        raise NotImplementedError(_STUB)
-
-    def load_all_data_sources(self) -> None:
-        raise NotImplementedError(_STUB)
-
-    def transform_scoped(self, version: str, pks: Sequence[str] | None = None) -> BatchReport:
-        raise NotImplementedError(_STUB)
-
-
-class DataSource:
-    """One source's binding against one table version."""
-
-    @property
-    def version(self) -> str:
-        raise NotImplementedError(_STUB)
-
-    @property
-    def branch(self) -> str:
-        raise NotImplementedError(_STUB)
-
-    def is_frozen(self) -> bool:
-        raise NotImplementedError(_STUB)
-
-    @property
-    def source(self) -> FileSource:
-        raise NotImplementedError(_STUB)
-
-
-class MediaArchive:
-    """Size-rolling blob archives rooted at one archive id."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError(_STUB)
-
-
-class MediaService:
-    """Read side against one tableset DB: serve/ref + retry."""
-
-    def serve(self, ref: int | str) -> MediaResult:
-        raise NotImplementedError(_STUB)
-
-    def retry(self, names: Sequence[str] | None = None) -> BatchReport:
-        raise NotImplementedError(_STUB)
-
-    def backfill(
-        self, names: Sequence[str] | None = None, only_statuses: tuple[str, ...] = ("pending",)
-    ) -> BatchReport:
-        raise NotImplementedError(_STUB)
-
-
-class CloudFolder:
-    """Registered folder handle: sync per sync_type."""
-
-    local_dir: Path
-    remote_id: str
-
-    def sync(self) -> None:
-        raise NotImplementedError(_STUB)
-
-
-class RunLog:
-    """Dual-sink run logging: JSONL file plus console renderer."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError(_STUB)
+        raise NotImplementedError("provider must implement this transport method")
 
 
 __all__ = [
@@ -643,9 +402,7 @@ __all__ = [
     "BatchReport",
     "CSVFile",
     "Clock",
-    "CloudFolder",
     "CloudProvider",
-    "DataSource",
     "EmitsRunLog",
     "FieldSpec",
     "FieldType",
@@ -653,24 +410,18 @@ __all__ = [
     "JSONFile",
     "LiveFileSource",
     "LiveSourceAdapter",
-    "MediaArchive",
     "MediaResult",
-    "MediaService",
     "MediaSourceAdapter",
     "MediaStatus",
     "MergePolicy",
     "OnError",
     "OnOrphan",
-    "Pipeline",
     "ReleaseAdapter",
     "ReleaseAdapterFactory",
-    "RunLog",
     "SyncDirection",
     "SyncRunner",
     "SyncType",
-    "Table",
     "TableBinding",
-    "TableSet",
     "TableSpec",
     "ZippedCSV",
 ]

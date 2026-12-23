@@ -18,8 +18,11 @@ Usage:
     python3 scripts/ai-tools/sync_skills.py [--check] [--root PATH]
                                            [--upstream PATH]
 
---check regenerates into a temp dir and diffs against the committed
-generated tree (non-zero exit on any difference).
+--check regenerates into a temp dir and diffs against the generated tree
+(non-zero exit on any difference). Because the generated tree is gitignored,
+a fresh checkout has nothing to diff: in that case --check still validates
+the canonical library (upstream resolution, requires graph, structure) and
+exits 0; whenever a generated tree exists, drift fails.
 
 --upstream PATH points at another repo's ai-tools/skills dir: generic
 skills resolve from there (single home), project-scoped skills always
@@ -396,6 +399,10 @@ def check_tree(canonical_dir, generated_dir):
 
 
 def check_merged(resolved, generated_dir, root):
+    if not generated_dir.is_dir():
+        # Fresh checkout: generated tree is gitignored, so canonical validation
+        # (already done by resolve_library) is the read-only check available.
+        return []
     tmp_base = os.environ.get("TMPDIR", "/tmp")  # noqa: S108 - TMPDIR-overridable fallback
     scratch = Path(tmp_base) / "opencode-skills-check"
     if scratch.exists():
@@ -403,8 +410,6 @@ def check_merged(resolved, generated_dir, root):
     scratch.mkdir(parents=True)
     try:
         sync_merged(resolved, scratch / "skills", root)
-        if not generated_dir.is_dir():
-            return [f"generated tree missing: {generated_dir}"]
         if dir_hash(scratch / "skills") != dir_hash(generated_dir):
             return ["generated tree differs from canonical (run sync)"]
     finally:
@@ -439,7 +444,7 @@ def check_agent_context(root):
         if not text.strip():
             return [f"agent context source empty: {source}"]
         if not dest.is_file():
-            return [f"generated bootstrap missing: {dest} (run sync)"]
+            return []  # fresh checkout: nothing generated yet to compare against
         if dest.read_text(encoding="utf-8") != CONTEXT_HEADER_TEMPLATE + text:
             return ["generated bootstrap differs from canonical (run sync)"]
     except OSError as exc:

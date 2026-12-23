@@ -1,4 +1,4 @@
-"""Slice 1 canary (eco#8 Phase 0 harness).
+"""End-to-end canary.
 
 ``doc/elt/testing.md`` §CI gates: a tiny synthetic project — two tablesets
 (input + local-only output), one media archive, one fake remote — driven

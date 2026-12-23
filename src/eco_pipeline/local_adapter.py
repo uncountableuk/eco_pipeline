@@ -1,4 +1,4 @@
-"""Local-only release handle (Phase 3).
+"""Local-only release handle.
 
 Observes the ``ReleaseAdapter`` protocol with a plain sqlite file: no
 sync, no publish, no network — ever. Production home of local-only
@@ -72,8 +72,13 @@ class LocalReleaseAdapter:
         yield self._path
 
     @contextmanager
-    def write_path(self) -> Iterator[Path]:
-        """Yield the active database path for writing (never publishes on exit)."""
+    def write_path(self, *, defer_publish: bool = False) -> Iterator[Path]:
+        """Yield the active database path for writing (never publishes on exit).
+
+        ``defer_publish`` is accepted for adapter parity; local-only handles
+        never publish remotely.
+        """
+        del defer_publish
         if self.dev_mode:
             self._seed_from_production()
             self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,6 +86,9 @@ class LocalReleaseAdapter:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         yield self._path
+
+    def publish(self) -> None:
+        """Local-only handle: publish is a no-op."""
 
     def resync(self) -> None:
         """Reset the sandbox from the local production database."""

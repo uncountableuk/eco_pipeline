@@ -1,4 +1,4 @@
-"""Pipeline registry + orchestration (Phase 3).
+"""Pipeline registry + orchestration.
 
 The client constructs ``Pipeline`` with no storage opinions beyond the
 local base: tablesets, media archives and cloud folders register here,
@@ -9,24 +9,35 @@ through the three protocol params — never monkeypatching.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from eco_pipeline import media as _media
-from eco_pipeline.folders import CloudFolder
+from eco_pipeline.cache import StepCache
+from eco_pipeline.config import (
+    ConfigRegistrationError,
+    ConfigStore,
+    MissingRequiredConfigError,
+    SiteConfig,
+    StepConfig,
+    UnknownConfigKeyError,
+    ensure_config_field_compatible,
+    resolve_config_value,
+)
+from eco_pipeline.database import Database
+from eco_pipeline.folders import CloudFolder, LocalDir, LocalFile
 from eco_pipeline.google_auth import GoogleOAuth
 from eco_pipeline.interfaces import (
     Clock,
     CloudProvider,
-    MediaArchive,
     MediaSourceAdapter,
-    Pipeline as _Pipeline,
     ReleaseAdapter,
     ReleaseAdapterFactory,
     SyncRunner,
@@ -217,7 +228,7 @@ class _LocalFactory:
         return False
 
 
-class Pipeline(_Pipeline):
+class Pipeline:
     """Rooted object graph: register tablesets, archives, folders; run."""
 
     def __init__(
@@ -258,10 +269,16 @@ class Pipeline(_Pipeline):
             ) from None
         self._log = RunLog(resolved_logs, run_label, secrets=secrets_to_redact, clock=self._clock)
         self._tablesets: dict[str, TableSet] = {}
+        self._databases: dict[str, Database] = {}
         self._order: list[str] | None = None
         self._folders: list[CloudFolder] = []
         self._archives: dict[str, _media.MediaArchive] = {}
         self._google_auths: dict[str, GoogleOAuth] = {}
+        self._site_config: SiteConfig | None = None
+        self._workflows: dict[str, Any] = {}
+        self._steps: dict[str, Any] = {}
+        self._step_fields: dict[str, Any] = {}
+        self._config_store: ConfigStore | None = None
 
     @property
     def log(self) -> RunLog:
@@ -301,6 +318,75 @@ class Pipeline(_Pipeline):
     def dev_mode(self) -> bool:
         """Dev routing switch (local-only everywhere when True)."""
         return self._dev_mode
+
+    def register_site_config(self, site_config: SiteConfig) -> SiteConfig:
+        """Register the frozen sitewide identity/rules object."""
+        if not isinstance(site_config, SiteConfig):
+            raise ValueError("register_site_config expects a SiteConfig instance")
+        self._site_config = site_config
+        return site_config
+
+    @property
+    def site_config(self) -> SiteConfig:
+        """Registered SiteConfig, or a minimal default when none is registered."""
+        if self._site_config is not None:
+            return self._site_config
+        return SiteConfig(org_name="eco_pipeline", client_repo="local/local")
+
+    def get_client_repo_name(self) -> str:
+        """Registered client repo slug (raises when SiteConfig is unregistered)."""
+        if self._site_config is None:
+            raise RuntimeError("SiteConfig is not registered; call register_site_config first")
+        return self._site_config.client_repo
+
+    def get_eco_pipeline_repo_name(self) -> str:
+        """Engine repo slug from SiteConfig (defaults to canonical upstream)."""
+        if self._site_config is not None:
+            return self._site_config.eco_pipeline_repo
+        return "uncountableuk/eco_pipeline"
+
+    def _check_tableset_name_free(self, name: str) -> None:
+        if name in self._tablesets:
+            raise ValueError(f"tableset {name!r} already registered")
+
+    def _note_tableset(self, tableset: TableSet) -> None:
+        if tableset.name in self._tablesets:
+            raise ValueError(f"tableset {tableset.name!r} already registered")
+        self._tablesets[tableset.name] = tableset
+        self._order = None
+
+    def database(self, name: str) -> Database:
+        """Public lookup for a registered Database."""
+        try:
+            return self._databases[name]
+        except KeyError:
+            known = sorted(self._databases) or ["<none registered>"]
+            raise ValueError(f"unknown database {name!r}: registered: {known}") from None
+
+    @property
+    def databases(self) -> dict[str, Database]:
+        """Registered Databases by name (snapshot)."""
+        return dict(self._databases)
+
+    def local_file(
+        self, rel_path: str | Path, *, repo_static: Path | str | None = None
+    ) -> LocalFile:
+        """Declare a purely local file asset (or read-only repo static file)."""
+        return LocalFile(
+            rel_path,
+            data_root=self._data_root,
+            dev_mode=self._dev_mode,
+            repo_static=repo_static,
+        )
+
+    def local_dir(self, rel_path: str | Path, *, repo_static: Path | str | None = None) -> LocalDir:
+        """Declare a purely local directory asset (or read-only repo static dir)."""
+        return LocalDir(
+            rel_path,
+            data_root=self._data_root,
+            dev_mode=self._dev_mode,
+            repo_static=repo_static,
+        )
 
     def _factory_for(
         self,
@@ -369,6 +455,49 @@ class Pipeline(_Pipeline):
             owner=f"tableset db_id {db_id!r}",
         )(db_id)
 
+    def register_database(
+        self,
+        name: str,
+        *,
+        db_id: str,
+        publish_to_github: bool = False,
+        github_repo: str | None = None,
+        github_token: str | None = None,
+        code_repo_path: str | Path | None = None,
+        media_archive: _media.MediaArchive | None = None,
+    ) -> Database:
+        """Register a physical database lifecycle; TableSets register inside it."""
+        if name in self._databases:
+            raise ValueError(f"database {name!r} already registered")
+        if publish_to_github and github_repo is None and self._site_config is not None:
+            github_repo = self.get_client_repo_name()
+        if publish_to_github and not self._dev_mode and self._factory is None:
+            _require_clean_tree(code_repo_path, f"database {name!r}")
+        handle = self._build_handle(
+            db_id,
+            publish=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+        )
+        database = Database(
+            name,
+            db_id,
+            handle,
+            clock=self._clock or SystemClock(),
+            log=self._log,
+            code_commit=_git_head(code_repo_path),
+            media_archive=media_archive,
+            publish_to_github=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            factory_injected=self._factory is not None,
+            pipeline=self,
+        )
+        self._databases[name] = database
+        return database
+
     def register_tableset(
         self,
         name: str,
@@ -378,11 +507,13 @@ class Pipeline(_Pipeline):
         github_repo: str | None = None,
         github_token: str | None = None,
         code_repo_path: str | Path | None = None,
-        media_archive: MediaArchive | None = None,
+        media_archive: _media.MediaArchive | None = None,
     ) -> TableSet:
-        """Register one database lifecycle; declarative adapter construction."""
+        """Legacy flat registration: one TableSet backed by its own Database."""
         if name in self._tablesets:
             raise ValueError(f"tableset {name!r} already registered")
+        if publish_to_github and github_repo is None and self._site_config is not None:
+            github_repo = self.get_client_repo_name()
         if publish_to_github and not self._dev_mode and self._factory is None:
             _require_clean_tree(code_repo_path, f"tableset {name!r}")
         handle = self._build_handle(
@@ -392,7 +523,7 @@ class Pipeline(_Pipeline):
             github_token=github_token,
             code_repo_path=code_repo_path,
         )
-        tableset = TableSet(
+        database = Database(
             name,
             db_id,
             handle,
@@ -400,7 +531,15 @@ class Pipeline(_Pipeline):
             log=self._log,
             code_commit=_git_head(code_repo_path),
             media_archive=media_archive,
+            publish_to_github=publish_to_github,
+            github_repo=github_repo,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            factory_injected=self._factory is not None,
+            pipeline=self,
         )
+        self._databases[name] = database
+        tableset = cast(TableSet, database._register_legacy_tableset(name))
         self._tablesets[name] = tableset
         self._order = None
         return tableset
@@ -419,13 +558,15 @@ class Pipeline(_Pipeline):
         code_repo_path: str | Path | None = None,
         release_adapter_factory: ReleaseAdapterFactory | None = None,
     ) -> _media.MediaArchive:
-        """Declare a size-rolling blob archive (flows land in Slice 3)."""
+        """Declare a size-rolling blob archive."""
         if archive_id in self._archives:
             raise ValueError(f"media archive {archive_id!r} already registered")
         if not _DB_ID_RE.match(archive_id):
             raise ValueError(
                 f"invalid archive_id {archive_id!r}: use lowercase letters, digits, dashes"
             )
+        if publish_to_github and github_repo is None and self._site_config is not None:
+            github_repo = self.get_client_repo_name()
         if (
             publish_to_github
             and not self._dev_mode
@@ -458,6 +599,10 @@ class Pipeline(_Pipeline):
             max_archive_bytes=max_archive_bytes,
             release_adapter_factory=release_adapter_factory,
         )
+        archive.code_repo_path = code_repo_path
+        archive.github_repo = github_repo
+        archive.github_token = github_token
+        archive.factory_injected = release_adapter_factory is not None or self._factory is not None
         self._archives[archive_id] = archive
         return archive
 
@@ -539,6 +684,260 @@ class Pipeline(_Pipeline):
         if self._order is None:
             return list(self._tablesets.values())
         return [self._tablesets[name] for name in self._order]
+
+    # -- configuration, steps and workflows -------------------------------
+
+    def _store(self) -> ConfigStore:
+        if self._config_store is None:
+            self._config_store = ConfigStore(self._data_root, dev_mode=self._dev_mode)
+        return self._config_store
+
+    def _now_iso(self) -> str:
+        clock = self._clock or SystemClock()
+        return clock.utcnow().isoformat()
+
+    def _index_step(self, step: Any) -> None:
+        for field_name, field_spec in step.config.items():
+            existing = self._step_fields.get(field_name)
+            if existing is not None:
+                ensure_config_field_compatible(existing, field_spec)
+            else:
+                self._step_fields[field_name] = field_spec
+        existing_step = self._steps.get(step.name)
+        if existing_step is not None and existing_step is not step:
+            raise ConfigRegistrationError(f"step {step.name!r} already registered")
+        self._steps[step.name] = step
+
+    def register_step(self, step: Any) -> Any:
+        """Register a standalone Step and enforce global config-key consistency."""
+        self._index_step(step)
+        return step
+
+    def register_workflow(self, workflow: Any) -> Any:
+        """Register a Workflow, flattening and validating its config schema."""
+        from eco_pipeline.workflow import Workflow
+
+        if not isinstance(workflow, Workflow):
+            raise ValueError("register_workflow expects a Workflow instance")
+        if workflow.name in self._workflows:
+            raise ConfigRegistrationError(f"workflow {workflow.name!r} already registered")
+        for step in workflow.steps:
+            self._index_step(step)
+        self._workflows[workflow.name] = workflow
+        object.__setattr__(workflow, "_pipeline", self)
+        return workflow
+
+    def workflow(self, name: str) -> Any:
+        """Public lookup for a registered Workflow (fail-loud)."""
+        try:
+            return self._workflows[name]
+        except KeyError:
+            known = sorted(self._workflows) or ["<none registered>"]
+            raise ValueError(f"unknown workflow {name!r}: registered: {known}") from None
+
+    @property
+    def workflows(self) -> dict[str, Any]:
+        """Registered Workflows keyed by name (snapshot)."""
+        return dict(self._workflows)
+
+    @property
+    def steps(self) -> dict[str, Any]:
+        """Registered Steps keyed by name (snapshot)."""
+        return dict(self._steps)
+
+    def _scope_steps(self, workflow: str | None = None) -> list[Any]:
+        if workflow is None:
+            return list(self._steps.values())
+        return list(self.workflow(workflow).steps)
+
+    def _parse_config_keys(
+        self, updates: Mapping[str, Any], scope_steps: Sequence[Any]
+    ) -> list[tuple[Any, str, Any]]:
+        by_name = {step.name: step for step in scope_steps}
+        targets: list[tuple[Any, str, Any]] = []
+        for key, raw in updates.items():
+            if not isinstance(key, str) or not key:
+                raise UnknownConfigKeyError(f"invalid config key {key!r}")
+            if "." in key:
+                step_name, field_name = key.split(".", 1)
+                step = by_name.get(step_name)
+                if step is None:
+                    raise UnknownConfigKeyError(f"unknown step {step_name!r} in config key {key!r}")
+                if field_name not in step.config:
+                    raise UnknownConfigKeyError(f"unknown config key {key!r} on step {step_name!r}")
+                targets.append((step, field_name, raw))
+                continue
+            declaring = [step for step in scope_steps if key in step.config]
+            if not declaring:
+                raise UnknownConfigKeyError(f"unknown config key {key!r}")
+            for step in declaring:
+                targets.append((step, key, raw))
+        return targets
+
+    def _resolve_step_config(
+        self,
+        step: Any,
+        store_values: Mapping[tuple[str, str], Any],
+        overrides: Mapping[tuple[str, str], Any],
+    ) -> StepConfig:
+        clock = self._clock or SystemClock()
+        values: dict[str, Any] = {}
+        for field_name, field_spec in step.config.items():
+            value = resolve_config_value(field_spec, field_spec.default, clock=clock)
+            pair = (step.name, field_name)
+            if pair in store_values:
+                value = resolve_config_value(field_spec, store_values[pair], clock=clock)
+            if pair in overrides:
+                value = resolve_config_value(field_spec, overrides[pair], clock=clock)
+            values[field_name] = value
+        return StepConfig(step.name, values, schema=step.config)
+
+    def _resolve_workflow_configs(
+        self,
+        workflow: Any,
+        overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, StepConfig]:
+        store_values = self._store().raw_values()
+        targets = self._parse_config_keys(overrides or {}, list(workflow.steps))
+        override_map = {(step.name, key): raw for step, key, raw in targets}
+        return {
+            step.name: self._resolve_step_config(step, store_values, override_map)
+            for step in workflow.steps
+        }
+
+    def _missing_required(self, workflow: Any, configs: Mapping[str, StepConfig]) -> list[str]:
+        missing: list[str] = []
+        for step in workflow.steps:
+            cfg = configs[step.name]
+            for field_name, field_spec in step.config.items():
+                value = cfg[field_name]
+                if field_spec.required and (value is None or value == "" or value == ()):
+                    missing.append(f"{step.name}.{field_name}")
+        return missing
+
+    def get_config(self, workflow: str | None = None) -> dict[str, dict[str, Any]]:
+        """Effective resolved config values per step (overrides not applied)."""
+        steps = self._scope_steps(workflow)
+        store_values = self._store().raw_values()
+        return {
+            step.name: dict(self._resolve_step_config(step, store_values, {})) for step in steps
+        }
+
+    def set_config(self, updates: Mapping[str, Any]) -> None:
+        """Validate and persist operator config overrides in ConfigStore."""
+        targets = self._parse_config_keys(updates, list(self._steps.values()))
+        clock = self._clock or SystemClock()
+        pending: dict[tuple[str, str], Any] = {}
+        for step, field_name, raw in targets:
+            field_spec = step.config[field_name]
+            if (
+                field_spec.type == "date"
+                and isinstance(raw, str)
+                and raw.strip().lower() == "today"
+            ):
+                value: Any = "today"
+            else:
+                value = resolve_config_value(field_spec, raw, clock=clock)
+            if field_spec.required and (value is None or value == "" or value == ()):
+                raise MissingRequiredConfigError(
+                    f"required config {step.name}.{field_name} cannot be empty"
+                )
+            pending[(step.name, field_name)] = value
+        if not pending:
+            return
+        self._store().set_values(pending, updated_at=self._now_iso())
+        updated = sorted(f"{step_name}.{key}" for step_name, key in pending)
+        self._log.info(
+            "CONFIG_UPDATED",
+            f"updated {len(updated)} config value(s)",
+            {"updated": updated},
+        )
+
+    def reset_config(self, *keys: str, all: bool = False) -> None:
+        """Clear persisted overrides (specific keys or every stored row)."""
+        store = self._store()
+        if all:
+            removed = store.clear()
+            self._log.info(
+                "CONFIG_UPDATED",
+                f"reset {removed} config value(s)",
+                {"reset": "all", "removed": removed},
+            )
+            return
+        if not keys:
+            raise ValueError("reset_config needs at least one key or all=True")
+        scope_steps = list(self._steps.values())
+        step_names = {step.name for step in scope_steps}
+        stored = store.raw_values()
+        victims: list[tuple[str, str]] = []
+        for key in keys:
+            if "." in key:
+                step_name, field_name = key.split(".", 1)
+                if step_name not in step_names:
+                    raise UnknownConfigKeyError(f"unknown step {step_name!r} in config key {key!r}")
+                victims.append((step_name, field_name))
+                continue
+            declaring = [step for step in scope_steps if key in step.config]
+            stale_steps = [pair for pair in stored if pair[1] == key]
+            if not declaring and not stale_steps:
+                raise UnknownConfigKeyError(f"unknown config key {key!r}")
+            for step in declaring:
+                victims.append((step.name, key))
+            victims.extend(stale_steps)
+        unique = list(dict.fromkeys(victims))
+        removed = store.delete_keys(unique)
+        self._log.info(
+            "CONFIG_UPDATED",
+            f"reset {removed} config value(s)",
+            {"reset": sorted(keys), "removed": removed},
+        )
+
+    def _step_cache(
+        self,
+        step: Any,
+        config: StepConfig,
+        *,
+        no_cache: bool,
+        ephemeral_outputs: bool,
+    ) -> StepCache:
+        site = self.site_config
+        salt = hashlib.sha256(f"{site.digest()}:{config.digest()}".encode()).hexdigest()
+        return StepCache(
+            self._data_root,
+            dev_mode=self._dev_mode,
+            step_name=step.name,
+            salt=salt,
+            no_cache=no_cache,
+            verify_output_paths=not ephemeral_outputs,
+            clock=self._clock,
+            log=self._log,
+        )
+
+    def run_workflow(
+        self,
+        name: str,
+        *,
+        overrides: Mapping[str, Any] | None = None,
+        no_cache: bool = False,
+        ephemeral_outputs: bool = False,
+        strict_quarantine: bool = False,
+        summary_out: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Execute a registered Workflow through the six-phase runner."""
+        from eco_pipeline.workflow import WorkflowRunner
+
+        workflow = self.workflow(name)
+        runner = WorkflowRunner(self, workflow)
+        return cast(
+            dict[str, Any],
+            runner.run(
+                overrides=overrides,
+                no_cache=no_cache,
+                ephemeral_outputs=ephemeral_outputs,
+                strict_quarantine=strict_quarantine,
+                summary_out=summary_out,
+            ),
+        )
 
     def sync_cloud_folders(self) -> None:
         """Pull side at run start, per folder."""
@@ -660,6 +1059,12 @@ class Pipeline(_Pipeline):
     def is_consumable(self) -> bool:
         """All tablesets consumable."""
         return all(ts.is_consumable() for ts in self._tablesets.values())
+
+    def describe(self, dev_mode: bool = False) -> str:
+        """Deterministic Markdown + Mermaid topology description."""
+        from eco_pipeline.describe import describe_pipeline
+
+        return describe_pipeline(self, dev_mode=dev_mode)
 
 
 __all__ = ["Pipeline"]

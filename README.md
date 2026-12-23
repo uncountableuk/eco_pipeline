@@ -25,6 +25,78 @@ pip install git+https://github.com/uncountableuk/eco_pipeline.git@v0.2.1
 
 ## Quickstart
 
+### Composable pipeline
+
+```python
+from pathlib import Path
+
+from eco_pipeline import (
+    ConfigField,
+    Pipeline,
+    ReadTable,
+    SiteConfig,
+    Step,
+    StepConfig,
+    Workflow,
+    WriteTable,
+)
+from eco_pipeline.interfaces import FieldSpec
+
+pipe = Pipeline("data", run_label="survey")
+pipe.register_site_config(SiteConfig(org_name="Example Trust", client_repo="example/trust-data"))
+
+db = pipe.register_database("records", db_id="records")
+field_data = db.register_tableset("field_data")
+samples = field_data.register_table(
+    "samples",
+    schema=[
+        FieldSpec("id", "str", nullable=False, pk=True),
+        FieldSpec("count", "int", nullable=False),
+    ],
+)
+report = pipe.local_file("output/summary.txt")
+
+
+def collect(items: WriteTable) -> dict[str, int]:
+    items.replace_rows([{"id": "S-001", "count": 3}])
+    return {"rows": 1}
+
+
+def summarise(items: ReadTable, report: Path, config: StepConfig) -> None:
+    rows = items.fetch_dicts()
+    label = config.require("label")
+    report.write_text(f"{label}: {len(rows)} rows\n", encoding="utf-8")
+
+
+pipe.register_workflow(
+    Workflow(
+        "survey",
+        [
+            Step("collect", {}, {"items": samples}, collect),
+            Step(
+                "summarise",
+                {"items": samples},
+                {"report": report},
+                summarise,
+                config={"label": ConfigField("label", "str", default="Survey summary")},
+            ),
+        ],
+    )
+)
+pipe.run_workflow("survey")
+```
+
+Inspect the topology or manage per-machine configuration from the CLI:
+
+```bash
+python3 -m eco_pipeline.cli --app my_project.pipeline:build --data-root data describe survey
+python3 -m eco_pipeline.cli --app my_project.pipeline:build --data-root data config show
+```
+
+### Standalone release adapter
+
+The lower-level SQLite release handle remains available directly:
+
 ```python
 import os
 
@@ -53,8 +125,8 @@ tokens or paste them into issues.
 ## Documentation
 
 - [`doc/elt/README.md`](doc/elt/README.md) — canonical ELT specification set
-  (interfaces, raw store, tables, media, logging, testing, and the consumer
-  guide).
+  (interfaces, raw store, tables, media, composition/configuration/cache,
+  logging, testing, and the consumer guide).
 - [`doc/sqlite-release-adapter.md`](doc/sqlite-release-adapter.md) — usage
   guide for SQLite systems of record on GitHub Releases.
 - [`doc/elt/consumer-guide.md`](doc/elt/consumer-guide.md) — how a project

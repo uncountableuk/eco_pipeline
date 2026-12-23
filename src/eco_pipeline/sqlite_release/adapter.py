@@ -105,6 +105,7 @@ class SQLiteReleaseAdapter:
         self._synced_etag: str | None = None
         self._hash_cache: dict[tuple[str, int, int], str] = {}
         self._gh_client: _GitHubReleaseClient | None = None
+        self._deferred_pre_sha: str | None = None
 
     @property
     def rolling_tag(self) -> str:
@@ -726,6 +727,25 @@ class SQLiteReleaseAdapter:
         self._publish_rolling(client, remote, gz_tmp, metadata)
         self._maybe_snapshot(client, gz_tmp, metadata)
 
+    def publish(self) -> ReleaseMetadata | None:
+        """Explicit publish seam used by the workflow guarded publish phase.
+
+        A deferred write session records its pre-write SHA; publishing skips
+        the upload when the checkpointed file bytes are unchanged.
+        """
+        if self._deferred_pre_sha is not None:
+            pre_sha = self._deferred_pre_sha
+            self._deferred_pre_sha = None
+            if not self.db_path.exists():
+                return None
+            self.files.wal_checkpoint(self.db_path)
+            post_sha = self._sha_cached(self.db_path)
+            sidecar = self.state.read(self.sidecar_path)
+            base_sha = sidecar.get("base_sha256_uncompressed") if sidecar else None
+            if post_sha == pre_sha and (base_sha is None or post_sha == base_sha):
+                return None
+        return self.save()
+
     # -- path layers (tool-agnostic) --------------------------------------
 
     @contextmanager
@@ -743,7 +763,7 @@ class SQLiteReleaseAdapter:
         yield self.db_path
 
     @contextmanager
-    def write_path(self) -> Iterator[Path]:
+    def write_path(self, *, defer_publish: bool = False) -> Iterator[Path]:
         """Yield the database path for writing (publishes when bytes changed).
 
         The caller MUST close every database handle opened on the yielded
@@ -753,13 +773,30 @@ class SQLiteReleaseAdapter:
         saves when the post-write bytes differ from the pre-write bytes.
         Publishing defers while an ok=0 managed-unreceipted marker row is
         present. Exceptions propagate with no publish. Dev mode yields the
-        sandbox and never publishes.
+        sandbox and never publishes. ``defer_publish=True`` suppresses the
+        automatic save (workflow callers publish once in the guarded publish phase).
         """
         if self.dev_mode:
             self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)
             yield self.sandbox_path
             if self.sandbox_path.exists():
                 self.files.wal_checkpoint(self.sandbox_path)
+            return
+        if defer_publish:
+            if not self.git.is_clean():
+                raise DirtyGitRepoError(
+                    f"refusing to open write path from {self.code_repo_path}: dirty tree"
+                )
+            self.sync()
+            self._deferred_pre_sha = (
+                self._sha_cached(self.db_path) if self.db_path.exists() else None
+            )
+            try:
+                yield self.db_path
+            except Exception:
+                self._deferred_pre_sha = None
+                raise
+            self.files.wal_checkpoint(self.db_path)
             return
         if not self.git.is_clean():
             raise DirtyGitRepoError(

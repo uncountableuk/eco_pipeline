@@ -1,25 +1,41 @@
-"""TableSet / Table / Pipeline wiring (eco#8 Phase 3 harness + implementation).
+"""TableSet / Table / Pipeline wiring.
 
 Pins the core loop through the public API: registration validation,
 missing-version guard, transform validation/attribution, emit variant,
 no-op receipt skipping, code-change updates, managed writes + validation,
-views, Slice-2 gates, dev routing, publish guard, ordering, decoder seam.
+views, schema evolution, dev routing, publish guard, ordering, decoder seam.
 """
 
 import json
 import sqlite3
+import subprocess
+import zipfile
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from eco_pipeline.interfaces import FieldSpec
-from eco_pipeline.pipeline import Pipeline
+from eco_pipeline.config import (
+    ConfigField,
+    ConfigRegistrationError,
+    SiteConfig,
+    UnknownConfigKeyError,
+)
+from eco_pipeline.database import Database
+from eco_pipeline.interfaces import FieldSpec, ZippedCSV
+from eco_pipeline.local_adapter import LocalReleaseAdapter
+from eco_pipeline.pipeline import Pipeline, _git_head, _LocalFactory
 from eco_pipeline.runlog import RunLogError
+from eco_pipeline.steps import Step
+from eco_pipeline.tables import TableSet, _newest_zip_pks
+from eco_pipeline.workflow import Workflow
 from tests.fakes import (
     DictSource,
     FakeProvider,
     FakeReleaseAdapterFactory,
     FakeSyncRunner,
     ManualClock,
+    ScriptedLiveAdapter,
 )
 
 ID_SPEC = [FieldSpec("id", "str", nullable=False, pk=True)]
@@ -113,13 +129,13 @@ def test_emit_variant_map_fn(tmp_path):
     tableset = pipe.register_tableset("ts", db_id="ts-db")
 
     def _emitting(rows, emit):
-        emit("GG_TEST_EMIT", "INFO", "saw rows", {"n": len(rows)})
+        emit("ACME_TEST_EMIT", "INFO", "saw rows", {"n": len(rows)})
         return [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows]
 
     _wired_table(tableset, map_fn=_emitting)
     tableset.load_all()
     raw = pipe.log.path.read_text(encoding="utf-8")
-    assert "GG_TEST_EMIT" in raw
+    assert "ACME_TEST_EMIT" in raw
 
 
 def test_noop_run_writes_no_batches(tmp_path):
@@ -234,7 +250,7 @@ def test_view_recreated_around_builds(tmp_path):
             conn.close()
 
 
-def test_slice2_types_now_supported(tmp_path):
+def test_json_and_logical_fk_types_supported(tmp_path):
     pipe, _, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")
     tableset.register_table("j", schema=[FieldSpec("doc", "json")])
@@ -1528,3 +1544,399 @@ def test_media_index_gains_captured_at_on_old_databases(tmp_path):
         assert conn.execute("SELECT captured_at FROM media_index").fetchall() == [(None,)]
     finally:
         conn.close()
+
+
+def _git(repo: Path, *args: str) -> None:
+    proc = subprocess.run(  # noqa: S603 - fixed list-form test subprocess
+        ["git", *args],  # noqa: S607 - test-local git binary
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def _temp_git_repo(tmp_path: Path, *, dirty: bool = False) -> Path:
+    repo = tmp_path / ("dirty-repo" if dirty else "clean-repo")
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "note.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    if dirty:
+        (repo / "note.txt").write_text("dirty\n", encoding="utf-8")
+    return repo
+
+
+def test_pipeline_registration_lifecycle_and_config_edges(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="SiteConfig instance"):
+        _pipe(tmp_path)[0].register_site_config(object())  # type: ignore[arg-type]
+    assert _git_head(None) is None
+    assert _git_head(tmp_path / "missing-repo") is None
+
+    pipe, _factory, _, _ = _pipe(tmp_path)
+    with pytest.raises(ValueError, match="unknown database"):
+        pipe.database("nope")
+    with pytest.raises(ValueError, match="already registered"):
+        pipe.register_database("records", db_id="primary")
+        pipe.register_database("records", db_id="primary")
+    with pytest.raises(ValueError, match="invalid archive_id"):
+        pipe.register_media_archive("Bad_Id")
+
+    local = _LocalFactory(tmp_path / "data", dev_mode=True)
+    (tmp_path / "data" / "db" / ".dev_sandbox").mkdir(parents=True)
+    (tmp_path / "data" / "db" / ".dev_sandbox" / "x.dev.sqlite").write_bytes(b"")
+    assert local.exists("x") is True
+
+    # dirty-tree clean guards on registration paths without injected factory
+
+    clean_repo = _temp_git_repo(tmp_path)
+    no_factory = Pipeline(tmp_path / "data2", run_label="clean", clock=ManualClock())
+    no_factory.register_site_config(SiteConfig(org_name="X", client_repo="a/b"))
+
+    def fake_build_handle(self, db_id, **kwargs):
+        return LocalReleaseAdapter(tmp_path / "data2" / "db" / f"{db_id}.sqlite", db_id=db_id)
+
+    def fake_factory_for(self, **kwargs):
+        return lambda db_id: LocalReleaseAdapter(
+            tmp_path / "data2" / "db" / f"{db_id}.sqlite", db_id=db_id
+        )
+
+    monkeypatch.setattr(Pipeline, "_build_handle", fake_build_handle)
+    monkeypatch.setattr(Pipeline, "_factory_for", fake_factory_for)
+    legacy = no_factory.register_tableset(
+        "legacy",
+        db_id="legacy-db",
+        publish_to_github=True,
+        github_token="tok",  # noqa: S106 - fake credential
+        code_repo_path=clean_repo,
+    )
+    assert legacy.name == "legacy"
+    no_factory.register_database(
+        "dirty_db",
+        db_id="dirty-db",
+        publish_to_github=True,
+        github_token="tok",  # noqa: S106 - fake credential
+        code_repo_path=clean_repo,
+    )
+    no_factory.register_media_archive(
+        "clean-media",
+        publish_to_github=True,
+        github_token="tok",  # noqa: S106 - fake credential
+        code_repo_path=clean_repo,
+    )
+    dirty_repo = _temp_git_repo(tmp_path, dirty=True)
+    with pytest.raises(Exception, match="dirty tree"):
+        no_factory.register_database(
+            "dirty_refused",
+            db_id="dirty-refused",
+            publish_to_github=True,
+            github_token="tok",  # noqa: S106 - fake credential
+            code_repo_path=dirty_repo,
+        )
+
+    # binder seam + set order + run_all paths
+    class _BindProvider(FakeProvider):
+        def bind_runner(self, runner: Any = None) -> Any:
+            self.bound = runner
+            return runner
+
+    provider = _BindProvider(FakeSyncRunner(), "unused")
+    pipe.register_cloud_folder(provider, "gdrive", "prod", dev_remote_id="dev")
+    assert provider.bound is pipe._sync_runner
+
+    db = pipe.register_database("records2", db_id="records2")
+    ts1 = db.register_tableset("first")
+    ts2 = db.register_tableset("second")
+    pipe.set_tableset_order("first", "second")
+    assert [ts.name for ts in pipe._ordered_tablesets()] == ["first", "second"]
+    with pytest.raises(ValueError, match="every registered tableset exactly once"):
+        pipe.set_tableset_order("first")
+
+    # run_all with unknown tableset still performs exit sync
+    with pytest.raises(ValueError, match="unknown tableset"):
+        pipe.run_all(tablesets=["missing"])
+    # run_all loads a simple tableset successfully
+    ts1_table = ts1.register_table("t", schema=[FieldSpec("id", "str", pk=True)])
+    ts1_table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        frozen=False,
+    )
+    pipe.run_all(tablesets=["first"])
+    assert pipe.tableset("first") is ts1 and pipe.tableset("second") is ts2
+
+    # step/workflow registration errors
+    step_a = Step("a", {}, {}, lambda: None)
+    pipe.register_step(step_a)
+    assert pipe.steps["a"] is step_a
+    with pytest.raises(ConfigRegistrationError, match="already registered"):
+        pipe.register_step(Step("a", {}, {}, lambda: None))
+    with pytest.raises(ValueError, match="Workflow instance"):
+        pipe.register_workflow(object())
+    pipe.register_workflow(Workflow("wf", [step_a]))
+    with pytest.raises(ConfigRegistrationError, match="already registered"):
+        pipe.register_workflow(Workflow("wf", [step_a]))
+    with pytest.raises(ValueError, match="unknown workflow"):
+        pipe.workflow("nope")
+
+    # config errors on pipeline API
+    with pytest.raises(UnknownConfigKeyError, match="invalid config key"):
+        pipe.set_config({"": "x"})
+    required_step = Step(
+        "req",
+        {},
+        {},
+        lambda config: None,
+        config={"needed": ConfigField("needed", "str", required=True)},
+    )
+    pipe.register_step(required_step)
+    with pytest.raises(ValueError, match="required config"):
+        pipe.set_config({"needed": ""})
+    pipe.set_config({})  # empty update no-op
+    with pytest.raises(UnknownConfigKeyError, match="unknown step"):
+        pipe.reset_config("nope.any")
+    with pytest.raises(UnknownConfigKeyError, match="unknown config key"):
+        pipe.reset_config("missing")
+    pipe._store().set_value("ghost", "old_key", 1, updated_at="t")
+    pipe.reset_config("old_key")
+    assert pipe._store().raw_values() == {}
+
+    # prune_remote_dir unsafe keep/path filters
+    folder = pipe.cloud_folder("gdrive")
+    with pytest.raises(ValueError, match="unsafe keep entry"):
+        pipe.prune_remote_dir(folder, "output/x", ["a/../b"])
+    pipe._sync_runner.remote_files = {"output/x": ["../evil", "keep.csv"]}
+    deleted = pipe.prune_remote_dir(folder, "output/x", ["keep.csv"])
+    assert deleted == []
+
+    # Database.publish falls back to save() when no publish()
+    events: list[str] = []
+
+    class _SaveAdapter:
+        def save(self):
+            events.append("save")
+
+    save_db = Database(
+        "save",
+        "save",
+        _SaveAdapter(),
+        clock=ManualClock(),
+        log=pipe.log,
+    )
+    save_db.publish()
+    assert events == ["save"]
+
+
+def test_tables_edges_stage_transform_views_and_validation(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table = ts.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("d", "date"),
+        ],
+    )
+    val = table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "d": "bad-date"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "d": row["d"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        on_error="quarantine",
+        frozen=False,
+    )
+    ts.register_view("v_items", "SELECT id FROM items")
+    with pytest.raises(ValueError, match="needs a string branch"):
+        table.register_data_source(
+            version="v2",
+            source=DictSource([]),
+            pk_rule=lambda row: row["id"],
+            map_fn=lambda rows: [],
+            branch=1,  # type: ignore[arg-type]
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="FileSource"):
+        table.register_data_source(
+            version="v2",
+            source=object(),  # type: ignore[arg-type]
+            pk_rule=lambda row: row["id"],
+            map_fn=lambda rows: [],
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="callable pk_rule"):
+        table.register_data_source(
+            version="v2", source=DictSource([]), pk_rule=1, map_fn=lambda rows: [], frozen=False
+        )
+    with pytest.raises(ValueError, match="callable map_fn"):
+        table.register_data_source(
+            version="v2",
+            source=DictSource([]),
+            pk_rule=lambda row: row["id"],
+            map_fn=1,
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="unknown on_error"):
+        table.register_data_source(
+            version="v2",
+            source=DictSource([]),
+            pk_rule=lambda row: row["id"],
+            map_fn=lambda rows: [],
+            on_error="bad",  # type: ignore[arg-type]
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="unknown on_orphan"):
+        table.register_data_source(
+            version="v2",
+            source=DictSource([]),
+            pk_rule=lambda row: row["id"],
+            map_fn=lambda rows: [],
+            on_orphan="bad",  # type: ignore[arg-type]
+            frozen=False,
+        )
+    with pytest.raises(ValueError, match="load order takes DataSources"):
+        table.data_source_load_order(object())  # type: ignore[arg-type]
+    assert val.version == "v1" and val.branch == "" and val.is_frozen() is False
+    assert val.source.load_records() is not None
+
+    # direct stage_raw / transform_staged / no-op / frozen filter
+    report = ts.stage_raw()
+    assert report.kind == "ingest"
+    assert ts.stage_raw(frozen_only=True).batch_id is None
+    from eco_pipeline.rawstore import ensure_schema
+
+    memory = sqlite3.connect(":memory:")
+    try:
+        ensure_schema(memory)
+        assert ts._latest_unreconciled_ingest(memory, "items") is None
+    finally:
+        memory.close()
+    transformed = ts.transform_staged()
+    assert transformed is not None
+    # second transform is a no-op without a new ingest
+    assert ts.transform_staged().batch_id is None
+    # table.load_all_data_sources and schema alias
+    ts2 = db.register_tableset("second")
+    table2 = ts2.register_table("other", schema=[FieldSpec("id", "str", pk=True)])
+    src2 = table2.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "B"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        frozen=False,
+    )
+    table2.load_all_data_sources()
+    table2.data_source_load_order(src2)
+
+    # managed write validation edge errors
+    managed_ts = db.register_tableset("managed")
+    managed = managed_ts.register_table(
+        "managed",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("n", "int"),
+        ],
+    )
+    managed.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "n": 1}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: rows,
+        frozen=False,
+    )
+    with managed_ts.write_connection() as conn:
+        conn.execute("DROP TABLE IF EXISTS managed")
+        conn.execute("CREATE TABLE managed (id TEXT, n INTEGER)")
+        conn.execute("INSERT INTO managed VALUES (NULL, 1)")
+    with pytest.raises(ValueError, match="NULL"):
+        managed_ts.record_managed_write("managed", inserted=1)
+    with managed_ts.write_connection() as conn:
+        conn.execute("DELETE FROM managed")
+        conn.execute("INSERT INTO managed VALUES ('A', 1)")
+        conn.execute("INSERT INTO managed VALUES ('A', 2)")
+    with pytest.raises(ValueError, match="duplicate primary key"):
+        managed_ts.record_managed_write("managed", inserted=2)
+    with pytest.raises(ValueError, match="non-negative int"):
+        managed_ts.record_managed_write("managed", inserted=-1)
+    assert managed.name == "managed"
+
+    # write_connection __exit__ outside context error
+    writer_conn = TableSet._WriteConnection(managed_ts)
+    with pytest.raises(RuntimeError, match="outside its context"):
+        writer_conn.__exit__(None, None, None)
+
+
+def test_newest_zip_pk_errors_and_staged_records_source(tmp_path):
+    missing = tmp_path / "missing.zip"
+    with pytest.raises(ValueError, match="zip not found"):
+        _newest_zip_pks(missing, "x.csv", lambda row: row["id"])
+    good = tmp_path / "good.zip"
+    with zipfile.ZipFile(good, "w") as archive:
+        archive.writestr("data.csv", "id\nA\n")
+    with pytest.raises(ValueError, match="not in zip"):
+        _newest_zip_pks(good, "other.csv", lambda row: row["id"])
+    with pytest.raises(ValueError, match="pk_rule failed"):
+        _newest_zip_pks(good, "data.csv", lambda row: (_ for _ in ()).throw(RuntimeError("bad")))
+
+    # network-free staged source reading ZippedCSV dated dirs / error branches
+    from eco_pipeline.tables import _StagedRecordsSource
+
+    folder = tmp_path / "drive"
+    dated = folder / "pulls"
+    dated.mkdir(parents=True)
+    zip_path = dated / "2026-01-01.zip"
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.writestr("data.csv", "id\nA\n")
+    live = ZippedCSV(
+        None,
+        zip_file=None,
+        zip_dir=str(tmp_path / "drive" / "pulls"),
+        zip_api_src=ScriptedLiveAdapter(),
+        csv_file="data.csv",
+        fetch_rule="one_per_day",
+    )
+    rows = list(_StagedRecordsSource(live).load_records())
+    assert rows == [{"id": "A"}]
+    no_csv = ZippedCSV(
+        None,
+        zip_file=None,
+        zip_dir=str(tmp_path / "drive" / "pulls"),
+        zip_api_src=ScriptedLiveAdapter(),
+        csv_file="",
+        fetch_rule="one_per_day",
+    )
+    with pytest.raises(ValueError, match="needs csv_file"):
+        list(_StagedRecordsSource(no_csv).load_records())
+    empty_dir = ZippedCSV(
+        None,
+        zip_file=None,
+        zip_dir=str(folder / "empty"),
+        zip_api_src=ScriptedLiveAdapter(),
+        csv_file="data.csv",
+        fetch_rule="one_per_day",
+    )
+    with pytest.raises(FileNotFoundError, match="no staged zip"):
+        list(_StagedRecordsSource(empty_dir).load_records())
+    wrong_member = ZippedCSV(
+        None,
+        zip_file=None,
+        zip_dir=str(tmp_path / "drive" / "pulls"),
+        zip_api_src=ScriptedLiveAdapter(),
+        csv_file="missing.csv",
+        fetch_rule="one_per_day",
+    )
+    with pytest.raises(ValueError, match="not in zip"):
+        list(_StagedRecordsSource(wrong_member).load_records())

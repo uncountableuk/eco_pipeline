@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -30,7 +31,11 @@ from urllib.parse import urlsplit
 from .exceptions import GitHubAPIError
 
 _API_VERSION = "2022-11-28"
-_USER_AGENT = "eco-pipeline/0.1"
+try:
+    _PACKAGE_VERSION = metadata.version("eco-pipeline")
+except metadata.PackageNotFoundError:  # pragma: no cover - source checkout without install
+    _PACKAGE_VERSION = "0.0.0"
+_USER_AGENT = f"eco-pipeline/{_PACKAGE_VERSION}"
 _API_TIMEOUT = 30
 _TRANSFER_TIMEOUT = 300
 _MAX_ATTEMPTS = 3

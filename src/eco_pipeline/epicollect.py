@@ -6,7 +6,7 @@ implements ``MediaSourceAdapter`` (``download``) off a single session + token
 cache. Consumers provide credentials plus a declarative ``EpicollectPullSpec``
 (explicit export entries + date range) — no consumer domain knowledge lives
 here: no package windows, no filenames, no form/branch discovery defaults.
-Callers that discover refs dynamically (e.g. GG's 1-main-2-branch layout) do
+Callers that discover refs dynamically (e.g. nested form/branch repeats) do
 so with ``fetch_forms()`` in their own mapping code.
 
 Session is duck-typed and injected (``get``/``post``): production passes a
@@ -154,10 +154,55 @@ class EpicollectProject:
         self._max_media_age_days = max_media_age_days
         self._clock = clock
 
+    @property
+    def asset_id(self) -> str:
+        return f"api:epicollect/{self.credentials.project_slug}"
+
+    @property
+    def kind(self) -> str:
+        return "api"
+
+    @property
+    def label(self) -> str:
+        return f"Epicollect project: {self.credentials.project_slug}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        return "\n".join(
+            [
+                f"### {self.label}",
+                "",
+                f"- **Asset ID:** `{self.asset_id}`",
+                f"- **Kind:** `{self.kind}`",
+                f"- **Project slug:** `{self.credentials.project_slug}`",
+            ]
+        )
+
     def bind_log(self, log: RunLog) -> EpicollectProject:
         """Attach the run log after construction (client wires pipe.log here)."""
         self._log = log
         return self
+
+    def bind_clock(self, clock: Clock | None) -> EpicollectProject:
+        """Attach the run clock for age-gate decisions."""
+        self._clock = clock
+        return self
+
+    def get_live_epicollect(
+        self,
+        dest_path: Path,
+        *,
+        spec: EpicollectPullSpec | None = None,
+        refresh: bool = False,
+    ) -> Path:
+        """Fetch a configured pull spec into ``dest_path`` (LiveSourceAdapter path)."""
+        del refresh
+        resolved = spec or getattr(self, "pull_spec", None)
+        if resolved is None:
+            raise RuntimeError(
+                "EpicollectProject.get_live_epicollect needs a pull spec:"
+                " pass api=project.pull_adapter(spec) or set project.pull_spec"
+            )
+        return self.pull_adapter(resolved).get_zip(dest_path)
 
     def _emit(self, level: str, code: str, message: str, data: dict[str, Any]) -> None:
         if self._log is None:
@@ -261,15 +306,24 @@ class EpicollectProject:
         """Mint a ``LiveSourceAdapter`` bound to one pull spec (shares token)."""
         return EpicollectPullAdapter(self, spec)
 
-    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool:
+    def download(
+        self,
+        name: str,
+        dest: Path,
+        captured_at: str | None = None,
+        *,
+        max_age_days: int | None = None,
+    ) -> bool:
         """Fetch one photo; True=bytes written, False=404/missing, else raise.
 
-        With ``max_media_age_days`` set, captures older than the grace are
+        With ``max_media_age_days`` (construction default overridden by the
+        runtime ``max_age_days`` keyword) captures older than the grace are
         skipped without touching the network (old placeholders are never
         replaced: re-fetching them only burns quota). A missing or
         unparseable date always fetches — never skip what cannot be dated.
         """
-        if self._max_media_age_days is not None and captured_at is not None:
+        effective_limit = max_age_days if max_age_days is not None else self._max_media_age_days
+        if effective_limit is not None and captured_at is not None:
             try:
                 captured = date.fromisoformat(captured_at)
                 if self._clock is not None:
@@ -279,17 +333,17 @@ class EpicollectProject:
                 age_days = (today - captured).days
             except ValueError:
                 captured, age_days = None, None
-            if age_days is not None and age_days > self._max_media_age_days:
+            if age_days is not None and age_days > effective_limit:
                 self._emit(
                     "info",
                     "EPICOLLECT_MEDIA_SKIPPED_STALE",
                     f"epicollect photo skipped as stale ({name}: "
-                    f"{age_days}d old, limit {self._max_media_age_days}d)",
+                    f"{age_days}d old, limit {effective_limit}d)",
                     {
                         "name": name,
                         "captured_at": captured.isoformat() if captured else captured_at,
                         "age_days": age_days,
-                        "limit_days": self._max_media_age_days,
+                        "limit_days": effective_limit,
                     },
                 )
                 return False
@@ -340,6 +394,41 @@ class EpicollectPullAdapter:
     def spec(self) -> EpicollectPullSpec:
         """The declarative pull this adapter replays."""
         return self._spec
+
+    @property
+    def asset_id(self) -> str:
+        refs = ",".join(f"{entry.ref_type}:{entry.ref}" for entry in self._spec.entries)
+        return f"api:epicollect-pull/{self._spec.from_date}/{self._spec.end_date}/{refs}"
+
+    @property
+    def kind(self) -> str:
+        return "api"
+
+    @property
+    def label(self) -> str:
+        return f"Epicollect pull: {self._spec.from_date}..{self._spec.end_date}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        return "\n".join(
+            [
+                f"### {self.label}",
+                "",
+                f"- **Asset ID:** `{self.asset_id}`",
+                f"- **Kind:** `{self.kind}`",
+                f"- **Range:** `{self._spec.from_date}` .. `{self._spec.end_date}`",
+                f"- **Entries:** {', '.join(e.filename for e in self._spec.entries)}",
+            ]
+        )
+
+    def bind_log(self, log: RunLog) -> EpicollectPullAdapter:
+        """Attach the run log to the shared project."""
+        self._project.bind_log(log)
+        return self
+
+    def bind_clock(self, clock: Clock | None) -> EpicollectPullAdapter:
+        """Attach the run clock to the shared project."""
+        self._project.bind_clock(clock)
+        return self
 
     def get_zip(self, dest_path: Path) -> Path:
         """Export every spec entry over the spec range and pack the zip."""

@@ -1,4 +1,4 @@
-"""Cloud folders (Slice 4: transports real; freeze ops land with them).
+"""Cloud folders: provider transports, dev routing and sync control.
 
 Clients register folders; the framework executes syncs. Dev routing is
 decided here (sibling ``<name>-dev`` tree + required ``dev_remote_id``).
@@ -20,14 +20,115 @@ from pathlib import Path
 from typing import Any
 
 from eco_pipeline.interfaces import (
-    CloudFolder as _CloudFolder,
     CloudProvider as _CloudProvider,
     SyncType,
 )
 from eco_pipeline.rclone import DEFAULT_CONFIG_PATH
 
 
-class CloudFolder(_CloudFolder):
+def _clean_rel_path(rel_path: str | Path, *, what: str) -> Path:
+    raw = Path(rel_path)
+    if raw.is_absolute():
+        raise ValueError(f"{what} path {rel_path!r} must be relative")
+    if any(part in ("..", "") for part in raw.parts):
+        raise ValueError(f"{what} path {rel_path!r} escapes its root")
+    cleaned = Path(*raw.parts) if raw.parts else Path(".")
+    return cleaned
+
+
+class _LocalAsset:
+    kind = "local_file"
+
+    def __init__(
+        self,
+        rel_path: str | Path,
+        *,
+        folder: CloudFolder | None = None,
+        data_root: str | Path | None = None,
+        dev_mode: bool = False,
+        repo_static: str | Path | None = None,
+    ) -> None:
+        self.rel_path = _clean_rel_path(rel_path, what=self.kind)
+        self.folder = folder
+        self.data_root = Path(data_root) if data_root is not None else None
+        self.dev_mode = bool(dev_mode)
+        self.repo_static = Path(repo_static) if repo_static is not None else None
+        if self.repo_static is None and self.folder is None and self.data_root is None:
+            raise ValueError(f"{self.kind} needs a folder, data_root, or repo_static path")
+
+    @property
+    def read_only(self) -> bool:
+        """True when resolved from a static repository path."""
+        return self.repo_static is not None
+
+    def resolve(self, dev_mode: bool | None = None) -> Path:
+        """Resolve the asset path for prod/dev mode."""
+        if self.repo_static is not None:
+            return self.repo_static
+        if self.folder is not None:
+            return Path(self.folder.local_dir) / self.rel_path
+        if self.data_root is None:
+            raise RuntimeError(f"{self.kind} has no resolvable root")
+        effective_dev = self.dev_mode if dev_mode is None else bool(dev_mode)
+        rel = self.rel_path
+        if effective_dev and rel.parts and not rel.parts[0].endswith("-dev"):
+            rel = Path(rel.parts[0] + "-dev", *rel.parts[1:])
+        return self.data_root / rel
+
+    def __fspath__(self) -> str:
+        """Support passing local assets directly to filesystem APIs."""
+        return str(self.resolve())
+
+    @property
+    def path(self) -> Path:
+        """Convenience alias for :meth:`resolve` at the asset's own mode."""
+        return self.resolve()
+
+    @property
+    def asset_id(self) -> str:
+        suffix = self.rel_path.as_posix()
+        if self.folder is not None:
+            return f"{self.kind}:{Path(self.folder.local_dir).name}/{suffix}"
+        if self.repo_static is not None:
+            return f"{self.kind}:repo_static/{suffix}"
+        return f"{self.kind}:{suffix}"
+
+    @property
+    def label(self) -> str:
+        prefix = "File" if self.kind == "local_file" else "Directory"
+        return f"{prefix}: {self.rel_path.as_posix()}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        lines = [
+            f"### {self.label}",
+            "",
+            f"- **Asset ID:** `{self.asset_id}`",
+            f"- **Kind:** `{self.kind}`",
+            f"- **Resolved path:** `{self.resolve(dev_mode)}`",
+        ]
+        if self.repo_static is not None:
+            lines.append("- **Source:** repository static (read-only in dev and prod)")
+        elif self.folder is not None:
+            lines.append(
+                f"- **Cloud folder:** `{Path(self.folder.local_dir).name}`"
+                f" (remote `{self.folder.remote_id}`)"
+            )
+        return "\n".join(lines)
+
+
+class LocalFile(_LocalAsset):
+    """Local file asset; injected into steps as a resolved ``Path``."""
+
+    kind = "local_file"
+
+
+class LocalDir(_LocalAsset):
+    """Local directory asset; injected into steps as a resolved ``Path``."""
+
+    kind = "local_dir"
+
+
+class CloudFolder:
     """Registered folder handle: path resolution, dev routing, sync sides."""
 
     def __init__(
@@ -78,6 +179,14 @@ class CloudFolder(_CloudFolder):
         else:
             self.local_dir = resolved
             self.remote_id = remote_id
+
+    def subdir(self, rel_path: str | Path) -> LocalDir:
+        """Create a LocalDir asset rooted inside this synced folder."""
+        return LocalDir(rel_path, folder=self, dev_mode=self.dev_mode)
+
+    def file(self, rel_path: str | Path) -> LocalFile:
+        """Create a LocalFile asset rooted inside this synced folder."""
+        return LocalFile(rel_path, folder=self, dev_mode=self.dev_mode)
 
     def pull(self) -> None:
         """Start-of-run side: pull, deferred excluded (reports stay local)."""
@@ -259,4 +368,4 @@ class GoogleDrive(_CloudProvider):
         return result
 
 
-__all__ = ["CloudFolder", "GoogleDrive"]
+__all__ = ["CloudFolder", "GoogleDrive", "LocalDir", "LocalFile"]

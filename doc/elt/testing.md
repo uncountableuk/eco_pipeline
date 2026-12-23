@@ -1,7 +1,7 @@
 # Testing strategy (engine)
 
 Part of the [ELT set](README.md). Reliability is engineered in via dependency injection
-and invariant tests from Slice 1 — never by mocking internals or subprocess.
+and invariant tests — never by mocking internals or subprocess.
 
 ## Seams (all injected at `Pipeline` construction or use sites)
 
@@ -12,9 +12,9 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
 | `Clock` | system UTC | fixed/manual clock |
 | `LiveSourceAdapter` / `MediaSourceAdapter` | HTTP clients | scripted bytes / errors (incl. placeholder bytes, 404s, 500/429s) |
 
-## Slice verification matrix
+## Verification matrix
 
-- **Slice 1 (core tabular loop):** canonical-JSON/hash unit tests (incl. `hash_exclude`
+- **Core tabular loop:** canonical-JSON/hash unit tests (incl. `hash_exclude`
   verbatim-stored/unhashed, unknown-name fails); `pk_rule` edge cases (composite, null,
   dup-in-member); merge-policy matrix (`first_version_wins` skips ballast, `latest_version_wins`
   overwrites across versions, `append_only` widens uniqueness + latest=max timestamp);
@@ -26,19 +26,19 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
   quarantine-mode runs (bad rows land in `raw_quarantine` + `QUARANTINE_ROW`, valid rows proceed);
   consumable-predicate truth table; **rebuild-equivalence gold test** (complex lifecycle →
   canonical hash → wipe → replay → identical hash).
-- **Slice 2 (evolution, parity, drift):** `<table>__new` additive-only swap
+- **Schema evolution, parity and drift:** `<table>__new` additive-only swap
   (added columns copy over, dropped/altered refuse; `migration`+`transform`
   dual receipts); `FieldSpec` new types (`json` canonicalization, logical
   `fk` with topological build order + `on_orphan` fail/quarantine/drop);
   scoped upsert transform (version/pks, never deletes unmapped);
   parity comparator fixtures (null-vs-empty, float precision/coercion,
   missing keys, ignored metadata).
-- **Slice 3 (media):** `transform()` with a network-forbidding media double (zero-IO proof);
+- **Media sharding:** `transform()` with a network-forbidding media double (zero-IO proof);
   tiny `max_archive_bytes` forcing multi-archive rollover (sealed archives immutable;
   routed `serve`; rebuild re-attach without re-download); placeholder/blank/retry lifecycle;
   publish-ordering faults (archive-publish failure ⇒ main never re-published; main-publish
   failure ⇒ re-run finishes idempotently).
-- **Slice 4 (folders, dev, freeze ceremony, log pruning):** path-escape attempts
+- **Cloud folders, dev isolation, freeze lifecycle and log pruning:** path-escape attempts
   fail; dev/prod remote confusion fails before IO; dev seeding never writes
   prod; dev `delete_remote` targets dev only; `output/` excluded from
   exit-syncs until `publish_outputs()`; real-`rclone`-against-tempdirs smoke
@@ -49,7 +49,7 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
   `allow_partial` keeps the dated dir; `unfreeze` requires a reason;
   `delete_today_package` removes only today's pull; remote log pruning
   mirrors local retention and refuses unsynced trees.
-- **Cross-slice:** multi-day live replay + `freeze_collapse` abort-on-gap (Day1 A,B → Day2
+- **Cross-feature:** multi-day live replay + `freeze_collapse` abort-on-gap (Day1 A,B → Day2
   B-updated+C → Day3 A-dropped); code-change-without-ingest transform updates + predicate
   holds; migration writes both receipts with predicate true immediately; 20k–50k-row
   full-replace scale benchmark (non-blocking).
@@ -64,4 +64,16 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
    managed writes via `write_connection` + `record_managed_write` receipts and
    `__source_pk__`-dropping mappings (errors attributed by ordinal).
 
-See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (slice order).
+See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (client layout).
+
+
+## Composition, configuration and cache verification
+
+- Unit suites cover `SiteConfig`/`ConfigField`/`StepConfig` coercions, secret
+  rejection, ConfigStore dev/prod isolation and stale rows, StepCache salting
+  and ephemeral output mode, Database/TableSet/Table compatibility and asset
+  handles, Workflow six-phase behaviour (lock, prerequisites, deferred publish
+  and `.wf-bak` rollback, strict quarantine, keep-manifest pruning, summary),
+  media `max_age_days` propagation, `.describe()` snapshots and CLI commands.
+- `make sync-check` runs read-only on fresh checkouts (canonical validation
+  when the generated harness tree is absent; drift fails once it exists).

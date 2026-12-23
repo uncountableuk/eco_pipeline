@@ -1,4 +1,4 @@
-"""Consumable predicate truth table (eco#8 Phase 0 harness).
+"""Consumable predicate truth table.
 
 ``doc/elt/pipeline.md``: holds iff every registered table's newest ok
 ``transform`` batch is at least its newest ``ingest`` batch. Failed runs

@@ -1,4 +1,4 @@
-"""Zero-dependency guard: engine runtime is stdlib-only (eco#8 Phase 0).
+"""Zero-dependency guard: engine runtime is stdlib-only.
 
 Parses every module under ``src/`` and fails on any absolute import
 outside the standard library. Relative imports are always allowed.

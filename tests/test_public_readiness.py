@@ -64,7 +64,7 @@ def test_pyproject_public_metadata():
     data = _pyproject()
     project = data["project"]
     assert project["name"] == "eco-pipeline"
-    assert project["version"] == "0.2.1"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", project["version"])
     assert project["license"] == "MIT"
     assert project["requires-python"] == ">=3.14"
     assert project["dependencies"] == []
@@ -92,7 +92,8 @@ def test_community_files_are_public_facing():
     contributing = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     security = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
 
-    assert "pip install git+https://github.com/uncountableuk/eco_pipeline.git@v0.2.1" in readme
+    version = _pyproject()["project"]["version"]
+    assert f"pip install git+https://github.com/uncountableuk/eco_pipeline.git@v{version}" in readme
     assert "doc/elt/" in readme
     assert "stdlib" in readme.lower()
     assert "MIT" in readme
@@ -133,19 +134,66 @@ def test_ai_tools_point_at_public_home():
 
 
 def test_public_docs_have_no_consumer_specific_references():
-    """Public blueprints and top-level docs must stay consumer-agnostic."""
-    forbidden = ("glorious", "eastleach", "bradwell", "macaroni", "gcg-botanical")
+    """Public docs, blueprints, scripts and generic skills stay consumer-agnostic."""
+    forbidden = ("glorious", "eastleach", "bradwell", "macaroni", "gcg-botanical", "gg_")
+    gg_word = re.compile(r"\bgg\b")
     targets = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"]
-    blueprints = REPO_ROOT / "doc" / "blueprints"
-    if blueprints.is_dir():
-        targets.extend(sorted(blueprints.rglob("*.md")))
+    for directory in (
+        REPO_ROOT / "doc",
+        REPO_ROOT / "ai-tools",
+        REPO_ROOT / "src",
+        REPO_ROOT / "tests",
+    ):
+        if directory.is_dir():
+            for path in sorted(directory.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts or path.resolve() == SELF:
+                    continue
+                data = path.read_bytes()
+                if b"\0" in data[:1024]:
+                    continue
+                try:
+                    data.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                targets.append(path)
     findings: list[str] = []
     for path in targets:
         text = path.read_text(encoding="utf-8").lower()
         for token in forbidden:
             if token in text:
                 findings.append(f"{path.relative_to(REPO_ROOT)}: {token}")
+        if gg_word.search(text):
+            findings.append(f"{path.relative_to(REPO_ROOT)}: gg")
     assert findings == [], "consumer-specific references in public docs:\n" + "\n".join(findings)
+
+
+def test_sync_skills_check_works_on_fresh_checkout(tmp_path):
+    """Read-only --check validates canonical skills when generated tree is absent."""
+    import subprocess
+    import sys
+
+    skill = tmp_path / "ai-tools" / "skills" / "alpha" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "---\nname: alpha\ndescription: Alpha skill\nscope: generic\n---\n\n# Alpha\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ai-tools" / "agent-initial-context.md").write_text("# Context\n", encoding="utf-8")
+    proc = subprocess.run(  # noqa: S603 - fixed list-form test subprocess
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "ai-tools" / "sync_skills.py"),
+            "--check",
+            "--root",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "skills-check OK" in proc.stdout
 
 
 def test_e2e_repo_default_and_override():

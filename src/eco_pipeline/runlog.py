@@ -1,4 +1,4 @@
-"""RunLog: dual-sink structured run logging (Phase 1).
+"""RunLog: dual-sink structured run logging.
 
 Humans and agents read the same truth: every run opens one JSONL file
 (``logs/<timestamp>-<host>-<label>.jsonl``), one JSON object per line
@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from eco_pipeline.codes import DEFAULT_REDACT_KEY_PATTERNS, REDACTION_TOKEN
-from eco_pipeline.interfaces import Clock, RunLog as _ContractRunLog
+from eco_pipeline.interfaces import Clock
 
 
 class RunLogError(RuntimeError):
@@ -59,7 +59,7 @@ def retention_split(
     return [name for name in survivors if name not in set(victims)], victims
 
 
-class RunLog(_ContractRunLog):
+class RunLog:
     """Dual-sink run log: JSONL file plus console renderer."""
 
     def __init__(
@@ -84,10 +84,15 @@ class RunLog(_ContractRunLog):
         stamp = self._now().strftime("%Y-%m-%dT%H-%M-%S")
         host = _slug(socket.gethostname())
         self.path = self.logs_dir / f"{stamp}-{host}-{_slug(run_label)}.jsonl"
-        # Long-lived run handle (line-buffered, closed via close()); not a scoped open.
-        self._stream: io.TextIOWrapper = open(  # noqa: SIM115 - run-lifetime handle
-            self.path, "a", encoding="utf-8", buffering=1
-        )
+        self._stream: io.TextIOWrapper | None = None
+
+    def _ensure_stream(self) -> io.TextIOWrapper:
+        if self._stream is None or self._stream.closed:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            self._stream = open(  # noqa: SIM115 - run-lifetime handle
+                self.path, "a", encoding="utf-8", buffering=1
+            )
+        return self._stream
 
     def _now(self) -> datetime:
         """Injectable now: the run's Clock in prod/tests, system when unbound."""
@@ -133,10 +138,19 @@ class RunLog(_ContractRunLog):
             "message": self._redact_string(message),
             "data": self._redact(data or {}),
         }
-        self._stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._stream.flush()
+        stream = self._ensure_stream()
+        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+        stream.flush()
         if self.render != "off":
             print(f"[{level}] {code} {record['message']}")
+
+    def record(self, level: str, code: str, message: str = "", data: dict | None = None) -> None:
+        """Write one structured record at an explicit level without raising."""
+        self._write(level.upper(), code, message, data)
+
+    def record_error(self, code: str, message: str = "", data: dict | None = None) -> None:
+        """Write an ERROR record without raising ``RunLogError``."""
+        self._write("ERROR", code, message, data)
 
     def info(self, code: str, message: str = "", data: dict | None = None, **ctx: Any) -> None:
         """Log at INFO (routine; thousands of ballast skips must not alarm)."""
@@ -146,10 +160,19 @@ class RunLog(_ContractRunLog):
         """Log at WARN (summarised; raised on persistence by the caller)."""
         self._write("WARN", code, message, {**ctx, **(data or {})})
 
-    def error(self, code: str, message: str = "", data: dict | None = None, **ctx: Any) -> None:
-        """Log at ERROR and fail the run by raising :class:`RunLogError`."""
+    def error(
+        self,
+        code: str,
+        message: str = "",
+        data: dict | None = None,
+        *,
+        raise_error: bool = True,
+        **ctx: Any,
+    ) -> None:
+        """Log at ERROR, raising :class:`RunLogError` unless ``raise_error=False``."""
         self._write("ERROR", code, message, {**ctx, **(data or {})})
-        raise RunLogError(code, message)
+        if raise_error:
+            raise RunLogError(code, message)
 
     @contextmanager
     def span(self, name: str, **ctx: Any) -> Iterator[None]:
@@ -187,9 +210,14 @@ class RunLog(_ContractRunLog):
             (self.logs_dir / victim).unlink()
         return [p.name for p in survivors]
 
+    def flush(self) -> None:
+        """Flush the JSONL handle when it has been opened."""
+        if self._stream is not None and not self._stream.closed:
+            self._stream.flush()
+
     def close(self) -> None:
-        """Flush and close the run's JSONL handle."""
-        if not self._stream.closed:
+        """Flush and close the run's JSONL handle when opened."""
+        if self._stream is not None and not self._stream.closed:
             self._stream.close()
 
     def __del__(self) -> None:  # pragma: no cover - best-effort handle hygiene

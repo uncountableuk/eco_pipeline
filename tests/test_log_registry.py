@@ -1,4 +1,4 @@
-"""Log-code registry sync (eco#8 Phase 0).
+"""Log-code registry sync.
 
 Every engine code the logging spec documents exists in ``codes.py`` with
 its documented severity; consumer ``<PROJECT>_*`` codes stay outside the
@@ -45,6 +45,9 @@ DOCUMENTED = {
     "GSHEETS_WORKBOOK_FETCHED": "INFO",
     "GSHEETS_TAB_PUBLISHED": "INFO",
     "SHEET_PUBLISH_SKIPPED_DEV": "INFO",
+    "WORKFLOW_STARTED": "INFO",
+    "WORKFLOW_COMPLETED": "INFO",
+    "CONFIG_UPDATED": "INFO",
     "EPICOLLECT_TOKEN_REFRESHED": "INFO",
     "EPICOLLECT_PROJECT_FETCHED": "INFO",
     "EPICOLLECT_EXPORT_FETCHED": "INFO",
