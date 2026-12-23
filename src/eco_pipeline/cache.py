@@ -98,6 +98,12 @@ class StepCache:
             return digest
         return hashlib.sha256(f"{salt}:{digest}".encode()).hexdigest()
 
+    def today(self) -> str:
+        """Current UTC date from the bound clock (system clock when unbound)."""
+        if self._clock is not None and callable(getattr(self._clock, "utcnow", None)):
+            return str(self._clock.utcnow().date().isoformat())
+        return datetime.now(UTC).date().isoformat()
+
     def _now(self) -> str:
         if self._clock is not None and callable(getattr(self._clock, "utcnow", None)):
             return str(self._clock.utcnow().isoformat())

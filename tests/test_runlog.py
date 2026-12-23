@@ -1,4 +1,4 @@
-"""RunLog behaviour (eco#8 Phase 0 harness).
+"""RunLog behaviour.
 
 Pins ``doc/elt/logging.md``: JSONL lines (ts/level/code/message/data),
 spans (start/end/error with redacted exception detail), line-buffered
@@ -57,8 +57,8 @@ def test_error_fails_the_run(tmp_path):
 
 def test_adhoc_project_codes_pass_through(tmp_path):
     log = RunLog(tmp_path / "logs", "canary")
-    log.info("GG_CORRECTION_APPLIED", message="pk override", data={"pk": "A"})
-    assert _lines(log)[-1]["code"] == "GG_CORRECTION_APPLIED"
+    log.info("ACME_CORRECTION_APPLIED", message="pk override", data={"pk": "A"})
+    assert _lines(log)[-1]["code"] == "ACME_CORRECTION_APPLIED"
 
 
 def test_redaction_covers_keys_values_and_nesting(tmp_path):
@@ -152,3 +152,24 @@ def test_console_output_is_redacted_like_the_file(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "hunter2" not in out
     assert "[REDACTED]" in out
+
+
+def test_runlog_opens_lazily_and_supports_non_raising_error(tmp_path):
+    from eco_pipeline.runlog import RunLog, RunLogError
+
+    log = RunLog(tmp_path / "logs", "lazy")
+    assert not log.path.exists()
+    log.info("BALLAST_SKIP", "first")
+    assert log.path.exists()
+    log.close()
+    assert log.path.exists()
+    log2 = RunLog(tmp_path / "logs2", "lazy2")
+    log2.error("RUN_FAILED", "no raise", raise_error=False)
+    assert "RUN_FAILED" in _lines(log2)[-1]["code"]
+    log2.record("WARN", "CUSTOM", "recorded", {"x": 1})
+    assert _lines(log2)[-1]["code"] == "CUSTOM"
+    log2.record_error("ANOTHER", "recorded error")
+    assert _lines(log2)[-1]["level"] == "ERROR"
+    with pytest.raises(RunLogError):
+        log2.error("RUN_FAILED", "raise")
+    log2.close()

@@ -87,10 +87,10 @@ def test_batch_get_url_quotes_spaces_and_apostrophes_and_repeats_ranges():
     assert parsed.scheme == "https" and parsed.netloc == "sheets.googleapis.com"
     assert parsed.path == "/v4/spreadsheets/sheet-id-1/values:batchGet"
     query = parse_qs(parsed.query, strict_parsing=True)
-    assert query["ranges"] == ["'Reference Species'!A:Z", "'Surveyor''s Notes'!A:Z"]
+    assert query["ranges"] == ["'Reference Species'", "'Surveyor''s Notes'"]
     assert query["valueRenderOption"] == ["FORMATTED_VALUE"]
-    assert "%27Reference%20Species%27%21A%3AZ" in parsed.query
-    assert "%27Surveyor%27%27s%20Notes%27%21A%3AZ" in parsed.query
+    assert "%27Reference%20Species%27" in parsed.query
+    assert "%27Surveyor%27%27s%20Notes%27" in parsed.query
     assert unquote(parsed.query).count("ranges=") == 2
 
 
@@ -155,7 +155,17 @@ def test_workbook_aliases_and_errors(tmp_path):
 
 def test_range_a1_helper():
     assert range_a1("Ref", "A1") == "'Ref'!A1"
+    assert range_a1("Ref") == "'Ref'"
     assert range_a1("Surveyor's Notes", "A:Z") == "'Surveyor''s Notes'!A:Z"
+
+
+def test_workbook_default_full_tab_and_explicit_cell_range():
+    full, _ = _workbook(tabs=["Wide", "Second"])
+    query = parse_qs(urlparse(full._batch_get_url()).query, strict_parsing=True)
+    assert query["ranges"] == ["'Wide'", "'Second'"]
+    bounded, _ = _workbook(tabs=["Wide"], cell_range="A:ZZ")
+    query = parse_qs(urlparse(bounded._batch_get_url()).query, strict_parsing=True)
+    assert query["ranges"] == ["'Wide'!A:ZZ"]
 
 
 def _envelope(tmp_path, tabs: dict[str, list[list[Any]]]) -> Any:
@@ -698,3 +708,27 @@ def test_tab_metadata_shape_and_sheet_id_errors():
     )
     with pytest.raises(RuntimeError, match="no integer sheetId"):
         tab3.write_rows(["H"], [["v"]])
+
+
+def test_bundled_json_accepts_local_file_asset_and_fspath(tmp_path):
+    import os
+
+    from eco_pipeline.folders import LocalFile
+
+    asset = LocalFile("inputs/ref_data.json", data_root=tmp_path)
+    path = asset.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "spreadsheet_id": "id",
+                "fetched_at": "now",
+                "tabs": {"T": [["id", "name"], ["A", "Alpha"]]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    source = BundledJSON(file=asset, tab="T")
+    assert list(source.load_records()) == [{"id": "A", "name": "Alpha"}]
+    assert os.fspath(asset) == str(path)
+    assert Path(asset) == path

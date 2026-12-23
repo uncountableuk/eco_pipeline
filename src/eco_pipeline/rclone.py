@@ -1,4 +1,4 @@
-"""``rclone`` transport seam (Slice 4, folders part).
+"""``rclone`` transport seam for cloud folders.
 
 `RcloneSyncRunner` implements the injectable `SyncRunner` protocol with the
 real binary: `copy` both ways (never `sync`/`bisync`), explicit

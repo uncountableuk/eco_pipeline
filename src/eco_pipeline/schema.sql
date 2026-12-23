@@ -2,13 +2,13 @@
 --
 -- Two sections, split on the marker lines below:
 --   main    — applied to every tableset database by rawstore.ensure_schema()
---   archive — applied per media archive database by the media module (Phase 5)
+--   archive — applied per media archive database by the media module
 --
 -- Per-table freeze lifecycles: the same version string may be frozen for
 -- one table and live for another, hence versions PK
 -- (table_id, version_id, branch_id) and the three triggers matching all
--- three columns. Branches (Slice 2.5) share a version string: one zip may
--- fan into several CSV members (e.g. lcg/lm quadrats), each an independent
+-- three columns. Branches share a version string: one zip may
+-- fan into several CSV members (e.g. woodland/meadow sub-forms), each an independent
 -- stream with its own ballast, frozen flag, and binding.
 --
 -- Raw business key: UNIQUE (table_id, version_id, branch_id, source_pk,

@@ -1,4 +1,4 @@
-"""Frame parity comparator (Slice 2).
+"""Frame parity comparator.
 
 Pandas-free, stdlib-only: compares expected vs actual row frames
 (sequences of string-keyed dicts) for the cutover parity harness and

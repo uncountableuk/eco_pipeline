@@ -1,4 +1,4 @@
-"""Quarantine dead-letter store (eco#8 Phase 0 harness).
+"""Quarantine dead-letter store.
 
 Opt-in ``on_error='quarantine'``: offending rows land in ``raw_quarantine``
 (audited, countable) with one ``QUARANTINE_ROW`` count while valid rows

@@ -1,4 +1,4 @@
-"""Local-only handle: plain file, no sync, no publish (Phase 3) + dev sandbox."""
+"""Local-only handle: plain file, no sync, no publish, plus dev sandbox."""
 
 import sqlite3
 from pathlib import Path

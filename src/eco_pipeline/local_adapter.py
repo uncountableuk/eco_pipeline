@@ -1,4 +1,4 @@
-"""Local-only release handle (Phase 3).
+"""Local-only release handle.
 
 Observes the ``ReleaseAdapter`` protocol with a plain sqlite file: no
 sync, no publish, no network — ever. Production home of local-only

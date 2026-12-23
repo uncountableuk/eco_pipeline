@@ -1,4 +1,4 @@
-"""Audited frozen-record corrections (W2-1).
+"""Audited frozen-record corrections.
 
 Frozen archives stay verbatim and immutable in ``raw``; occasional
 data-entry errors are corrected between raw fetch and ``map_fn`` through

@@ -1,4 +1,4 @@
-"""Single-writer process lock (W2-1): acquisition, contention, metadata, release."""
+"""Single-writer process lock: acquisition, contention, metadata, release."""
 
 from __future__ import annotations
 

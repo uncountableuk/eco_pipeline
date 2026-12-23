@@ -1,4 +1,4 @@
-"""Pipeline registry + orchestration (Phase 3).
+"""Pipeline registry + orchestration.
 
 The client constructs ``Pipeline`` with no storage opinions beyond the
 local base: tablesets, media archives and cloud folders register here,
@@ -37,9 +37,7 @@ from eco_pipeline.google_auth import GoogleOAuth
 from eco_pipeline.interfaces import (
     Clock,
     CloudProvider,
-    MediaArchive,
     MediaSourceAdapter,
-    Pipeline as _Pipeline,
     ReleaseAdapter,
     ReleaseAdapterFactory,
     SyncRunner,
@@ -230,7 +228,7 @@ class _LocalFactory:
         return False
 
 
-class Pipeline(_Pipeline):
+class Pipeline:
     """Rooted object graph: register tablesets, archives, folders; run."""
 
     def __init__(
@@ -466,7 +464,7 @@ class Pipeline(_Pipeline):
         github_repo: str | None = None,
         github_token: str | None = None,
         code_repo_path: str | Path | None = None,
-        media_archive: MediaArchive | None = None,
+        media_archive: _media.MediaArchive | None = None,
     ) -> Database:
         """Register a physical database lifecycle; TableSets register inside it."""
         if name in self._databases:
@@ -509,7 +507,7 @@ class Pipeline(_Pipeline):
         github_repo: str | None = None,
         github_token: str | None = None,
         code_repo_path: str | Path | None = None,
-        media_archive: MediaArchive | None = None,
+        media_archive: _media.MediaArchive | None = None,
     ) -> TableSet:
         """Legacy flat registration: one TableSet backed by its own Database."""
         if name in self._tablesets:
@@ -560,7 +558,7 @@ class Pipeline(_Pipeline):
         code_repo_path: str | Path | None = None,
         release_adapter_factory: ReleaseAdapterFactory | None = None,
     ) -> _media.MediaArchive:
-        """Declare a size-rolling blob archive (flows land in Slice 3)."""
+        """Declare a size-rolling blob archive."""
         if archive_id in self._archives:
             raise ValueError(f"media archive {archive_id!r} already registered")
         if not _DB_ID_RE.match(archive_id):

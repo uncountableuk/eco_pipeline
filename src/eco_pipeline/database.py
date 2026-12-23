@@ -17,7 +17,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 
 from eco_pipeline import orchestrator
 from eco_pipeline.interfaces import BatchReport, FieldSpec
-from eco_pipeline.rawstore import ensure_schema
+from eco_pipeline.rawstore import INGEST_BATCH_ROWS, ensure_schema
 
 
 @runtime_checkable
@@ -59,6 +59,53 @@ def _write_path_cm(handle: Any, *, defer_publish: bool) -> AbstractContextManage
         except TypeError:
             return cast(AbstractContextManager[Path], handle.write_path())
     return cast(AbstractContextManager[Path], handle.write_path())
+
+
+class SystemTable:
+    """Read-only asset handle for an engine system table inside a Database."""
+
+    kind = "table"
+    is_system_table = True
+
+    def __init__(
+        self, database: Database, name: str, spec: Sequence[FieldSpec], *, description: str = ""
+    ) -> None:
+        self.database = database
+        self._tableset = None
+        self.name = name
+        self.spec: list[FieldSpec] = list(spec)
+        self.description = description
+
+    @property
+    def asset_id(self) -> str:
+        return f"db:{self.database.name}/table:{self.name}"
+
+    @property
+    def label(self) -> str:
+        return f"System table: {self.name}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        lines = [
+            f"### {self.label}",
+            "",
+            f"- **Asset ID:** `{self.asset_id}`",
+            f"- **Kind:** `{self.kind}`",
+            f"- **Database:** `{self.database.name}`",
+        ]
+        if self.description:
+            lines.extend(["", self.description])
+        return "\n".join(lines)
+
+
+_MEDIA_INDEX_SPEC: tuple[FieldSpec, ...] = (
+    FieldSpec("media_id", "int", nullable=False, pk=True),
+    FieldSpec("name", "str", nullable=False),
+    FieldSpec("status", "str", nullable=False),
+    FieldSpec("archive_name", "str"),
+    FieldSpec("blob_hash", "str"),
+    FieldSpec("last_attempt_at", "str"),
+    FieldSpec("captured_at", "str"),
+)
 
 
 class Database:
@@ -137,6 +184,16 @@ class Database:
     def active_db_path(self) -> Path | None:
         """Resolved local database path when the adapter exposes one."""
         return _adapter_db_path(self._handle)
+
+    @property
+    def media_index_table(self) -> SystemTable:
+        """Read-only system-table asset for ``media_index``."""
+        return SystemTable(
+            self,
+            "media_index",
+            _MEDIA_INDEX_SPEC,
+            description="Media blob index shared by tables in this database.",
+        )
 
     def register_tableset(self, name: str, *, media_archive: Any = None) -> Any:
         """Create and register a logical TableSet inside this Database."""
@@ -268,6 +325,7 @@ class ReadTable:
         """Read-only SQLite connection (``?mode=ro``)."""
         if self._conn is None:
             self._conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            self._conn.execute("PRAGMA busy_timeout = 5000")
             self._conn.row_factory = sqlite3.Row
         return self._conn
 
@@ -327,6 +385,8 @@ class WriteTable:
         self._deleted = 0
         self._used = False
         self._finalized = False
+        self._schema_ready = False
+        self._schema_conn_id: int | None = None
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -341,9 +401,13 @@ class WriteTable:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self._db_path))
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
             self._own_conn = conn
-        ensure_schema(conn)
-        orchestrator.ensure_standard_table(conn, self.table_name, self.spec)
+        if not self._schema_ready or self._schema_conn_id != id(conn):
+            ensure_schema(conn)
+            orchestrator.ensure_standard_table(conn, self.table_name, self.spec)
+            self._schema_ready = True
+            self._schema_conn_id = id(conn)
         return conn
 
     def _validated_rows(self, rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -381,14 +445,42 @@ class WriteTable:
     def _pk_fields(self) -> list[str]:
         return [field.name for field in self.spec if field.pk]
 
-    def _run_insert(self, row: Mapping[str, Any]) -> None:
+    def _insert_many(self, conn: sqlite3.Connection, validated: list[dict[str, Any]]) -> None:
+        if not validated:
+            return
         names = [field.name for field in self.spec]
         cols = ", ".join(f'"{name}"' for name in names)
         marks = ", ".join(["?"] * len(names))
-        self.conn.execute(
-            f'INSERT INTO "{self.table_name}" ({cols}) VALUES ({marks})',  # noqa: S608 - allowlisted
-            [row[name] for name in names],
-        )
+        sql = f'INSERT INTO "{self.table_name}" ({cols}) VALUES ({marks})'  # noqa: S608 - allowlisted
+        params = [[row[name] for name in names] for row in validated]
+        for start in range(0, len(params), INGEST_BATCH_ROWS):
+            conn.executemany(sql, params[start : start + INGEST_BATCH_ROWS])
+
+    def _existing_pk_keys(
+        self, conn: sqlite3.Connection, validated: list[dict[str, Any]], pk: list[str]
+    ) -> set[tuple[Any, ...]]:
+        keys = {tuple(row[name] for name in pk) for row in validated}
+        if not keys:
+            return set()
+        if len(pk) == 1:
+            column = pk[0]
+            values = [key[0] for key in keys]
+            found: set[tuple[Any, ...]] = set()
+            for start in range(0, len(values), 900):
+                chunk = values[start : start + 900]
+                marks = ", ".join(["?"] * len(chunk))
+                rows = conn.execute(
+                    f'SELECT "{column}" FROM "{self.table_name}"'  # noqa: S608 - allowlisted
+                    f' WHERE "{column}" IN ({marks})',
+                    chunk,
+                ).fetchall()
+                found.update((row[0],) for row in rows)
+            return found
+        cols = ", ".join(f'"{name}"' for name in pk)
+        rows = conn.execute(
+            f'SELECT {cols} FROM "{self.table_name}"'  # noqa: S608 - allowlisted
+        ).fetchall()
+        return {tuple(row) for row in rows} & keys
 
     def replace_rows(self, rows: Iterable[Mapping[str, Any]]) -> int:
         """Validate and transactionally replace all rows in the table."""
@@ -401,16 +493,16 @@ class WriteTable:
                 if key in seen:
                     raise ValueError(f"table {self.table_name!r}: duplicate primary key {key!r}")
                 seen.add(key)
+        conn = self.conn
         deleted = int(
-            self.conn.execute(
+            conn.execute(
                 f'SELECT COUNT(*) FROM "{self.table_name}"'  # noqa: S608 - allowlisted
             ).fetchone()[0]
         )
-        self.conn.execute(
+        conn.execute(
             f'DELETE FROM "{self.table_name}"'  # noqa: S608 - allowlisted
         )
-        for row in validated:
-            self._run_insert(row)
+        self._insert_many(conn, validated)
         self._deleted += deleted
         self._inserted += len(validated)
         self._used = True
@@ -421,38 +513,47 @@ class WriteTable:
         validated = self._validated_rows(rows)
         names = [field.name for field in self.spec]
         pk = self._pk_fields()
+        conn = self.conn
+        if not validated:
+            self._used = True
+            return 0
+        if not pk:
+            self._insert_many(conn, validated)
+            self._inserted += len(validated)
+            self._used = True
+            return len(validated)
+        cols = ", ".join(f'"{name}"' for name in names)
+        marks_vals = ", ".join(["?"] * len(names))
+        updates = ", ".join(f'"{name}" = excluded."{name}"' for name in names if name not in pk)
+        conflict = ", ".join(f'"{name}"' for name in pk)
+        if updates:
+            sql = (
+                f'INSERT INTO "{self.table_name}" ({cols}) VALUES ({marks_vals})'  # noqa: S608
+                f" ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
+            )
+        else:
+            sql = (
+                f'INSERT OR IGNORE INTO "{self.table_name}" ({cols})'  # noqa: S608 - allowlisted
+                f" VALUES ({marks_vals})"
+            )
+        existing = self._existing_pk_keys(conn, validated, pk)
+        inserted = updated = 0
         for row in validated:
-            if pk:
-                marks = " AND ".join(f'"{name}" = ?' for name in pk)
-                exists = self.conn.execute(
-                    f'SELECT 1 FROM "{self.table_name}" WHERE {marks}',  # noqa: S608 - allowlisted
-                    [row[name] for name in pk],
-                ).fetchone()
-                cols = ", ".join(f'"{name}"' for name in names)
-                marks_vals = ", ".join(["?"] * len(names))
-                updates = ", ".join(
-                    f'"{name}" = excluded."{name}"' for name in names if name not in pk
-                )
-                conflict = ", ".join(f'"{name}"' for name in pk)
-                sql = (
-                    f'INSERT INTO "{self.table_name}" ({cols}) VALUES ({marks_vals})'  # noqa: S608
-                    f" ON CONFLICT ({conflict}) DO UPDATE SET {updates}"
-                    if updates
-                    else f'INSERT OR IGNORE INTO "{self.table_name}" ({cols})'  # noqa: S608 - allowlisted
-                    f" VALUES ({marks_vals})"
-                )
-                self.conn.execute(sql, [row[name] for name in names])
-                if exists is None:
-                    self._inserted += 1
-                else:
-                    self._updated += 1
+            key = tuple(row[name] for name in pk)
+            if key in existing:
+                updated += 1
             else:
-                self._run_insert(row)
-                self._inserted += 1
+                inserted += 1
+                existing.add(key)
+        params = [[row[name] for name in names] for row in validated]
+        for start in range(0, len(params), INGEST_BATCH_ROWS):
+            conn.executemany(sql, params[start : start + INGEST_BATCH_ROWS])
+        self._inserted += inserted
+        self._updated += updated
         self._used = True
         return len(validated)
 
-    def finalize(self, step_name: str) -> BatchReport | None:
+    def finalize(self, step_name: str, *, commit: bool = True) -> BatchReport | None:
         """Write the automatic ``batches(kind='transform', ok=1)`` receipt."""
         if not self._used or self._finalized:
             return None
@@ -480,7 +581,8 @@ class WriteTable:
             "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
             (batch_id, self.table_name),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
         self._finalized = True
         return BatchReport(
             batch_id=batch_id,
@@ -495,6 +597,8 @@ class WriteTable:
         if self._own_conn is not None:
             self._own_conn.close()
             self._own_conn = None
+            self._schema_ready = False
+            self._schema_conn_id = None
 
 
 class RawSlice:
@@ -549,12 +653,14 @@ class RawSliceHandle:
         *,
         tables: Sequence[Any] | None = None,
         write_path: Callable[[], AbstractContextManager[Path]] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         self.asset = slice_asset
         self.name = slice_asset.name
         self.database = slice_asset.database
         self.tables: tuple[Any, ...] = tuple(tables if tables is not None else slice_asset.tables)
         self._write_path = write_path
+        self._external_conn = connection
 
     def _tableset(self) -> Any:
         if self.tables:
@@ -573,11 +679,15 @@ class RawSliceHandle:
     @contextmanager
     def connection(self) -> Any:
         """Yield a SQLite connection to the active (optionally deferred) DB."""
+        if self._external_conn is not None:
+            yield self._external_conn
+            return
         if self._write_path is not None:
             with self._write_path() as db_path:
                 conn = sqlite3.connect(str(db_path))
                 try:
                     conn.execute("PRAGMA foreign_keys = ON")
+                    conn.execute("PRAGMA busy_timeout = 5000")
                     yield conn
                 finally:
                     conn.close()
@@ -587,6 +697,7 @@ class RawSliceHandle:
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 yield conn
             finally:
                 conn.close()
@@ -632,7 +743,8 @@ class RawSliceHandle:
         for tableset, selected in self._groups_for(tables):
             with self.connection() as conn:
                 report = tableset._stage_raw_on_conn(conn, selected, frozen_only=frozen_only)
-                conn.commit()
+                if self._external_conn is None:
+                    conn.commit()
             staged += report.inserted + report.updated
         return {"staged": staged}
 
@@ -642,7 +754,8 @@ class RawSliceHandle:
         for tableset, selected in self._groups_for(tables):
             with self.connection() as conn:
                 report = tableset._transform_staged_on_conn(conn, selected)
-                conn.commit()
+                if self._external_conn is None:
+                    conn.commit()
             if report is not None:
                 rows += report.inserted + report.updated
         return {"rows": rows}
@@ -682,10 +795,14 @@ class MediaWriter:
         service: Any,
         *,
         write_path: Callable[[], AbstractContextManager[Path]] | None = None,
+        connection: sqlite3.Connection | None = None,
+        deferred_shard_sessions: list[tuple[Any, Any]] | None = None,
         archive: Any = None,
     ) -> None:
         self._service = service
         self._write_path = write_path
+        self._connection = connection
+        self._deferred_shard_sessions = deferred_shard_sessions
         self.archive = archive if archive is not None else getattr(service, "_archive", None)
 
     def backfill(
@@ -704,6 +821,9 @@ class MediaWriter:
                 max_age_days=max_age_days,
                 export_new_dir=export_new_dir,
                 _write_path=self._write_path,
+                _connection=self._connection,
+                _commit=self._connection is None,
+                _deferred_shard_sessions=self._deferred_shard_sessions,
             ),
         )
 
@@ -713,10 +833,17 @@ class MediaWriter:
         *,
         max_age_days: int | None = None,
     ) -> BatchReport:
-        return self.backfill(
-            names=names,
-            only_statuses=("missing", "placeholder"),
-            max_age_days=max_age_days,
+        return cast(
+            BatchReport,
+            self._service.backfill(
+                names=names,
+                only_statuses=("missing", "placeholder"),
+                max_age_days=max_age_days,
+                _write_path=self._write_path,
+                _connection=self._connection,
+                _commit=self._connection is None,
+                _deferred_shard_sessions=self._deferred_shard_sessions,
+            ),
         )
 
 
@@ -750,5 +877,6 @@ __all__ = [
     "RawSliceHandle",
     "ReadTable",
     "SheetTabSink",
+    "SystemTable",
     "WriteTable",
 ]

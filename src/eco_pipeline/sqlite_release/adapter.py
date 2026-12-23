@@ -727,7 +727,7 @@ class SQLiteReleaseAdapter:
         self._maybe_snapshot(client, gz_tmp, metadata)
 
     def publish(self) -> ReleaseMetadata:
-        """Explicit publish seam used by workflow Phase 5."""
+        """Explicit publish seam used by the workflow guarded publish phase."""
         return self.save()
 
     # -- path layers (tool-agnostic) --------------------------------------
@@ -758,7 +758,7 @@ class SQLiteReleaseAdapter:
         Publishing defers while an ok=0 managed-unreceipted marker row is
         present. Exceptions propagate with no publish. Dev mode yields the
         sandbox and never publishes. ``defer_publish=True`` suppresses the
-        automatic save (workflow callers publish once in Phase 5).
+        automatic save (workflow callers publish once in the guarded publish phase).
         """
         if self.dev_mode:
             self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)

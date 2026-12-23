@@ -1,4 +1,4 @@
-"""TableSet / Table / DataSource lifecycle (Phase 3).
+"""TableSet / Table / DataSource lifecycle.
 
 One database, one lifecycle: a ``TableSet`` owns its tables, runs
 fetch → load → transform in one atomic transaction plus one publish,
@@ -26,17 +26,12 @@ from eco_pipeline.corrections import CorrectionSet
 from eco_pipeline.interfaces import (
     BatchReport,
     Clock,
-    DataSource as _DataSource,
     FieldSpec,
     FileSource,
-    MediaArchive,
-    MediaService as _MediaService,
     MergePolicy,
     OnError,
     OnOrphan,
     ReleaseAdapter,
-    Table as _Table,
-    TableSet as _TableSet,
 )
 from eco_pipeline.rawstore import RawLoad, RawStore, ensure_schema
 from eco_pipeline.runlog import RunLog
@@ -153,7 +148,7 @@ class _StagedRecordsSource:
         yield from source.load_records()
 
 
-class TableSet(_TableSet):
+class TableSet:
     """One logical namespace inside a physical Database."""
 
     def __init__(
@@ -165,7 +160,7 @@ class TableSet(_TableSet):
         clock: Clock,
         log: RunLog,
         code_commit: str | None = None,
-        media_archive: MediaArchive | None = None,
+        media_archive: Any | None = None,
         database: Any = None,
     ) -> None:
         self._name = name
@@ -179,7 +174,7 @@ class TableSet(_TableSet):
         self._tables: dict[str, Table] = {}
         self._views: dict[str, str] = {}
         self._unreceipted_write = False
-        self._media_service: _MediaService | None = None
+        self._media_service: Any = None
 
     @property
     def name(self) -> str:
@@ -256,7 +251,7 @@ class TableSet(_TableSet):
     ) -> Table:
         """Register a standard table; duplicates and unsupported types fail.
 
-        ``evolve=True`` opts into additive-only schema migration (Slice 2):
+        ``evolve=True`` opts into additive-only schema migration:
         a drifted spec swaps the table via ``<table>__new`` with a
         ``migration`` receipt instead of failing loudly.
         ``media_date_field`` names the row field whose value becomes the
@@ -372,6 +367,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 report = self._stage_raw_on_conn(conn, tables, frozen_only=frozen_only)
                 conn.commit()
                 return report
@@ -431,6 +427,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 report = self._transform_staged_on_conn(conn, tables)
                 conn.commit()
                 return report
@@ -439,6 +436,12 @@ class TableSet(_TableSet):
                 raise
             finally:
                 conn.close()
+
+    def _recreate_views_on_conn(self, conn: sqlite3.Connection) -> None:
+        """Drop and recreate every registered SQL view on ``conn``."""
+        for view_name, sql in self._views.items():
+            conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
+            conn.execute(f'CREATE VIEW "{view_name}" AS {sql}')
 
     def open_db(self) -> AbstractContextManager[Path]:
         """Sanctioned read path: the factory handle's ``read_path``."""
@@ -460,6 +463,7 @@ class TableSet(_TableSet):
             path = self._stack.__enter__()
             self._conn = sqlite3.connect(str(path))
             self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute("PRAGMA busy_timeout = 5000")
             ensure_schema(self._conn)
             for table in self._tableset._tables.values():
                 if not table.ordered_sources():
@@ -579,6 +583,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 ensure_schema(conn)
                 self._check_registration(conn, tables)
                 store = RawStore(conn, clock=self._clock, log=self._log)
@@ -699,6 +704,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 ensure_schema(conn)
                 self._check_registration(conn, [table])
                 store = RawStore(conn, clock=self._clock, log=self._log)
@@ -825,8 +831,8 @@ class TableSet(_TableSet):
         """Explicit publish (production handles publish via ``write_path``)."""
 
     @property
-    def media(self) -> _MediaService:
-        """Read side for this DB: ``serve`` / ``retry`` (serve lands Slice 3)."""
+    def media(self) -> Any:
+        """Read side for this DB: ``serve`` / ``retry``."""
         if self._media_service is None:
             from eco_pipeline.media import MediaService
 
@@ -868,6 +874,7 @@ class TableSet(_TableSet):
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
                 ensure_schema(conn)
                 if not self._version_rows(conn, version):
                     raise ValueError(
@@ -1001,7 +1008,7 @@ class TableSet(_TableSet):
         ).fetchall()
 
     def unfreeze(self, version: str, *, reason: str) -> None:
-        """Audited re-open (Slice 4): every branch of the version, one reason.
+        """Audited re-open: every branch of the version, one reason.
 
         The reason is mandatory and lands in the run log — silent thaws
         don't exist. Re-freezing afterwards is a fresh ceremony.
@@ -1054,7 +1061,7 @@ class TableSet(_TableSet):
                 conn.close()
 
     def delete_today_package(self, version: str) -> bool:
-        """Delete today's dated pull (Slice 4); True if anything was deleted.
+        """Delete today's dated pull; True if anything was deleted.
 
         Removes ``<zip_dir>/<today>.zip`` for every live ``ZippedCSV``
         bound to the version (all branches). Yesterday and earlier stay
@@ -1105,7 +1112,7 @@ class TableSet(_TableSet):
         return deleted_any
 
 
-class Table(_Table):
+class Table:
     """Versioned sources, explicit order, free-form mapping (concrete)."""
 
     def __init__(
@@ -1214,7 +1221,8 @@ class Table(_Table):
         """Bind one version: validated, no silent defaults.
 
         ``branch`` shares a ``version`` across sibling streams of one zip
-        (e.g. ``lcg``/``lm`` quadrats): identity is ``(version, branch)``.
+        (e.g. woodland/meadow sub-forms in one survey archive): identity is
+        ``(version, branch)``.
         ``corrections`` is frozen-only (audited patches/drops applied between
         raw fetch and ``map_fn``); a non-empty set on a live source fails.
         ``allow_empty=True`` opts a live source into pruning every row when
@@ -1267,7 +1275,7 @@ class Table(_Table):
         self._order = None
         return DataSource(bound, self)
 
-    def data_source_load_order(self, *sources: _DataSource) -> None:
+    def data_source_load_order(self, *sources: Any) -> None:
         """Pin the load order: exactly the registered set, no silent subsets."""
         ordered: list[_BoundSource] = []
         for s in sources:
@@ -1303,7 +1311,7 @@ class Table(_Table):
             return self._tableset._run_scoped(self, version, pks)
 
 
-class DataSource(_DataSource):
+class DataSource:
     """One source's binding against one table version (concrete)."""
 
     def __init__(self, bound: _BoundSource, table: Table) -> None:

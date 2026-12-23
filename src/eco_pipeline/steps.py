@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
 from eco_pipeline.config import ConfigField, ConfigSpec, StepConfig
 from eco_pipeline.database import RawSlice, RawSliceHandle
+from eco_pipeline.folders import LocalDir
 
 StepMetrics = Mapping[str, int | float | str | bool]
 StepCallable = Callable[..., StepMetrics | None]
@@ -119,7 +123,7 @@ def _callable_accepts(method: Callable[..., Any], name: str) -> bool:
     )
 
 
-def _invoke_live_api(api: Any, target: Any, refresh: bool) -> Any:
+def _invoke_live_api(api: Any, target: Path, refresh: bool) -> Any:
     for method_name in (
         "get_live_sheets_ref_data",
         "get_live_epicollect",
@@ -134,11 +138,40 @@ def _invoke_live_api(api: Any, target: Any, refresh: bool) -> Any:
         return api.fetch(target)
     if hasattr(api, "get_zip"):
         return api.get_zip(target)
+    pull_spec = getattr(api, "pull_spec", None) or getattr(api, "spec", None)
+    pull_adapter = getattr(api, "pull_adapter", None)
+    if callable(pull_adapter) and pull_spec is not None:
+        return pull_adapter(pull_spec).get_zip(target)
     if callable(api):
         if _callable_accepts(api, "refresh"):
             return api(target, refresh=refresh)
         return api(target)
     raise RuntimeError(f"source client {api!r} has no supported live fetch method")
+
+
+def _file_fetched_today(path: Path, today: str) -> bool:
+    """Same-day freshness for single-file targets (envelope date or mtime)."""
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        payload = None
+    if isinstance(payload, Mapping):
+        fetched_at = payload.get("fetched_at")
+        if isinstance(fetched_at, str) and fetched_at:
+            return fetched_at[:10] == today
+    try:
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).date().isoformat()
+    except OSError:
+        return False
+    return mtime == today
+
+
+def _emit_cache_log(cache: Any, code: str, message: str, data: dict[str, Any]) -> None:
+    log = getattr(cache, "_log", None)
+    if log is not None:
+        log.info(code, message, data)
 
 
 def fetch_live_source(
@@ -157,14 +190,35 @@ def fetch_live_source(
             description="Force a fresh live pull even if today's file exists",
         )
     }
+    directory_target = isinstance(target, LocalDir) or getattr(target, "kind", None) == "local_dir"
 
-    def _run(api: Any, target: Any, config: StepConfig) -> StepMetrics:
+    def _run(api: Any, target: Path, config: StepConfig, cache: Any) -> StepMetrics:
         refresh = bool(config["refresh"])
-        if target.is_file() and target.exists() and not refresh:
-            return {"skipped": 1, "path": str(target)}
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _invoke_live_api(api, target, refresh)
-        return {"fetched": 1, "path": str(target)}
+        today = cache.today()
+        if directory_target:
+            dest = target / f"{today}.zip"
+            if dest.exists() and not refresh:
+                _emit_cache_log(
+                    cache,
+                    "FETCH_REUSED_TODAY",
+                    f"reusing {dest.name}",
+                    {"path": str(dest)},
+                )
+                return {"skipped": 1, "path": str(dest)}
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            dest = target
+            if target.is_file() and not refresh and _file_fetched_today(target, today):
+                _emit_cache_log(
+                    cache,
+                    "FETCH_REUSED_TODAY",
+                    f"reusing {dest.name}",
+                    {"path": str(dest)},
+                )
+                return {"skipped": 1, "path": str(dest)}
+            target.parent.mkdir(parents=True, exist_ok=True)
+        _invoke_live_api(api, dest, refresh)
+        return {"fetched": 1, "path": str(dest)}
 
     return Step(
         name=name,

@@ -1,4 +1,4 @@
-"""Cloud folders (Slice 4: transports real; freeze ops land with them).
+"""Cloud folders: provider transports, dev routing and sync control.
 
 Clients register folders; the framework executes syncs. Dev routing is
 decided here (sibling ``<name>-dev`` tree + required ``dev_remote_id``).
@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from eco_pipeline.interfaces import (
-    CloudFolder as _CloudFolder,
     CloudProvider as _CloudProvider,
     SyncType,
 )
@@ -76,6 +75,10 @@ class _LocalAsset:
             rel = Path(rel.parts[0] + "-dev", *rel.parts[1:])
         return self.data_root / rel
 
+    def __fspath__(self) -> str:
+        """Support passing local assets directly to filesystem APIs."""
+        return str(self.resolve())
+
     @property
     def path(self) -> Path:
         """Convenience alias for :meth:`resolve` at the asset's own mode."""
@@ -125,7 +128,7 @@ class LocalDir(_LocalAsset):
     kind = "local_dir"
 
 
-class CloudFolder(_CloudFolder):
+class CloudFolder:
     """Registered folder handle: path resolution, dev routing, sync sides."""
 
     def __init__(

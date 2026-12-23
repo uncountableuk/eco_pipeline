@@ -31,7 +31,6 @@ from eco_pipeline.database import (
     WriteTable,
 )
 from eco_pipeline.folders import LocalDir, LocalFile
-from eco_pipeline.interfaces import TableSet as _TableSetContract
 from eco_pipeline.lock import PipelineLock
 from eco_pipeline.steps import Step, StepMetrics
 
@@ -172,7 +171,7 @@ def _collect_touched_databases(pipeline: Any, workflow: Workflow) -> list[Any]:
             order.append(key)
 
     def visit(asset: Any) -> None:
-        if isinstance(asset, _TableSetContract) or hasattr(asset, "_tables"):
+        if hasattr(asset, "_tables"):
             visit_tableset = asset
             add(getattr(visit_tableset, "database", None) or visit_tableset)
             for table in getattr(visit_tableset, "_tables", {}).values():
@@ -263,16 +262,29 @@ def _write_summary(path: str | Path, summary: Mapping[str, Any]) -> None:
 
 
 def _emit_raw(log: Any, level: str, code: str, message: str, data: dict[str, Any]) -> None:
-    writer = getattr(log, "_write", None)
+    if level == "ERROR":
+        error_method = getattr(log, "error", None)
+        if callable(error_method):
+            try:
+                error_method(code, message, data, raise_error=False)
+            except TypeError:
+                if hasattr(log, "calls"):
+                    log.calls.append(("ERROR", code, message, data))
+                else:
+                    with suppress(Exception):
+                        error_method(code, message, data)
+            return
+        record_error = getattr(log, "record_error", None)
+        if callable(record_error):
+            record_error(code, message, data)
+            return
+        if hasattr(log, "calls"):
+            log.calls.append(("ERROR", code, message, data))
+        return
+    method = "info" if level == "INFO" else "warn"
+    writer = getattr(log, method, None)
     if callable(writer):
-        writer(level, code, message, data)
-        return
-    if level == "ERROR" and hasattr(log, "calls"):
-        log.calls.append(("ERROR", code, message, data))
-        return
-    method = {"INFO": "info", "WARN": "warn", "ERROR": "error"}.get(level, "info")
-    with suppress(Exception):
-        getattr(log, method)(code, message, data)
+        writer(code, message, data)
 
 
 def _emit_failure(log: Any, code: str, message: str, data: dict[str, Any]) -> None:
@@ -300,6 +312,7 @@ class _DbSession:
             self.backup.unlink(missing_ok=True)
         self.conn = sqlite3.connect(str(self.path))
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
 
     def commit(self) -> None:
         if self.conn is not None:
@@ -340,6 +353,7 @@ class WorkflowRunner:
         self.pipeline = pipeline
         self.workflow = workflow
         self.log = pipeline.log
+        self._deferred_shards: list[tuple[Any, Any]] = []
 
     # -- phase helpers ---------------------------------------------------
 
@@ -392,6 +406,28 @@ class WorkflowRunner:
             path = asset.resolve(dev_mode=dev_mode)
             if not path.is_dir():
                 return f"missing directory {asset.asset_id} at {path}"
+            return None
+        if getattr(asset, "is_system_table", False):
+            database = _normalize_database(getattr(asset, "database", None))
+            if database is None:
+                return f"system table {asset.asset_id} has no database"
+            try:
+                with database.read_path() as db_path:
+                    path = Path(db_path)
+                    if not path.exists():
+                        return f"system table {asset.asset_id}: database file not found"
+                    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                    try:
+                        exists = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                            (asset.name,),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    if exists is None:
+                        return f"system table {asset.asset_id} is not initialized"
+            except Exception as exc:
+                return f"system table {asset.asset_id} is not consumable: {exc}"
             return None
         if hasattr(asset, "_tableset") and hasattr(asset, "spec"):
             tableset = asset._tableset
@@ -501,7 +537,10 @@ class WorkflowRunner:
                 session_path = sessions[id(db)].path
                 if session_path is not None:
                     write_path = lambda p=session_path: nullcontext(p)  # noqa: E731
-            return RawSliceHandle(asset, write_path=write_path)
+            connection = None
+            if db is not None and id(db) in sessions:
+                connection = sessions[id(db)].conn
+            return RawSliceHandle(asset, write_path=write_path, connection=connection)
         archive_id = getattr(asset, "archive_id", None)
         if archive_id is not None:
             _, service = self._archive_service(asset, sessions)
@@ -511,22 +550,31 @@ class WorkflowRunner:
                     tableset = _find_archive_tableset(self.pipeline, asset)
                     db = _normalize_database(getattr(tableset, "database", None))
                 write_path = None
+                connection = None
                 if db is not None and id(db) in sessions:
-                    session_path = sessions[id(db)].path
+                    session = sessions[id(db)]
+                    connection = session.conn
+                    session_path = session.path
                     if session_path is not None:
                         write_path = lambda p=session_path: nullcontext(p)  # noqa: E731
-                return MediaWriter(service, write_path=write_path, archive=asset)
+                return MediaWriter(
+                    service,
+                    write_path=write_path,
+                    connection=connection,
+                    deferred_shard_sessions=self._deferred_shards,
+                    archive=asset,
+                )
             return MediaReader(service, archive=asset)
-        if isinstance(asset, _TableSetContract) or hasattr(asset, "_tables"):
+        if hasattr(asset, "_tables"):
             db = _normalize_database(getattr(asset, "database", None) or asset)
             path = self._step_path(db or asset, sessions, read_resources)
             mapping: dict[str, Any] = {}
             if is_output:
-                session = sessions.get(id(db)) if db is not None else None
+                db_session = sessions.get(id(db)) if db is not None else None
                 for table_name, table in getattr(asset, "_tables", {}).items():
                     writer = WriteTable(
                         table,
-                        conn=session.conn if session is not None else None,
+                        conn=db_session.conn if db_session is not None else None,
                         db_path=path,
                         clock=getattr(self.pipeline, "_clock", None),
                         log=self.log,
@@ -546,10 +594,10 @@ class WorkflowRunner:
             db = getattr(asset, "database", None) or getattr(asset._tableset, "database", None)
             path = self._step_path(db or asset._tableset, sessions, read_resources)
             if is_output:
-                session = sessions.get(id(_normalize_database(db))) if db is not None else None
+                db_session = sessions.get(id(_normalize_database(db))) if db is not None else None
                 writer = WriteTable(
                     asset,
-                    conn=session.conn if session is not None else None,
+                    conn=db_session.conn if db_session is not None else None,
                     db_path=path,
                     clock=getattr(self.pipeline, "_clock", None),
                     log=self.log,
@@ -569,6 +617,16 @@ class WorkflowRunner:
                 method = getattr(asset, method_name, None)
                 if callable(method):
                     method(value)
+            bind_runtime = getattr(asset, "bind_runtime", None)
+            if callable(bind_runtime):
+                effective_dev = bool(getattr(asset, "dev_mode", False) or self.pipeline.dev_mode)
+                folders = self.pipeline.cloud_folders
+                preview_root = (
+                    Path(folders[0].local_dir)
+                    if folders
+                    else self.pipeline._data_root / ("drive-dev" if effective_dev else "drive")
+                )
+                bind_runtime(dev_mode=effective_dev, preview_root=preview_root)
             return SheetTabSink(asset)
         return self._bind_source_client(asset)
 
@@ -647,22 +705,28 @@ class WorkflowRunner:
         except sqlite3.Error:
             return 0
 
-    def _collect_keep_manifests(self, step: Step) -> list[tuple[Any, str, list[str]]]:
-        manifests: list[tuple[Any, str, list[str]]] = []
+    def _collect_keep_manifests(self, step: Step) -> list[tuple[Any, str, list[str], Path]]:
+        manifests: list[tuple[Any, str, list[str], Path]] = []
         for asset in step.outputs.values():
             if not isinstance(asset, LocalDir) or asset.folder is None or asset.read_only:
                 continue
             out_dir = asset.resolve(dev_mode=self.pipeline.dev_mode)
-            manifest_path = out_dir / ".keep_manifest.json"
-            if not manifest_path.is_file():
+            if not out_dir.is_dir():
                 continue
-            keep_paths = _validate_keep_manifest(out_dir)
             folder = asset.folder
             root = Path(folder.local_dir).resolve()
-            rel = out_dir.resolve().relative_to(root).as_posix()
-            if rel in ("", "."):
-                continue
-            manifests.append((folder, rel, keep_paths))
+            for manifest_path in sorted(out_dir.rglob(".keep_manifest.json")):
+                manifest_dir = manifest_path.parent
+                keep_paths = _validate_keep_manifest(manifest_dir)
+                try:
+                    rel = manifest_dir.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    raise ValueError(
+                        f"keep manifest {manifest_path} escapes cloud folder {root}"
+                    ) from None
+                if rel in ("", "."):
+                    continue
+                manifests.append((folder, rel, keep_paths, manifest_path))
         return manifests
 
     def _run_step(
@@ -719,8 +783,16 @@ class WorkflowRunner:
                 ephemeral_outputs=ephemeral_outputs,
             )
             metrics = self._validate_metrics(step, step.fn(**kwargs))
+            recreated_views: set[tuple[int, int]] = set()
             for writer in write_tables:
-                writer.finalize(step.name)
+                writer.finalize(step.name, commit=False)
+                table = getattr(writer, "_table", None)
+                tableset = getattr(table, "_tableset", None)
+                if tableset is not None and hasattr(tableset, "_recreate_views_on_conn"):
+                    key = (id(tableset), id(writer.conn))
+                    if key not in recreated_views:
+                        tableset._recreate_views_on_conn(writer.conn)
+                        recreated_views.add(key)
             for session in sessions.values():
                 session.commit()
             quarantine_counts = {
@@ -818,9 +890,13 @@ class WorkflowRunner:
                     folder.provider.sync(logs_dir, folder.remote_id, "push")
                 return
 
-    def _prune_keep_manifests(self, manifests: Sequence[tuple[Any, str, list[str]]]) -> None:
+    def _prune_keep_manifests(self, manifests: Sequence[tuple[Any, ...]]) -> None:
         merged: dict[tuple[int, str], tuple[Any, str, set[str]]] = {}
-        for folder, rel_subdir, keep_paths in manifests:
+        manifest_paths: list[Path] = []
+        for item in manifests:
+            folder, rel_subdir, keep_paths = item[0], item[1], item[2]
+            if len(item) > 3 and isinstance(item[3], Path):
+                manifest_paths.append(item[3])
             key = (id(folder), rel_subdir)
             if key not in merged:
                 merged[key] = (folder, rel_subdir, set(keep_paths))
@@ -828,12 +904,31 @@ class WorkflowRunner:
                 merged[key][2].update(keep_paths)
         for folder, rel_subdir, keep_set in merged.values():
             self.pipeline.prune_remote_dir(folder, rel_subdir, sorted(keep_set))
+        for manifest_path in manifest_paths:
+            with suppress(FileNotFoundError):
+                manifest_path.unlink()
+
+    def _publish_deferred_shards(self) -> None:
+        while self._deferred_shards:
+            handle, ctx = self._deferred_shards.pop(0)
+            ctx.__exit__(None, None, None)
+            publisher = getattr(handle, "publish", None)
+            if not callable(publisher):
+                publisher = getattr(handle, "save", None)
+            if callable(publisher):
+                publisher()
+
+    def _discard_deferred_shards(self) -> None:
+        while self._deferred_shards:
+            _handle, ctx = self._deferred_shards.pop(0)
+            with suppress(Exception):
+                ctx.__exit__(None, None, None)
 
     def _publish_sessions(
         self,
         sessions: list[_DbSession],
         summary: dict[str, Any],
-        manifests: list[tuple[Any, str, list[str]]],
+        manifests: list[tuple[Any, ...]],
     ) -> None:
         for session in sessions:
             session.exit_deferred()
@@ -844,6 +939,7 @@ class WorkflowRunner:
         ]
         if bad:
             raise WorkflowError(f"refusing to publish: database(s) not consumable: {bad}")
+        self._publish_deferred_shards()
         for session in sessions:
             publisher = getattr(session.database, "publish", None)
             if callable(publisher):
@@ -876,10 +972,11 @@ class WorkflowRunner:
             workflow=self.workflow.name,
             clock=getattr(self.pipeline, "_clock", None),
         )
+        self._deferred_shards = []
         sessions: list[_DbSession] = []
         acquired = False
         phase5_done = False
-        manifests: list[tuple[Any, str, list[str]]] = []
+        manifests: list[tuple[Any, ...]] = []
         try:
             configs = self.pipeline._resolve_workflow_configs(self.workflow, overrides)
             missing_required = self.pipeline._missing_required(self.workflow, configs)
@@ -960,16 +1057,22 @@ class WorkflowRunner:
                 for session in sessions:
                     with suppress(Exception):
                         session.unlink_backup()
+            for item in [*manifests, *summary.get("_keep_manifests", [])]:
+                maybe_path = item[3] if len(item) > 3 else None
+                if isinstance(maybe_path, Path):
+                    with suppress(FileNotFoundError):
+                        maybe_path.unlink()
             if not phase5_done:
+                self._discard_deferred_shards()
                 self._push_failure_logs()
             summary["duration_s"] = time.monotonic() - started
             if summary_out is not None:
                 with suppress(Exception):
                     _write_summary(summary_out, summary)
             with suppress(Exception):
-                stream = getattr(self.log, "_stream", None)
-                if stream is not None and not stream.closed:
-                    stream.flush()
+                flusher = getattr(self.log, "flush", None)
+                if callable(flusher):
+                    flusher()
             if acquired:
                 lock.release()
 

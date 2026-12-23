@@ -1,4 +1,4 @@
-"""File-source mechanics (eco#8 Slice-1 remainder): decoding + fetch rules."""
+"""File-source mechanics: decoding + fetch rules."""
 
 import csv
 import zipfile

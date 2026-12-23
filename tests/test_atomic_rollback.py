@@ -1,4 +1,4 @@
-"""Atomic handoff + rebuild equivalence (eco#8 Phase 0 harness).
+"""Atomic handoff + rebuild equivalence.
 
 ``doc/elt/raw-store.md``: failed runs write no batch row (the transaction
 rolls back; ``RUN_FAILED`` in the JSONL is the durable record). Rebuild

@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from eco_pipeline.folders import LocalFile
 from eco_pipeline.google_auth import _close, _read_body, _read_json, _status_code
 from eco_pipeline.interfaces import Clock, FileSource
 
@@ -34,9 +35,11 @@ DEFAULT_BACKOFF_BASE = 0.5
 DEFAULT_BACKOFF_MAX = 8.0
 
 
-def range_a1(tab: str, a1: str = "A:Z") -> str:
-    """Quote a tab name for an A1 range (internal apostrophes doubled)."""
+def range_a1(tab: str, a1: str | None = None) -> str:
+    """Quote a tab name for A1 addressing; no ``a1`` requests the whole tab."""
     escaped = tab.replace("'", "''")
+    if a1 is None:
+        return f"'{escaped}'"
     return f"'{escaped}'!{a1}"
 
 
@@ -69,6 +72,7 @@ class GoogleSheetsWorkbook:
         opener: Callable[..., Any] | None = None,
         base_url: str = SHEETS_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
+        cell_range: str | None = None,
     ) -> None:
         if not isinstance(spreadsheet_id, str) or not spreadsheet_id:
             raise ValueError("GoogleSheetsWorkbook needs a non-empty spreadsheet_id")
@@ -83,6 +87,7 @@ class GoogleSheetsWorkbook:
         self._opener = opener
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self.cell_range = cell_range
 
     @property
     def asset_id(self) -> str:
@@ -133,7 +138,7 @@ class GoogleSheetsWorkbook:
         raise RuntimeError("GoogleSheetsWorkbook needs an auth object with access_token()")
 
     def _batch_get_url(self) -> str:
-        ranges = [range_a1(tab, "A:Z") for tab in self.tabs]
+        ranges = [range_a1(tab, self.cell_range) for tab in self.tabs]
         query = urllib.parse.urlencode(
             [("ranges", value) for value in ranges] + [("valueRenderOption", "FORMATTED_VALUE")],
             quote_via=urllib.parse.quote,
@@ -234,7 +239,7 @@ class BundledJSON(FileSource):
 
     def __init__(
         self,
-        file: str | Path,
+        file: str | Path | LocalFile,
         tab: str,
         header_row: int = 0,
         *,
@@ -243,11 +248,18 @@ class BundledJSON(FileSource):
         super().__init__(folder)
         if header_row < 0:
             raise ValueError("header_row must be a 0-based non-negative index")
-        self.file = Path(file)
+        if isinstance(file, LocalFile):
+            self._file_asset: LocalFile | None = file
+            self.file = Path(file.rel_path)
+        else:
+            self._file_asset = None
+            self.file = Path(file)
         self.tab = tab
         self.header_row = header_row
 
     def _path(self) -> Path:
+        if self._file_asset is not None:
+            return self._file_asset.resolve()
         if self.file.is_absolute() or self.folder is None:
             return self.file
         return self._base_dir() / self.file
@@ -339,7 +351,9 @@ class GoogleSheetTab:
         self.drive_dir = Path(drive_dir) if drive_dir is not None else None
         self.dev_drive_dir = Path(dev_drive_dir) if dev_drive_dir is not None else None
         explicit_preview = dev_preview_dir if dev_preview_dir is not None else preview_dir
+        self._explicit_preview = explicit_preview is not None
         self._preview_dir = Path(explicit_preview) if explicit_preview is not None else None
+        self._runtime_preview_root: Path | None = None
         self.value_input_option = value_input_option
         self._log = log
         self._clock = clock
@@ -392,6 +406,19 @@ class GoogleSheetTab:
     def bind_clock(self, clock: Clock | None) -> GoogleSheetTab:
         """Attach the run clock after construction."""
         self._clock = clock
+        return self
+
+    def bind_runtime(
+        self,
+        *,
+        dev_mode: bool | None = None,
+        preview_root: str | Path | None = None,
+    ) -> GoogleSheetTab:
+        """Bind effective workflow dev mode and an absolute preview root."""
+        if dev_mode is not None:
+            self.dev_mode = bool(dev_mode)
+        if preview_root is not None and not self._explicit_preview:
+            self._runtime_preview_root = Path(preview_root)
         return self
 
     # -- HTTP / retry ----------------------------------------------------
@@ -509,6 +536,8 @@ class GoogleSheetTab:
             base = self.drive_dir
             if self.dev_mode and not base.name.endswith("-dev"):
                 base = base.parent / f"{base.name}-dev"
+        elif self._runtime_preview_root is not None:
+            base = self._runtime_preview_root
         else:
             base = Path("drive-dev")
         return base / "output" / "_sheets_preview" / f"{self.tab_name}.csv"

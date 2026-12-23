@@ -1,9 +1,9 @@
-"""TableSet / Table / Pipeline wiring (eco#8 Phase 3 harness + implementation).
+"""TableSet / Table / Pipeline wiring.
 
 Pins the core loop through the public API: registration validation,
 missing-version guard, transform validation/attribution, emit variant,
 no-op receipt skipping, code-change updates, managed writes + validation,
-views, Slice-2 gates, dev routing, publish guard, ordering, decoder seam.
+views, schema evolution, dev routing, publish guard, ordering, decoder seam.
 """
 
 import json
@@ -250,7 +250,7 @@ def test_view_recreated_around_builds(tmp_path):
             conn.close()
 
 
-def test_slice2_types_now_supported(tmp_path):
+def test_json_and_logical_fk_types_supported(tmp_path):
     pipe, _, _, _ = _pipe(tmp_path)
     tableset = pipe.register_tableset("ts", db_id="ts-db")
     tableset.register_table("j", schema=[FieldSpec("doc", "json")])

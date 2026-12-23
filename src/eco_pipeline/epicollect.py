@@ -182,6 +182,28 @@ class EpicollectProject:
         self._log = log
         return self
 
+    def bind_clock(self, clock: Clock | None) -> EpicollectProject:
+        """Attach the run clock for age-gate decisions."""
+        self._clock = clock
+        return self
+
+    def get_live_epicollect(
+        self,
+        dest_path: Path,
+        *,
+        spec: EpicollectPullSpec | None = None,
+        refresh: bool = False,
+    ) -> Path:
+        """Fetch a configured pull spec into ``dest_path`` (LiveSourceAdapter path)."""
+        del refresh
+        resolved = spec or getattr(self, "pull_spec", None)
+        if resolved is None:
+            raise RuntimeError(
+                "EpicollectProject.get_live_epicollect needs a pull spec:"
+                " pass api=project.pull_adapter(spec) or set project.pull_spec"
+            )
+        return self.pull_adapter(resolved).get_zip(dest_path)
+
     def _emit(self, level: str, code: str, message: str, data: dict[str, Any]) -> None:
         if self._log is None:
             return
@@ -372,6 +394,41 @@ class EpicollectPullAdapter:
     def spec(self) -> EpicollectPullSpec:
         """The declarative pull this adapter replays."""
         return self._spec
+
+    @property
+    def asset_id(self) -> str:
+        refs = ",".join(f"{entry.ref_type}:{entry.ref}" for entry in self._spec.entries)
+        return f"api:epicollect-pull/{self._spec.from_date}/{self._spec.end_date}/{refs}"
+
+    @property
+    def kind(self) -> str:
+        return "api"
+
+    @property
+    def label(self) -> str:
+        return f"Epicollect pull: {self._spec.from_date}..{self._spec.end_date}"
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+        return "\n".join(
+            [
+                f"### {self.label}",
+                "",
+                f"- **Asset ID:** `{self.asset_id}`",
+                f"- **Kind:** `{self.kind}`",
+                f"- **Range:** `{self._spec.from_date}` .. `{self._spec.end_date}`",
+                f"- **Entries:** {', '.join(e.filename for e in self._spec.entries)}",
+            ]
+        )
+
+    def bind_log(self, log: RunLog) -> EpicollectPullAdapter:
+        """Attach the run log to the shared project."""
+        self._project.bind_log(log)
+        return self
+
+    def bind_clock(self, clock: Clock | None) -> EpicollectPullAdapter:
+        """Attach the run clock to the shared project."""
+        self._project.bind_clock(clock)
+        return self
 
     def get_zip(self, dest_path: Path) -> Path:
         """Export every spec entry over the spec range and pack the zip."""

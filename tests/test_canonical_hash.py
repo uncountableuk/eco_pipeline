@@ -1,4 +1,4 @@
-"""Canonical JSON + payload hashing (eco#8 Phase 0 harness).
+"""Canonical JSON + payload hashing.
 
 Pins the staged-raw identity rules from ``doc/elt/raw-store.md``: payloads
 are canonical JSON (sorted keys, compact separators, UTF-8); the stored

@@ -64,7 +64,7 @@ def test_pyproject_public_metadata():
     data = _pyproject()
     project = data["project"]
     assert project["name"] == "eco-pipeline"
-    assert project["version"] == "0.2.1"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", project["version"])
     assert project["license"] == "MIT"
     assert project["requires-python"] == ">=3.14"
     assert project["dependencies"] == []
@@ -92,7 +92,8 @@ def test_community_files_are_public_facing():
     contributing = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     security = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
 
-    assert "pip install git+https://github.com/uncountableuk/eco_pipeline.git@v0.2.1" in readme
+    version = _pyproject()["project"]["version"]
+    assert f"pip install git+https://github.com/uncountableuk/eco_pipeline.git@v{version}" in readme
     assert "doc/elt/" in readme
     assert "stdlib" in readme.lower()
     assert "MIT" in readme
@@ -137,10 +138,15 @@ def test_public_docs_have_no_consumer_specific_references():
     forbidden = ("glorious", "eastleach", "bradwell", "macaroni", "gcg-botanical", "gg_")
     gg_word = re.compile(r"\bgg\b")
     targets = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"]
-    for directory in (REPO_ROOT / "doc", REPO_ROOT / "ai-tools"):
+    for directory in (
+        REPO_ROOT / "doc",
+        REPO_ROOT / "ai-tools",
+        REPO_ROOT / "src",
+        REPO_ROOT / "tests",
+    ):
         if directory.is_dir():
             for path in sorted(directory.rglob("*")):
-                if not path.is_file() or "__pycache__" in path.parts:
+                if not path.is_file() or "__pycache__" in path.parts or path.resolve() == SELF:
                     continue
                 data = path.read_bytes()
                 if b"\0" in data[:1024]:

@@ -644,7 +644,9 @@ def test_steps_builtins_edge_paths(tmp_path):
     target = pipe.local_file("out/live.json")
     target_path = target.resolve()
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text("existing", encoding="utf-8")
+    target_path.write_text(
+        json.dumps({"fetched_at": "2026-01-01T00:00:00+00:00"}), encoding="utf-8"
+    )
     calls: list[str] = []
 
     class _FetchApi:
@@ -948,7 +950,8 @@ def test_workflow_tableset_mapping_sheet_sink_media_reader_and_errors(tmp_path):
 
     def read_items(field: dict[str, ReadTable], report: Path) -> dict[str, int]:
         rows = field["items"].fetch_dicts()
-        assert "v_items" in field
+        view_rows = field["v_items"].fetch_dicts()
+        assert [row["id"] for row in view_rows] == ["A", "B"]
         report.write_text(",".join(row["id"] for row in rows), encoding="utf-8")
         return {"read": len(rows)}
 
@@ -1157,3 +1160,236 @@ def test_workflow_not_consumable_and_failure_log_push(tmp_path):
         call[0] == "to" and call[1] == str(logs_dir) and call[2] == "prod"
         for call in sync_runner.calls
     )
+
+
+def test_fetch_live_source_dated_dir_and_single_file_freshness(tmp_path):
+    pipe, _, _, clock = _pipe(tmp_path)
+    live_dir = pipe.local_dir("pulls")
+    calls: list[Path] = []
+
+    class _ZipApi:
+        asset_id = "api:zip"
+        kind = "api"
+        label = "Zip API"
+
+        def get_zip(self, dest: Path) -> Path:
+            calls.append(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"zip-bytes")
+            return dest
+
+    step = fetch_live_source("get_live", api=_ZipApi(), target=live_dir, default_refresh=False)
+    pipe.register_workflow(Workflow("live_dir", [step]))
+    first = pipe.run_workflow("live_dir")
+    expected = live_dir.resolve() / "2026-01-01.zip"
+    assert calls == [expected]
+    assert first["steps"][0]["metrics"]["fetched"] == 1
+    assert expected.exists()
+    second = pipe.run_workflow("live_dir")
+    assert second["steps"][0]["metrics"]["skipped"] == 1
+    assert calls == [expected]
+    assert "FETCH_REUSED_TODAY" in _log_codes(pipe)
+    third = pipe.run_workflow("live_dir", overrides={"refresh": True})
+    assert third["steps"][0]["metrics"]["fetched"] == 1
+    assert len(calls) == 2
+
+    # LocalFile freshness uses envelope fetched_at or mtime.
+    single = pipe.local_file("inputs/ref.json")
+    single_path = single.resolve()
+    single_path.parent.mkdir(parents=True, exist_ok=True)
+    single_path.write_text(
+        json.dumps({"fetched_at": "2025-12-31T00:00:00+00:00"}), encoding="utf-8"
+    )
+    single_calls: list[Path] = []
+
+    class _FileApi:
+        asset_id = "api:file"
+        kind = "api"
+        label = "File API"
+
+        def fetch(self, dest: Path) -> None:
+            single_calls.append(dest)
+            dest.write_text(
+                json.dumps({"fetched_at": "2026-01-01T00:00:00+00:00"}),
+                encoding="utf-8",
+            )
+
+    pipe.register_workflow(
+        Workflow(
+            "live_file",
+            [fetch_live_source("get_file", api=_FileApi(), target=single)],
+        )
+    )
+    stale = pipe.run_workflow("live_file")
+    assert stale["steps"][0]["metrics"]["fetched"] == 1
+    assert single_calls == [single_path]
+    fresh = pipe.run_workflow("live_file")
+    assert fresh["steps"][0]["metrics"]["skipped"] == 1
+    assert len(single_calls) == 1
+    # Advance clock to next day: same envelope is stale again.
+    clock.tick(86_400)
+    next_day = pipe.run_workflow("live_file")
+    assert next_day["steps"][0]["metrics"]["fetched"] == 1
+    assert len(single_calls) == 2
+
+
+def test_workflow_sheet_tab_inherits_dev_mode_and_data_root_preview(tmp_path):
+    from eco_pipeline.gsheets import GoogleSheetTab
+
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="sheet-dev",
+        dev_mode=True,
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    folder = pipe.register_cloud_folder(
+        FakeProvider(FakeSyncRunner(), "unused"),
+        "gdrive",
+        "prod-remote",
+        dev_remote_id="dev-remote",
+    )
+    tab = GoogleSheetTab(object(), "prod-sheet", "Raw data")  # dev_mode False by default
+
+    def write_sheet(sheet: Any) -> dict[str, int]:
+        result = sheet.write_rows(["id"], [["A"]])
+        assert result["published"] is False
+        return {"sheets": 1}
+
+    pipe.register_workflow(
+        Workflow("sheet_dev", [Step("write_sheet", {}, {"sheet": tab}, write_sheet)])
+    )
+    pipe.run_workflow("sheet_dev")
+    assert tab.dev_mode is True
+    preview = tab._preview_path()
+    expected_root = folder.local_dir / "output" / "_sheets_preview"
+    assert preview == expected_root / "Raw data.csv"
+    assert preview.is_file()
+    assert preview.is_relative_to(tmp_path / "data")
+
+    # No cloud folder registered: preview still stays under data_root, not CWD.
+    pipe2 = Pipeline(
+        tmp_path / "data2",
+        run_label="sheet-dev2",
+        dev_mode=True,
+        release_adapter_factory=FakeReleaseAdapterFactory(tmp_path / "releases2"),
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    tab2 = GoogleSheetTab(object(), "prod-sheet", "Raw data")
+    pipe2.register_workflow(
+        Workflow(
+            "sheet_dev2",
+            [
+                Step(
+                    "write_sheet",
+                    {},
+                    {"sheet": tab2},
+                    lambda sheet: sheet.write_rows(["id"], [["A"]]),
+                )
+            ],
+        )
+    )
+    pipe2.run_workflow("sheet_dev2")
+    assert tab2._preview_path().is_relative_to(tmp_path / "data2")
+
+
+def test_nested_keep_manifests_prune_and_cleanup(tmp_path):
+    pipe, _, runner, _ = _pipe(tmp_path)
+    folder = pipe.register_cloud_folder(
+        FakeProvider(runner, "unused"),
+        "gdrive",
+        "prod",
+        dev_remote_id="dev",
+    )
+    runner.remote_files = {
+        "output/2025/site_reports": ["keep.csv", "stale.csv"],
+        "output/2026/site_reports": ["new.csv"],
+    }
+    output_root = folder.subdir("output")
+
+    def write_reports(out: Path) -> None:
+        year_dir = out / "2025" / "site_reports"
+        year_dir.mkdir(parents=True, exist_ok=True)
+        (year_dir / "keep.csv").write_text("a,b\n", encoding="utf-8")
+        manifest = year_dir / ".keep_manifest.json"
+        manifest.write_text(json.dumps({"version": 1, "paths": ["keep.csv"]}), encoding="utf-8")
+
+    pipe.register_workflow(
+        Workflow(
+            "reports",
+            [Step("write_reports", {}, {"out": output_root}, write_reports)],
+        )
+    )
+    pipe.run_workflow("reports")
+    assert ("delete", "prod", "output/2025/site_reports/stale.csv") in runner.calls
+    assert not any(
+        call[0] == "delete" and call[2].startswith("output/2026/") for call in runner.calls
+    )
+    assert not (output_root.resolve() / "2025" / "site_reports" / ".keep_manifest.json").exists()
+
+    # Failure cleanup removes manifests written by earlier successful steps.
+    def write_manifest(out: Path) -> None:
+        year_dir = out / "2027" / "site_reports"
+        year_dir.mkdir(parents=True, exist_ok=True)
+        (year_dir / ".keep_manifest.json").write_text(
+            json.dumps({"version": 1, "paths": []}), encoding="utf-8"
+        )
+
+    def fail() -> None:
+        raise RuntimeError("later failure")
+
+    pipe.register_workflow(
+        Workflow(
+            "failing_reports",
+            [
+                Step("write_manifest", {}, {"out": output_root}, write_manifest),
+                Step("fail", {}, {}, fail),
+            ],
+        )
+    )
+    with pytest.raises(RuntimeError, match="later failure"):
+        pipe.run_workflow("failing_reports")
+    assert not (output_root.resolve() / "2027" / "site_reports" / ".keep_manifest.json").exists()
+
+
+def test_workflow_reads_database_media_index_system_table(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        frozen=True,
+    )
+    ts.load_all()
+    report = pipe.local_file("output/media_index.txt")
+
+    def inspect_index(media_index: ReadTable, report: Path) -> dict[str, int]:
+        rows = media_index.fetch_dicts()
+        report.write_text(str(len(rows)), encoding="utf-8")
+        return {"rows": len(rows)}
+
+    pipe.register_workflow(
+        Workflow(
+            "inspect",
+            [
+                Step(
+                    "inspect_index",
+                    {"media_index": db.media_index_table},
+                    {"report": report},
+                    inspect_index,
+                )
+            ],
+        )
+    )
+    result = pipe.run_workflow("inspect")
+    assert result["steps"][0]["metrics"] == {"rows": 0}
+    assert report.resolve().read_text(encoding="utf-8") == "0"

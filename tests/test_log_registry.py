@@ -1,4 +1,4 @@
-"""Log-code registry sync (eco#8 Phase 0).
+"""Log-code registry sync.
 
 Every engine code the logging spec documents exists in ``codes.py`` with
 its documented severity; consumer ``<PROJECT>_*`` codes stay outside the

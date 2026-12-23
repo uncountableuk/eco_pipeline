@@ -1,4 +1,4 @@
-"""Live folder transport (Slice 4, folders part): rclone seam + GoogleDrive."""
+"""Folder transport: rclone seam + GoogleDrive."""
 
 import base64
 import json

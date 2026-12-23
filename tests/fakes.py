@@ -1,7 +1,6 @@
-"""Shared in-process doubles for the Slice 1 harness (eco#8 Phase 0).
+"""Shared in-process test doubles.
 
 No network, no subprocess: every seam the engine offers gets a fake here.
-Production doubles arrive with their phases; these fakes pin the seams.
 """
 
 from __future__ import annotations

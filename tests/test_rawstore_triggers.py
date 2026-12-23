@@ -1,4 +1,4 @@
-"""Freeze-trigger backstop (eco#8 Phase 0 harness).
+"""Freeze-trigger backstop.
 
 The three triggers in ``schema.sql`` are the hard backstop behind the
 Python loader: raw SQL against a frozen triple aborts with

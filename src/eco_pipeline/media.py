@@ -1,4 +1,4 @@
-"""Media archive + read side (Slice 3: backfill, serve, retry live).
+"""Media archive + read side: backfill, serve, retry.
 
 ``register_media_archive`` is declarative and factory-built; backfill runs
 as an explicit stage (after the tabular publish); the read side serves
@@ -16,14 +16,13 @@ import shutil
 import sqlite3
 import tempfile
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from eco_pipeline.interfaces import (
     BatchReport,
-    MediaArchive as _MediaArchive,
     MediaResult,
-    MediaService as _MediaService,
     MediaSourceAdapter,
 )
 from eco_pipeline.rawstore import ensure_schema
@@ -46,8 +45,8 @@ def ensure_archive_sql(conn: sqlite3.Connection, sql: str) -> None:
     conn.executescript(sql)
 
 
-class MediaArchive(_MediaArchive):
-    """Configured archive handle (shards derive via the factory in Slice 3)."""
+class MediaArchive:
+    """Configured archive handle with factory-built shards."""
 
     def __init__(
         self,
@@ -153,15 +152,25 @@ class _ShardWriter:
 
     Opening a shard is what publishes it (on ``write_path`` exit), so holding
     exactly one open writer per touched shard turns N photo publishes into one
-    publish per shard. Sizes are tracked in memory (initial stat + added
-    payload bytes); the target seq always accepts at least one blob before a
-    seal check, so rollover can never spin on fresh/empty shards.
+    publish per shard. In workflow mode ``defer_publish=True`` keeps the write
+    context open and records it for deferred publishing.
     """
 
-    def __init__(self, archive: MediaArchive, seq: int) -> None:
+    def __init__(
+        self,
+        archive: MediaArchive,
+        seq: int,
+        *,
+        defer_publish: bool = False,
+        deferred_sessions: list[tuple[Any, Any]] | None = None,
+    ) -> None:
         self._archive = archive
         self.seq = seq
         self._ctx: Any = None
+        self._handle: Any = None
+        self._deferred = False
+        self._defer_publish = defer_publish
+        self._deferred_sessions = deferred_sessions
         self.conn: sqlite3.Connection | None = None
         self.blobs = 0
         self.added = 0
@@ -173,11 +182,21 @@ class _ShardWriter:
         conn = self.conn
         if self._ctx is None or conn is None:
             handle = self._archive.archive_handle(self.seq)
-            ctx = handle.write_path()
+            self._handle = handle
+            if self._defer_publish:
+                try:
+                    ctx = handle.write_path(defer_publish=True)
+                    self._deferred = True
+                except TypeError:
+                    ctx = handle.write_path()
+                    self._deferred = False
+            else:
+                ctx = handle.write_path()
             path = ctx.__enter__()
             self._ctx = ctx
             self.initial = Path(path).stat().st_size if Path(path).exists() else 0
             conn = sqlite3.connect(str(path))
+            conn.execute("PRAGMA busy_timeout = 5000")
             try:
                 ensure_archive_schema(conn)
             except Exception:
@@ -204,7 +223,7 @@ class _ShardWriter:
         return self.initial + self.added
 
     def close(self) -> None:
-        """Commit, close, and publish once (no-op when never opened)."""
+        """Commit and close the shard; publish immediately unless deferred."""
         if self._ctx is None:
             return
         ctx, self._ctx = self._ctx, None
@@ -213,7 +232,10 @@ class _ShardWriter:
                 self.conn.close()
                 self.conn = None
         finally:
-            ctx.__exit__(None, None, None)
+            if self._deferred and self._deferred_sessions is not None:
+                self._deferred_sessions.append((self._handle, ctx))
+            else:
+                ctx.__exit__(None, None, None)
 
 
 class _ShardSet:
@@ -224,10 +246,15 @@ class _ShardSet:
         archive: MediaArchive,
         seqs: list[int],
         sealed: set[int],
+        *,
+        defer_publish: bool = False,
+        deferred_sessions: list[tuple[Any, Any]] | None = None,
     ) -> None:
         self._archive = archive
         self.seqs = list(seqs)
         self._sealed = sealed
+        self._defer_publish = defer_publish
+        self._deferred_sessions = deferred_sessions
         self._readers: dict[int, sqlite3.Connection | None] = {}
         self._writers: dict[int, _ShardWriter] = {}
 
@@ -282,7 +309,12 @@ class _ShardSet:
             self.seqs.append(seq)
         writer = self._writers.get(seq)
         if writer is None:
-            writer = _ShardWriter(self._archive, seq)
+            writer = _ShardWriter(
+                self._archive,
+                seq,
+                defer_publish=self._defer_publish,
+                deferred_sessions=self._deferred_sessions,
+            )
             self._writers[seq] = writer
         writer.store(name, digest, data, stored_at)
         if writer.size > self._archive.max_archive_bytes:
@@ -311,8 +343,30 @@ class _ShardSet:
         return reports
 
 
-class MediaService(_MediaService):
-    """Read side + backfill against one tableset DB (Slice 3).
+@contextmanager
+def _media_db_conn(
+    service: MediaService,
+    *,
+    connection: sqlite3.Connection | None,
+    write_path: Any,
+) -> Any:
+    if connection is not None:
+        yield connection, False
+        return
+    owner = service._tableset._handle
+    cm = write_path() if write_path is not None else owner.write_path()
+    with cm as db_path:
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        try:
+            yield conn, True
+        finally:
+            conn.close()
+
+
+class MediaService:
+    """Read side + backfill against one tableset DB.
 
     Backfill order honours the publish rule: archive shards are written
     through their own handles first; the main-DB index lands last, so a
@@ -559,6 +613,9 @@ class MediaService(_MediaService):
         max_age_days: int | None = None,
         export_new_dir: str | Path | None = None,
         _write_path: Any = None,
+        _connection: sqlite3.Connection | None = None,
+        _commit: bool = True,
+        _deferred_shard_sessions: list[tuple[Any, Any]] | None = None,
     ) -> BatchReport:
         """Fetch pending blobs into size-rolling shards; never fails the run.
 
@@ -580,13 +637,11 @@ class MediaService(_MediaService):
         log = self._tableset._log
         clock_now = self._tableset._clock.utcnow().isoformat()
         code_commit = self._tableset._code_commit
-        write_ctx = (
-            _write_path() if _write_path is not None else self._tableset._handle.write_path()
-        )
-        with write_ctx as db_path:
-            conn = sqlite3.connect(str(db_path))
+        with _media_db_conn(self, connection=_connection, write_path=_write_path) as (
+            conn,
+            owns_conn,
+        ):
             try:
-                conn.execute("PRAGMA foreign_keys = ON")
                 ensure_schema(conn)
                 if names is None:
                     placeholders_in = ", ".join(["?"] * len(only_statuses))
@@ -629,7 +684,13 @@ class MediaService(_MediaService):
                     return BatchReport(batch_id=None, kind="media", tables_affected=[])
                 placeholders = self._register_placeholders(conn, archive)
                 seqs = self._discover_seqs(conn, archive)
-                shards = _ShardSet(archive, seqs, self._sealed)
+                shards = _ShardSet(
+                    archive,
+                    seqs,
+                    self._sealed,
+                    defer_publish=_deferred_shard_sessions is not None,
+                    deferred_sessions=_deferred_shard_sessions,
+                )
                 attached = downloaded = flagged = missing = retried = 0
                 try:
                     for name in wanted:
@@ -674,7 +735,8 @@ class MediaService(_MediaService):
                 ).lastrowid
                 if batch_id is None:
                     raise RuntimeError("media batch INSERT produced no rowid")
-                conn.commit()
+                if _commit or owns_conn:
+                    conn.commit()
                 log.info(
                     "MEDIA_BACKFILL_COMPLETE",
                     f"media backfill: {attached + downloaded} stored",
@@ -689,8 +751,6 @@ class MediaService(_MediaService):
             except Exception:
                 conn.rollback()
                 raise
-            finally:
-                conn.close()
 
     def _backfill_one(
         self,

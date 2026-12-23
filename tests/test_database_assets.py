@@ -25,6 +25,7 @@ from eco_pipeline.database import (
 from eco_pipeline.folders import LocalDir, LocalFile
 from eco_pipeline.interfaces import FieldSpec
 from eco_pipeline.pipeline import Pipeline
+from eco_pipeline.rawstore import ensure_schema
 from tests.fakes import (
     FakeProvider,
     FakeReleaseAdapterFactory,
@@ -402,3 +403,95 @@ def test_database_and_handles_edge_paths(tmp_path):
 
     sink = SheetTabSink(_Tab())
     assert sink.tab_name == "Report"
+
+
+def test_database_media_index_table_asset(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    asset = db.media_index_table
+    assert asset.asset_id == "db:records/table:media_index"
+    assert asset.kind == "table" and asset.is_system_table is True
+    assert asset.database is db
+    assert [field.name for field in asset.spec] == [
+        "media_id",
+        "name",
+        "status",
+        "archive_name",
+        "blob_hash",
+        "last_attempt_at",
+        "captured_at",
+    ]
+    assert "media_index" in asset.describe_markdown()
+    # Ensure schema exists, then read the system table through ReadTable.
+    db_path = db.active_db_path()
+    assert db_path is not None
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        ensure_schema(conn)
+    reader = ReadTable(asset, db_path=db_path)
+    assert reader.fetch_dicts() == []
+    reader.close()
+    assert table.name == "items"
+
+
+def test_ensure_schema_does_not_commit_or_rerun_ddl_on_initialized_connection():
+    conn = sqlite3.connect(":memory:")
+    try:
+        ensure_schema(conn)
+        conn.execute("CREATE TABLE tx_probe (id TEXT)")
+        conn.commit()
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO tx_probe VALUES ('pending')")
+        ensure_schema(conn)
+        conn.rollback()
+        assert conn.execute("SELECT COUNT(*) FROM tx_probe").fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+def test_write_table_bulk_replace_and_transaction_rollback(tmp_path):
+    from eco_pipeline.rawstore import INGEST_BATCH_ROWS
+
+    pipe, _, _, _ = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table = ts.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("n", "int"),
+        ],
+    )
+    db_path = db.active_db_path()
+    assert db_path is not None
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        writer = WriteTable(table, conn=conn, clock=pipe._clock)
+        # initialize schema and commit before testing rollback
+        _ = writer.conn
+        conn.commit()
+        rows = [{"id": f"R{i:05d}", "n": i} for i in range(INGEST_BATCH_ROWS + 25)]
+        writer.replace_rows(rows)
+        conn.rollback()
+        assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (0,)
+        writer2 = WriteTable(table, conn=conn, clock=pipe._clock)
+        writer2.replace_rows(rows)
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (len(rows),)
+        writer2.upsert_rows(
+            [
+                {"id": "R00000", "n": 999},
+                {"id": "NEW", "n": 5},
+            ]
+        )
+        assert writer2._updated == 1 and writer2._inserted == len(rows) + 1
+        receipt = writer2.finalize("bulk", commit=False)
+        assert receipt is not None
+        conn.rollback()
+        assert conn.execute("SELECT COUNT(*) FROM batches").fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (len(rows),)
+    finally:
+        conn.close()

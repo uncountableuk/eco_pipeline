@@ -1,10 +1,7 @@
-"""RawStore: staged raw layer (Phase 2 target).
+"""RawStore: staged raw layer.
 
 Owns the staged-raw tables and the normative load rule. Takes an active
 connection (the Pipeline owns ``write_path()``); never publishes alone.
-
-Phase 1 ships the schema application plus the pure canonicalisation
-helpers; :class:`RawStore` itself lands in Phase 2.
 """
 
 from __future__ import annotations
@@ -15,6 +12,7 @@ import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +29,6 @@ from eco_pipeline.runlog import RunLog
 INGEST_BATCH_ROWS = 5000
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 _SEEN_PKS_BIND_LIMIT = 900
-
-_STUB = "eco#8 Phase 2: RawStore implementation"
 
 
 class EmptyLiveSourceError(RuntimeError):
@@ -91,9 +87,46 @@ def _section_sql(text: str, name: str) -> str:
     return tail
 
 
+_REQUIRED_SCHEMA_OBJECTS = (
+    "versions",
+    "bindings",
+    "batches",
+    "batch_tables",
+    "raw",
+    "raw_quarantine",
+    "media_placeholders",
+    "media_index",
+    "trg_raw_no_insert_frozen",
+    "trg_raw_no_update_frozen",
+    "trg_raw_no_delete_frozen",
+)
+
+
+@lru_cache(maxsize=1)
+def _main_schema_sql() -> str:
+    return _section_sql(SCHEMA_PATH.read_text(encoding="utf-8"), "main")
+
+
+def _schema_present(conn: sqlite3.Connection) -> bool:
+    placeholders = ", ".join(["?"] * len(_REQUIRED_SCHEMA_OBJECTS))
+    rows = conn.execute(
+        f"SELECT name FROM sqlite_master WHERE name IN ({placeholders})",  # noqa: S608 - allowlisted
+        _REQUIRED_SCHEMA_OBJECTS,
+    ).fetchall()
+    return len({row[0] for row in rows}) == len(_REQUIRED_SCHEMA_OBJECTS)
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Apply the canonical main-database DDL (``schema.sql``) idempotently."""
-    ensure_schema_sql(conn, _section_sql(SCHEMA_PATH.read_text(encoding="utf-8"), "main"))
+    """Apply the canonical main-database DDL (``schema.sql``) idempotently.
+
+    On an already-initialized database this is a fast, non-committing check:
+    ``executescript`` implicitly commits, so it must not run inside a caller's
+    open transaction.
+    """
+    if _schema_present(conn):
+        _migrate_media_index(conn)
+        return
+    ensure_schema_sql(conn, _main_schema_sql())
     _migrate_media_index(conn)
 
 
