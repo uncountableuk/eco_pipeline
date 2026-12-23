@@ -219,7 +219,77 @@ Complete endpoint list:
 
 ## 6. Client Custom Tab API & Declarative `UIBlock` Kit
 
-### 6.1 Registration & Context
+### 6.1 Registration & Context Contract
+
+```python
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+RenderFn = Callable[["DashboardContext"], Sequence[UIBlock]]
+ImageProvider = Callable[["DashboardContext"], bytes]
+ActionHandler = Callable[["DashboardContext", Mapping[str, Any]], "ActionOutcome"]
+
+
+@dataclass(frozen=True)
+class ActionOutcome:
+    """Optional response payload for a custom ActionForm submission."""
+
+    blocks: tuple[UIBlock, ...] = ()
+    message: str = ""
+    refresh: bool = False
+
+
+@dataclass(frozen=True)
+class DashboardTab:
+    """Declarative client tab registered via `pipe.register_dashboard_tab(...)`."""
+
+    tab_id: str                                  # stable URL slug, e.g. "example-overview"
+    title: str
+    render_fn: RenderFn
+    image_providers: Mapping[str, ImageProvider] = field(default_factory=dict)
+    action_handlers: Mapping[str, ActionHandler] = field(default_factory=dict)
+    default: bool = False                        # at most one default tab
+
+
+class DashboardContext:
+    """Read-only active-mode view passed to tab renderers/providers/handlers."""
+
+    @property
+    def pipeline(self) -> Pipeline: ...
+
+    @property
+    def dev_mode(self) -> bool: ...
+
+    @property
+    def site_config(self) -> SiteConfig: ...
+
+    def database_path(self, db_name: str) -> Path:
+        """Active-mode path for a registered Database (prod or .dev_sandbox)."""
+        ...
+
+    def open_database_ro(self, db_name: str) -> sqlite3.Connection:
+        """Read-only (`?mode=ro`) connection to a registered Database."""
+        ...
+
+    def list_downloads(self, asset_id: str) -> list[DownloadItem]:
+        """Traversal-safe download entries for a registered LocalFile/LocalDir asset."""
+        ...
+```
+
+Wiring:
+- `GET /tabs/<tab_id>` calls `tab.render_fn(ctx)` and renders the returned
+  `UIBlock`s (`ImageCard.image_id` values must exist in
+  `tab.image_providers`).
+- `GET /images/<tab_id>/<image_id>` calls
+  `tab.image_providers[image_id](ctx)` and streams the PNG/JPEG/SVG bytes
+  (`404` when unknown).
+- `POST /tabs/<tab_id>/action/<action_id>` validates submitted fields against
+  the matching `ActionForm.fields` (`ConfigField`), calls
+  `tab.action_handlers[action_id](ctx, values)`, and renders the returned
+  `ActionOutcome` (blocks/message/refresh).
+- `default=True` selects the landing tab (only one tab may be default).
 
 ```python
 def register_example_tab(pipe: Pipeline) -> None:
@@ -227,29 +297,24 @@ def register_example_tab(pipe: Pipeline) -> None:
         DashboardTab(
             tab_id="example-overview",
             title="Example Overview",
-            default=True,
-            render=lambda ctx: (
+            render_fn=lambda ctx: (
                 WorkflowActionBar(shortcuts=[
                     WorkflowShortcut(workflow="refresh-reference-data",
                                      label="Refresh Reference Data"),
                 ]),
                 MetricGrid(metrics=[
-                    Metric(label="Open quarantined rows", value=str(ctx.quarantine_count()),
-                           tone="warn"),
+                    Metric(label="Mode", value="DEV" if ctx.dev_mode else "PRODUCTION"),
                 ]),
                 ImageGallery(cards=[
                     ImageCard(image_id="season-chart", title="Season Chart",
                               caption="Generated from the local mart"),
                 ]),
             ),
+            image_providers={"season-chart": render_season_chart_png},
+            action_handlers={"acknowledge": acknowledge_followup},
         )
     )
 ```
-
-`DashboardContext` exposes the active pipeline, `dev_mode`, `SiteConfig`,
-`ConfigStore`, read-only database access helpers, `RunLog` access, and
-registered tab images. `default=True` selects the landing tab (only one tab
-may be default).
 
 ### 6.2 Complete `UIBlock` Catalogue (`eco_pipeline.dashboard.blocks`)
 

@@ -118,11 +118,18 @@ Pipeline (SiteConfig: org_name, client_repo, eco_pipeline_repo, logo_path, rules
 ```
 
 `Table` schemas are `FieldSpec` lists (`str`, `int`, `float`, `bool`, `date`,
-`datetime`, `json`, nullable, logical `fk`, `on_orphan`). `TableSet` supports
-`register_table(...)` and `register_view(name, sql)` for read-only SQL views
-consumed like tables. Purely local assets outside any synced `CloudFolder` —
-or static repository directories — are declared with `pipe.local_file(...)` /
-`pipe.local_dir(...)` and use the same `LocalFile`/`LocalDir` types.
+`datetime`, `json`, `media_ref`, nullable, logical `fk`, `on_orphan`).
+`TableSet` supports `register_table(...)` and
+`register_view(name, sql)` for read-only SQL views consumed like tables.
+Purely local assets outside any synced `CloudFolder` — or static repository
+directories — are declared with
+`pipe.local_file(rel_path, *, repo_static: Path | str | None = None)` /
+`pipe.local_dir(rel_path, *, repo_static: Path | str | None = None)` and use
+the same `LocalFile`/`LocalDir` types. When `repo_static` is provided, the
+asset resolves read-only to `Path(repo_static)` in **both** `dev_mode=False`
+and `dev_mode=True` (never rewritten to a `<name>-dev` data-root path), so
+Git-tracked static repository assets (e.g. report branding images) are shared
+across prod and dev modes.
 
 ### 4.2 Local Sandbox Parity
 
@@ -388,8 +395,19 @@ class Step:
   `raw` into standard tables via the orchestrator.
 - `steps.archive_media(name, *, database, media_archive,
   default_max_age_days=None, export_new_dir=None)` — media backfill/retry
-  step. Declares `config={"max_media_age_days": ConfigField(...)}` (and
-  `export_new_dir` is detailed in blueprint `005`).
+  step. Declares
+  `config={"max_media_age_days": ConfigField("max_media_age_days", "int", default=default_max_age_days, ...)}`
+  and, at execution time, injects the resolved `StepConfig` value into
+  `MediaService.backfill(..., max_age_days=<resolved value>)`. The engine
+  forwards the effective `max_age_days` to the media source adapter
+  (`MediaSourceAdapter.download(name, dest, captured_at=..., max_age_days=...)`;
+  legacy adapters without the keyword keep their construction-time gate) so a
+  runtime `--set max_media_age_days=...` override reaches the live adapter
+  even when wrapped by a local-seed adapter. Wrappers must delegate
+  `max_age_days` to their wrapped live adapter and remain exempt from
+  age-skipping for local seed hits (return the seeded file before applying the
+  age gate). Adapters must always fetch when `captured_at` is missing or
+  unparseable. (`export_new_dir` is detailed in blueprint `005`.)
 
 ### 6.3 `Workflow` & Static Sub-Workflow Flattening
 
@@ -448,12 +466,24 @@ ephemeral_outputs=False, strict_quarantine=False)`:
    valid rows proceed), validate/commit `WriteTable` outputs with automatic
    `batches(kind='transform', ok=1)` receipts, emit `span_end` with metrics
    and discard them.
-5. **Phase 5 — Guarded Publish & Unconditional Cloud Push:**
+5. **Phase 5 — Guarded Publish, Unconditional Cloud Push & Scoped Output Pruning:**
    only after all steps succeed: verify each touched database
    `is_consumable()`; in `dev_mode=False`, publish touched media shards first
-   then touched databases once; push every registered `CloudFolder`
-   (`folder.push()` — prod remote in prod, dev remote in dev); emit
-   `WORKFLOW_COMPLETED (INFO)`.
+   then touched databases once; push every registered `CloudFolder` with full
+   folder contents (`folder.push(include_deferred=True)` — prod remote in
+   prod, dev remote in dev; workflow completion owns publishing, so no
+   `deferred_subdirs` exclusion remains at Phase 5 and the legacy
+   `deferred_subdirs` knob may be retired or ignored at workflow completion).
+   After pushing, perform **scoped remote output pruning** for each report
+   step's owned output directory: a step retains a keep-set (convention:
+   `<out_dir>/.keep_manifest.json` containing
+   `{"version": 1, "paths": ["relative/path", ...]}` relative to that
+   directory) listing every active output path for the scope this run owns,
+   and the runner calls `pipe.prune_remote_dir(folder, <folder-relative
+   subdir>, keep_paths)` strictly within that subdir. Running a single-year
+   report or a standalone report therefore prunes only its own directory and
+   never touches unbuilt years or sibling report directories under `output/`.
+   Emit `WORKFLOW_COMPLETED (INFO)`.
 6. **Phase 6 — `finally` Failure Log Flush & Lock Release:**
    close `RunLog`; if aborted before Phase 5 and `logs_dir` is inside a
    registered `CloudFolder`, best-effort push `logs_dir` only so `RUN_FAILED`
@@ -583,7 +613,8 @@ def produce_summary_report(
 | `src/eco_pipeline/google_auth.py` & `gsheets.py` | **New** | Stdlib `GoogleOAuth` refresh + secret redaction; `GoogleSheetsWorkbook`, `BundledJSON`, `GoogleSheetTab`. |
 | `src/eco_pipeline/config.py` & `cache.py` | **New** | `SiteConfig`, `ConfigField`, `StepConfig`, `ConfigStore`, `StepCache` (blueprint `003`). |
 | `src/eco_pipeline/database.py`, `tables.py` & `folders.py` | **New / Modify** | `Database` ⊃ `TableSet` ⊃ `Table` (retaining `register_tableset` compatibility), `LocalFile`/`LocalDir`, auto-default `github_repo` from `SiteConfig`. |
-| `src/eco_pipeline/steps.py`, `workflow.py`, `cli.py` & `describe.py` | **New** | `Step`, `Workflow`, six-phase `WorkflowRunner`, network-free `stage_raw`, CLI, Markdown/Mermaid `.describe()`. |
+| `src/eco_pipeline/media.py` | **Modify** | Propagate runtime `max_age_days` through `MediaService.backfill(..., max_age_days=...)` / adapter calls; preserve local-seed age-gate exemption contract. |
+| `src/eco_pipeline/steps.py`, `workflow.py`, `cli.py` & `describe.py` | **New** | `Step`, `Workflow`, six-phase `WorkflowRunner` (including `include_deferred=True` push and scoped keep-set remote pruning), network-free `stage_raw`, CLI, Markdown/Mermaid `.describe()`. |
 | `src/eco_pipeline/codes.py`, `tests/test_log_registry.py`, `doc/elt/*.md`, `scripts/ai-tools/sync_skills.py` | **Modify** | Register Wave 2 log codes (`RAW_MIRROR_PRUNED`, `RECORD_CORRECTION_APPLIED`, `GSHEETS_WORKBOOK_FETCHED`, `GSHEETS_TAB_PUBLISHED`, `SHEET_PUBLISH_SKIPPED_DEV`, `WORKFLOW_STARTED`, `WORKFLOW_COMPLETED`, `CONFIG_UPDATED`), recursive `src.rglob("*.py")` AST scan, reconcile public `doc/elt/*.md` and generic skills, port read-only fresh-checkout `sync_skills.py --check` + CI `make sync-check`. |
 
 ### Testing & gates

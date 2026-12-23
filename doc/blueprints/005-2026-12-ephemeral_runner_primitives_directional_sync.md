@@ -126,15 +126,19 @@ Add `MediaReader.blob_hash(ref: int | str) -> str | None`:
 
 ### 6.2 Active Keep-Set Manifest (`.keep_manifest.json`)
 
-- When a report step owns a `LocalDir` output and skips cached items, it
-  writes `<out_dir>/.keep_manifest.json` (excluded from `rclone copy`)
-  listing all active relative output paths — both newly created and
-  cache-skipped.
+Blueprint `002` Phase 5 already defines scoped keep-set remote pruning for
+step-owned output directories using `<out_dir>/.keep_manifest.json`. Wave 4
+extends that mechanism to ephemeral cache mode:
+
+- When a report step owns a `LocalDir` output and skips cached items under
+  `--ephemeral-outputs`, it still writes `<out_dir>/.keep_manifest.json`
+  (excluded from `rclone copy`) listing all active relative output paths —
+  both newly created and cache-skipped.
 - During Phase 5, `WorkflowRunner` reads the manifest and passes the keep-list
   to `pipe.prune_remote_dir(...)`, which removes remote paths inside the
   synced subdir that are absent from the keep-list.
 - This prunes renamed/deleted outputs while guaranteeing cache-skipped outputs
-  that remain on the remote are never deleted.
+  that remain on the remote and were not recreated locally are never deleted.
 - Manifest format: JSON object with at least
   `{"version": 1, "paths": ["relative/path", ...]}`; paths are validated to be
   relative, normalized, and inside the local output root.
