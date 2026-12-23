@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -203,3 +204,282 @@ def test_bundled_json_missing_tab_header_and_bad_envelope(tmp_path):
         list(BundledJSON(bad, "T").load_records())
     with pytest.raises(ValueError, match="0-based"):
         BundledJSON(path, "T", header_row=-1)
+
+
+def _metadata(sheet_id: int = 42, title: str = "Report") -> _Response:
+    return _Response(
+        payload={
+            "sheets": [
+                {
+                    "properties": {
+                        "sheetId": sheet_id,
+                        "title": title,
+                        "gridProperties": {"rowCount": 100, "columnCount": 39},
+                    }
+                }
+            ]
+        }
+    )
+
+
+def _tab(**kwargs: Any) -> tuple[Any, _Opener]:
+    from eco_pipeline.gsheets import GoogleSheetTab
+
+    opener = kwargs.pop(
+        "opener",
+        _Opener([_metadata(), _Response(payload={}), _Response(payload={})]),
+    )
+    sleeps: list[float] = kwargs.pop("sleeps", [])
+    defaults: dict[str, Any] = {
+        "auth": _Auth(),
+        "spreadsheet_id": "prod-sheet",
+        "tab_name": "Report",
+        "opener": opener,
+        "sleep": sleeps.append if sleeps is not None else None,
+    }
+    defaults.update(kwargs)
+    return GoogleSheetTab(**defaults), opener
+
+
+def test_google_sheet_tab_write_rows_payloads_and_log(tmp_path):
+    log = FakeLog()
+    tab, opener = _tab(log=log)
+    result = tab.write_rows(["Species", "Latin"], [["Grass A", "Latin A"], ["Herb B", "Latin B"]])
+    assert result["published"] is True
+    assert result["rows"] == 2 and result["columns"] == 2
+    assert result["row_count"] == 3 and result["column_count"] == 2
+    assert len(opener.calls) == 3
+
+    meta_req, _ = opener.calls[0]
+    assert meta_req.get_method() == "GET"
+    assert meta_req.full_url == (
+        "https://sheets.googleapis.com/v4/spreadsheets/prod-sheet"
+        "?fields=sheets.properties(sheetId,title,gridProperties)"
+    )
+
+    values_req, _ = opener.calls[1]
+    assert values_req.get_method() == "PUT"
+    assert values_req.full_url == (
+        "https://sheets.googleapis.com/v4/spreadsheets/prod-sheet/values/"
+        "%27Report%27%21A1?valueInputOption=USER_ENTERED"
+    )
+    assert values_req.get_header("Authorization") == "Bearer sheets-access-token-value"
+    assert values_req.get_header("Content-type") == "application/json; charset=utf-8"
+    assert json.loads(values_req.data.decode("utf-8")) == {
+        "majorDimension": "ROWS",
+        "values": [["Species", "Latin"], ["Grass A", "Latin A"], ["Herb B", "Latin B"]],
+    }
+
+    resize_req, _ = opener.calls[2]
+    assert resize_req.get_method() == "POST"
+    assert resize_req.full_url == (
+        "https://sheets.googleapis.com/v4/spreadsheets/prod-sheet:batchUpdate"
+    )
+    assert json.loads(resize_req.data.decode("utf-8")) == {
+        "requests": [
+            {
+                "updateSheetProperties": {
+                    "properties": {
+                        "sheetId": 42,
+                        "gridProperties": {"rowCount": 3, "columnCount": 2},
+                    },
+                    "fields": "gridProperties.rowCount,gridProperties.columnCount",
+                }
+            }
+        ]
+    }
+    assert log.codes() == ["GSHEETS_TAB_PUBLISHED"]
+
+
+def test_google_sheet_tab_caches_sheet_id_and_supports_raw(tmp_path):
+    tab, opener = _tab(value_input_option="RAW")
+    tab.write_rows(["H"], [["a"]])
+    tab.write_rows(["H"], [["b"]])
+    assert len(opener.calls) == 5  # one metadata GET + two writes per call
+    values_url = opener.calls[3][0].full_url
+    assert "valueInputOption=RAW" in values_url
+
+
+def test_google_sheet_tab_missing_tab_fails_loudly():
+    opener = _Opener(
+        [
+            _Response(
+                payload={
+                    "sheets": [
+                        {"properties": {"sheetId": 1, "title": "Other"}},
+                        {"properties": {"sheetId": 2, "title": "Second"}},
+                    ]
+                }
+            )
+        ]
+    )
+    tab, _ = _tab(opener=opener)
+    with pytest.raises(
+        RuntimeError, match=r"tab 'Report' not found.*available: \['Other', 'Second'\]"
+    ):
+        tab.write_rows(["H"], [["v"]])
+    assert len(opener.calls) == 1
+
+
+def test_google_sheet_tab_quotes_tab_range_and_empty_rows_blank_first():
+    opener = _Opener(
+        [_metadata(title="Surveyor's Notes"), _Response(payload={}), _Response(payload={})]
+    )
+    tab, _ = _tab(tab_name="Surveyor's Notes", opener=opener)
+    result = tab.write_rows(["Only"], [])
+    assert result["row_count"] == 2 and result["column_count"] == 1
+    assert len(opener.calls) == 4
+    blank_req = opener.calls[1][0]
+    assert blank_req.get_method() == "PUT"
+    assert blank_req.full_url == (
+        "https://sheets.googleapis.com/v4/spreadsheets/prod-sheet/values/"
+        "%27Surveyor%27%27s%20Notes%27%21A2%3AA2?valueInputOption=USER_ENTERED"
+    )
+    assert json.loads(blank_req.data.decode("utf-8"))["values"] == [[""]]
+    main_req = opener.calls[2][0]
+    assert "%27Surveyor%27%27s%20Notes%27%21A1" in main_req.full_url
+    assert json.loads(main_req.data.decode("utf-8"))["values"] == [["Only"]]
+    assert opener.calls[3][0].get_method() == "POST"
+
+
+def test_google_sheet_tab_shrinks_wide_columns_and_uses_last_col():
+    headers = [f"c{i}" for i in range(18)]
+    opener = _Opener(
+        [
+            _metadata(),
+            _Response(payload={}),
+            _Response(payload={}),
+            _Response(payload={}),
+        ]
+    )
+    tab, _ = _tab(opener=opener)
+    tab.write_rows(headers, [])
+    blank_url = opener.calls[1][0].full_url
+    assert "%21A2%3AR2" in blank_url
+    resize = json.loads(opener.calls[3][0].data.decode("utf-8"))
+    props = resize["requests"][0]["updateSheetProperties"]["properties"]
+    assert props["gridProperties"] == {"rowCount": 2, "columnCount": 18}
+    assert resize["requests"][0]["updateSheetProperties"]["fields"] == (
+        "gridProperties.rowCount,gridProperties.columnCount"
+    )
+
+
+def test_google_sheet_tab_retries_429_and_5xx_with_bounded_backoff():
+    sleeps: list[float] = []
+    opener = _Opener(
+        [
+            _Response(status=429),
+            _metadata(),
+            _Response(status=503),
+            _Response(payload={}),
+            _Response(payload={}),
+        ]
+    )
+    tab, _ = _tab(opener=opener, sleeps=sleeps, backoff_base=1.0, backoff_max=2.0)
+    result = tab.write_rows(["H"], [["v"]])
+    assert result["published"] is True
+    assert sleeps == [1.0, 1.0]
+    assert len(opener.calls) == 5
+
+
+def test_google_sheet_tab_retry_exhausted_and_nonretryable():
+    sleeps: list[float] = []
+    opener = _Opener([_Response(status=429) for _ in range(5)])
+    tab, _ = _tab(opener=opener, sleeps=sleeps, max_attempts=4, backoff_base=3.0, backoff_max=4.0)
+    with pytest.raises(RuntimeError, match="HTTP 429"):
+        tab.write_rows(["H"], [])
+    assert len(opener.calls) == 4
+    assert sleeps == [3.0, 4.0, 4.0]
+
+    opener2 = _Opener([_Response(status=404)])
+    tab2, _ = _tab(opener=opener2, sleeps=[])
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        tab2.write_rows(["H"], [])
+    assert len(opener2.calls) == 1
+
+
+def test_google_sheet_tab_dev_preview_never_touches_production(tmp_path):
+    log = FakeLog()
+    opener = _Opener([])
+    tab, _ = _tab(log=log, opener=opener, dev_mode=True, drive_dir=tmp_path / "drive")
+    result = tab.write_rows(["Species", "Note"], [["Grass", "line1\nline2"]])
+    assert result["published"] is False and result["dev_mode"] is True
+    assert opener.calls == []
+    preview = tmp_path / "drive-dev" / "output" / "_sheets_preview" / "Report.csv"
+    assert Path(result["preview_path"]) == preview
+    assert preview.exists()
+    text = preview.read_text(encoding="utf-8")
+    assert "Species,Note" in text and "Grass" in text and "line1\nline2" in text
+    assert log.codes() == ["SHEET_PUBLISH_SKIPPED_DEV"]
+    assert "prod-sheet" not in preview.read_text(encoding="utf-8")
+
+
+def test_google_sheet_tab_dev_preview_with_explicit_paths(tmp_path):
+    tab, opener = _tab(
+        dev_mode=True,
+        dev_preview_dir=tmp_path / "preview",
+    )
+    result = tab.write_rows(["H"], [])
+    assert opener.calls == []
+    assert Path(result["preview_path"]) == tmp_path / "preview" / "Report.csv"
+    assert (tmp_path / "preview" / "Report.csv").exists()
+
+    tab2, _ = _tab(dev_mode=True, dev_drive_dir=tmp_path / "devdrive")
+    result2 = tab2.write_rows(["H"], [["v"]])
+    assert Path(result2["preview_path"]) == (
+        tmp_path / "devdrive" / "output" / "_sheets_preview" / "Report.csv"
+    )
+
+
+def test_google_sheet_tab_dev_spreadsheet_id_routes_http_to_dev():
+    log = FakeLog()
+    opener = _Opener([_metadata(sheet_id=7), _Response(payload={}), _Response(payload={})])
+    tab, _ = _tab(
+        log=log,
+        opener=opener,
+        dev_mode=True,
+        dev_spreadsheet_id="dev-sheet",
+    )
+    result = tab.write_rows(["H"], [["v"]])
+    assert result["published"] is True and result["spreadsheet_id"] == "dev-sheet"
+    urls = [request.full_url for request, _ in opener.calls]
+    assert all("prod-sheet" not in url for url in urls)
+    assert all("dev-sheet" in url for url in urls)
+    assert log.codes() == ["GSHEETS_TAB_PUBLISHED"]
+
+
+def test_google_sheet_tab_asset_spec_surface_and_validation(tmp_path):
+    from eco_pipeline.gsheets import GoogleSheetTab
+
+    tab, _ = _tab()
+    assert tab.kind == "gsheet"
+    assert tab.asset_id == "gsheet:prod-sheet/Report"
+    assert tab.label == "Google Sheet: Report"
+    md = tab.describe_markdown()
+    assert "prod-sheet" in md and "USER_ENTERED" in md
+    dev = GoogleSheetTab(
+        auth=_Auth(),
+        spreadsheet_id="prod",
+        tab_name="Report",
+        dev_mode=True,
+        dev_preview_dir=tmp_path / "preview",
+    )
+    assert "preview" in dev.describe_markdown()
+    with pytest.raises(ValueError, match="tab_name"):
+        GoogleSheetTab(_Auth(), "prod", "")
+    with pytest.raises(ValueError, match="spreadsheet_id"):
+        GoogleSheetTab(_Auth(), "", "Report")
+    with pytest.raises(ValueError, match="value_input_option"):
+        GoogleSheetTab(_Auth(), "prod", "Report", value_input_option="BAD")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_attempts"):
+        GoogleSheetTab(_Auth(), "prod", "Report", max_attempts=0)
+    with pytest.raises(RuntimeError, match="auth object"):
+        GoogleSheetTab(object(), "prod", "Report", opener=_Opener()).write_rows(["H"], [])
+
+
+def test_google_sheet_tab_mapping_rows_and_aliases(tmp_path):
+    opener = _Opener([_metadata(), _Response(payload={}), _Response(payload={})])
+    tab, _ = _tab(opener=opener)
+    tab.write(["A", "B"], [{"A": "x", "B": "y"}])
+    payload = json.loads(opener.calls[1][0].data.decode("utf-8"))
+    assert payload["values"] == [["A", "B"], ["x", "y"]]
