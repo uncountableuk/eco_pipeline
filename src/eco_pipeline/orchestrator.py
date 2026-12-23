@@ -568,7 +568,10 @@ def run_table_transform(
                 )
         staged = [(spk, payload) for (spk, payload) in staged if spk not in superseded]
         staged_by_spk = {spk: payload for (spk, payload) in staged}
+        raw_slice_pks = {spk for (spk, _payload) in staged_by_version[(version, branch)]}
         inputs = [{**json.loads(payload), "__source_pk__": spk} for (spk, payload) in staged]
+        passed_pks: set[str] = set()
+        failed_pks: set[str] = set()
 
         def _trap(
             index: int,
@@ -579,6 +582,7 @@ def run_table_transform(
             _by_spk: dict[str, str] = staged_by_spk,
             _version: str = version,
             _branch: str = branch,
+            _failed_pks: set[str] = failed_pks,
         ) -> None:
             """Quarantine one mapped row (trap (c)); the caller skips it.
 
@@ -590,6 +594,8 @@ def run_table_transform(
             serialised instead of misattributing ``_staged[index]``.
             """
             nonlocal quarantined
+            if spk is not None:
+                _failed_pks.add(spk)
             if spk is not None and spk in _by_spk:
                 payload = _by_spk[spk]
                 offender_spk: str | None = spk
@@ -718,7 +724,29 @@ def run_table_transform(
                         continue
                     _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
                 seen_target_pks.add(target_key)
+            if spk is not None:
+                passed_pks.add(spk)
             proposed.append(row)
+
+        # Prune stale TRANSFORM_VALIDATION_FAILED quarantine rows for this
+        # slice: keys no longer in raw (upstream deletion) or keys that
+        # passed validation on this run are resolved and leave the queue.
+        stale_rows = conn.execute(
+            "SELECT quarantine_id, source_pk FROM raw_quarantine"
+            " WHERE table_id = ? AND version_id = ? AND branch_id = ?"
+            " AND error_code = 'TRANSFORM_VALIDATION_FAILED' AND source_pk IS NOT NULL",
+            (table_id, version, branch),
+        ).fetchall()
+        stale_ids = [
+            quarantine_id
+            for (quarantine_id, spk) in stale_rows
+            if spk not in raw_slice_pks or (spk in passed_pks and spk not in failed_pks)
+        ]
+        if stale_ids:
+            conn.executemany(
+                "DELETE FROM raw_quarantine WHERE quarantine_id = ?",
+                [(quarantine_id,) for quarantine_id in stale_ids],
+            )
 
     if quarantined:
         log.warn(

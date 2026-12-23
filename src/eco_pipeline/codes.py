@@ -60,6 +60,7 @@ ENGINE_CODES: dict[str, str] = {
     "TRANSFORM_SCOPED": "INFO",
     "LOG_PRUNED": "INFO",
     "PRUNE_REMOTE": "INFO",
+    "RAW_MIRROR_PRUNED": "INFO",
 }
 
 

@@ -30,8 +30,13 @@ from eco_pipeline.runlog import RunLog
 
 INGEST_BATCH_ROWS = 5000
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+_SEEN_PKS_BIND_LIMIT = 900
 
 _STUB = "eco#8 Phase 2: RawStore implementation"
+
+
+class EmptyLiveSourceError(RuntimeError):
+    """Circuit breaker: an empty live export would wipe an existing slice."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,7 @@ class RawLoad:
     hash_exclude: Sequence[str] = field(default_factory=tuple)
     decoder: Callable[[Any], list[dict[str, Any]]] | None = None
     frozen: bool = False
+    allow_empty: bool = False
 
 
 def canonical_json(payload: Mapping[str, Any]) -> str:
@@ -250,6 +256,69 @@ def _validate_pk(table: str, version: str, raw: Any, ordinal: int) -> str:
     return text
 
 
+def _prune_unseen_raw(
+    conn: sqlite3.Connection, table: str, version: str, branch: str, seen: set[str]
+) -> list[str]:
+    """Delete live-slice raw rows whose source_pk was not seen upstream.
+
+    Returns the deleted source_pks in sorted order. Large ``seen`` sets are
+    staged in a transaction-scoped TEMP table so SQLite's bind-parameter
+    limit is never hit.
+    """
+    slice_sql = "FROM raw WHERE table_id = ? AND version_id = ? AND branch_id = ?"
+    params = (table, version, branch)
+    deleted_pks: list[str]
+    if not seen:
+        deleted_pks = [
+            row[0]
+            for row in conn.execute(
+                f"SELECT source_pk {slice_sql} ORDER BY source_pk",
+                params,
+            ).fetchall()
+        ]
+        if deleted_pks:
+            conn.execute(f"DELETE {slice_sql}", params)
+        return deleted_pks
+    if len(seen) > _SEEN_PKS_BIND_LIMIT:
+        conn.execute("DROP TABLE IF EXISTS temp._seen_pks")
+        conn.execute("CREATE TEMP TABLE _seen_pks (spk TEXT PRIMARY KEY)")
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO _seen_pks (spk) VALUES (?)",
+                [(pk,) for pk in sorted(seen)],
+            )
+            select_sql = (
+                f"SELECT source_pk {slice_sql}"  # noqa: S608 - allowlisted
+                " AND source_pk NOT IN (SELECT spk FROM _seen_pks) ORDER BY source_pk"
+            )
+            deleted_pks = [row[0] for row in conn.execute(select_sql, params).fetchall()]
+            if deleted_pks:
+                conn.execute(
+                    f"DELETE {slice_sql}"  # noqa: S608 - allowlisted
+                    " AND source_pk NOT IN (SELECT spk FROM _seen_pks)",
+                    params,
+                )
+        finally:
+            conn.execute("DROP TABLE IF EXISTS temp._seen_pks")
+        return deleted_pks
+    seen_sorted = sorted(seen)
+    placeholders = ", ".join(["?"] * len(seen_sorted))
+    not_in = f"source_pk NOT IN ({placeholders})"
+    deleted_pks = [
+        row[0]
+        for row in conn.execute(
+            f"SELECT source_pk {slice_sql} AND {not_in} ORDER BY source_pk",
+            (*params, *seen_sorted),
+        ).fetchall()
+    ]
+    if deleted_pks:
+        conn.execute(
+            f"DELETE {slice_sql} AND {not_in}",
+            (*params, *seen_sorted),
+        )
+    return deleted_pks
+
+
 class RawStore:
     """Staged-raw loader over an active connection (normative load rule)."""
 
@@ -297,7 +366,8 @@ class RawStore:
             return batch_id
 
         inserted = updated = skipped_ballast = skipped_identical = 0
-        rejected_frozen = quarantined = 0
+        rejected_frozen = quarantined = deleted = 0
+        deleted_pks: list[str] = []
         overwrote: list[dict] = []
         quarantined_rows: list[dict] = []
         tables: list[str] = []
@@ -343,11 +413,18 @@ class RawStore:
                 skipped_identical += counts["skipped_identical"]
                 rejected_frozen += counts["rejected_frozen"]
                 quarantined += counts["quarantined"]
+                deleted += counts["deleted"]
+                deleted_pks.extend(counts["deleted_pks"])
                 overwrote.extend(counts["overwrote"])
                 quarantined_rows.extend(counts["quarantined_rows"])
-                if counts["inserted"] or counts["updated"] or counts["quarantined"]:
+                if (
+                    counts["inserted"]
+                    or counts["updated"]
+                    or counts["quarantined"]
+                    or counts["deleted"]
+                ):
                     active.add(src.table)
-            mutating = inserted > 0 or updated > 0 or quarantined > 0
+            mutating = inserted > 0 or updated > 0 or quarantined > 0 or deleted > 0
             if mutating:
                 batch_id = _ensure_batch()
                 for table in sorted(active):
@@ -359,6 +436,8 @@ class RawStore:
                     "tables": tables,
                     "overwrote": overwrote,
                     "quarantined": quarantined,
+                    "deleted": deleted,
+                    "deleted_pks": deleted_pks,
                 }
                 if batch_detail:
                     detail.update(batch_detail)
@@ -388,6 +467,7 @@ class RawStore:
             skipped_ballast=skipped_ballast,
             skipped_identical=skipped_identical,
             rejected_frozen=rejected_frozen,
+            deleted=deleted,
         )
 
     @staticmethod
@@ -519,6 +599,8 @@ class RawStore:
             "skipped_frozen": False,
             "overwrote": [],
             "quarantined_rows": [],
+            "deleted": 0,
+            "deleted_pks": [],
         }
         if frozen == 1 and src.frozen:
             # Already-frozen package under a frozen scope: skip
@@ -529,6 +611,17 @@ class RawStore:
             # mistaken frozen=False scope below.
             counts["skipped_frozen"] = True
             return counts
+
+        live_mirror = frozen == 0 and not src.frozen and src.merge_policy != "append_only"
+        if live_mirror:
+            # Clear prior ingest-stage quarantine for this slice before
+            # streaming so resolved/deleted null-PK defects clear themselves;
+            # genuinely bad rows in the new stream re-quarantine below.
+            conn.execute(
+                "DELETE FROM raw_quarantine WHERE table_id = ? AND version_id = ?"
+                " AND branch_id = ? AND error_code != 'TRANSFORM_VALIDATION_FAILED'",
+                (src.table, src.version, src.branch),
+            )
 
         ballast_exclude: list[str] = [src.version, *later_versions]
         placeholders = ", ".join(["?"] * len(ballast_exclude))
@@ -675,6 +768,37 @@ class RawStore:
                 )
         _flush()
 
+        if live_mirror:
+            existing = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM raw WHERE table_id = ? AND version_id = ?"
+                    " AND branch_id = ?",
+                    (src.table, src.version, src.branch),
+                ).fetchone()[0]
+            )
+            if ordinal == 0 and existing > 0 and not src.allow_empty:
+                raise EmptyLiveSourceError(
+                    f"empty live source for {src.table}/{src.version}/{src.branch or '-'}:"
+                    f" {existing} existing rows would be pruned (pass allow_empty=True"
+                    " to prune intentionally)"
+                )
+            pruned = _prune_unseen_raw(conn, src.table, src.version, src.branch, seen)
+            counts["deleted"] = len(pruned)
+            counts["deleted_pks"] = pruned
+            if pruned and self._log is not None:
+                self._log.info(
+                    "RAW_MIRROR_PRUNED",
+                    f"pruned {len(pruned)} deleted records from"
+                    f" {src.table}/{src.version}/{src.branch or '-'}",
+                    {
+                        "table": src.table,
+                        "version": src.version,
+                        "branch": src.branch,
+                        "deleted": len(pruned),
+                        "deleted_pks": pruned,
+                    },
+                )
+
         # Frozen-version accounting (the scope-frozen short-circuit returns
         # before streaming, so reaching here with frozen == 1 means a
         # mistaken frozen=False scope rejected every row).
@@ -712,6 +836,7 @@ class RawStore:
 
 __all__ = [
     "INGEST_BATCH_ROWS",
+    "EmptyLiveSourceError",
     "RawLoad",
     "RawStore",
     "SystemClock",

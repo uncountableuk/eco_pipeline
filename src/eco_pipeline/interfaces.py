@@ -80,6 +80,7 @@ class BatchReport:
     skipped_ballast: int = 0
     skipped_identical: int = 0
     rejected_frozen: int = 0
+    deleted: int = 0
 
 
 @dataclass(frozen=True)
