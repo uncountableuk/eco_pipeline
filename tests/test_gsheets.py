@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 
-from eco_pipeline.gsheets import BundledJSON, GoogleSheetsWorkbook, range_a1
+from eco_pipeline.gsheets import (
+    BundledJSON,
+    GoogleSheetsWorkbook,
+    GoogleSheetTab,
+    _column_letter,
+    range_a1,
+)
 from tests.fakes import FakeLog, ManualClock
 
 
@@ -483,3 +492,209 @@ def test_google_sheet_tab_mapping_rows_and_aliases(tmp_path):
     tab.write(["A", "B"], [{"A": "x", "B": "y"}])
     payload = json.loads(opener.calls[1][0].data.decode("utf-8"))
     assert payload["values"] == [["A", "B"], ["x", "y"]]
+
+
+class _HybridOpener:
+    def __init__(self, items: list[Any]) -> None:
+        self.items = list(items)
+        self.calls: list[tuple[Any, float]] = []
+
+    def __call__(self, request: Any, timeout: float = 30.0) -> Any:
+        self.calls.append((request, timeout))
+        item = self.items.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+class _RaisingOpener:
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+        self.calls: list[tuple[Any, float]] = []
+
+    def __call__(self, request: Any, timeout: float = 30.0) -> Any:
+        self.calls.append((request, timeout))
+        raise self._exc
+
+
+class _GetTokenAuth:
+    def __init__(self, token: str = "fallback-token-value") -> None:  # noqa: S107 - fixture
+        self.token = token
+
+    def get_access_token(self) -> str:
+        return self.token
+
+
+def test_column_letter_helper_edges():
+    assert _column_letter(0) == "A"
+    assert _column_letter(1) == "A"
+    assert _column_letter(26) == "Z"
+    assert _column_letter(27) == "AA"
+
+
+def test_workbook_binding_bearer_fallback_and_no_clock():
+    payload = _batch_payload([[["h"], ["v"]]])
+    log = FakeLog()
+    wb = GoogleSheetsWorkbook(
+        _GetTokenAuth(), "id", "Tab", opener=_Opener([_Response(payload=payload)])
+    )
+    assert wb.bind_log(log) is wb
+    clock = ManualClock(datetime(2026, 12, 23, 10, 0, tzinfo=UTC))
+    assert wb.bind_clock(clock) is wb
+    env = wb.fetch_envelope()
+    assert env["fetched_at"] == "2026-12-23T10:00:00+00:00"
+    assert log.codes() == ["GSHEETS_WORKBOOK_FETCHED"]
+
+    wb2 = GoogleSheetsWorkbook(
+        _GetTokenAuth(), "id", "Tab", opener=_Opener([_Response(payload=payload)])
+    )
+    env2 = wb2.fetch_envelope()
+    assert datetime.fromisoformat(env2["fetched_at"]).tzinfo is not None
+
+
+def test_workbook_http_errors_and_row_shape_normalization(tmp_path):
+    http_error = urllib.error.HTTPError(
+        "https://sheets.googleapis.com/x", 403, "Forbidden", {}, io.BytesIO(b"denied")
+    )
+    with pytest.raises(RuntimeError, match="HTTP 403: denied"):
+        _workbook(opener=_RaisingOpener(http_error))[0].fetch_envelope()
+    with pytest.raises(RuntimeError, match="offline"):
+        _workbook(opener=_RaisingOpener(urllib.error.URLError("offline")))[0].fetch_envelope()
+    with pytest.raises(RuntimeError, match="slow"):
+        _workbook(opener=_RaisingOpener(TimeoutError("slow")))[0].fetch_envelope()
+
+    payload = {
+        "valueRanges": [
+            {"values": "not-a-list"},
+            {"values": [{"a": 1, "b": 2}, "scalar"]},
+        ]
+    }
+    wb, _ = _workbook(tabs=["A", "B"], opener=_Opener([_Response(payload=payload)]))
+    env = wb.fetch_envelope()
+    assert env["tabs"]["A"] == []
+    assert env["tabs"]["B"] == [[1, 2], ["scalar"]]
+
+    target_dir = tmp_path / "outdir"
+    target_dir.mkdir()
+    wb2, _ = _workbook(
+        tabs=["A"],
+        opener=_Opener([_Response(payload=_batch_payload([[["h"], ["v"]]]))]),
+    )
+    written = wb2.fetch(target_dir)
+    assert written == target_dir / "ref_data.json"
+    assert written.exists()
+
+
+def test_bundled_json_relative_folder_and_envelope_shape_errors(tmp_path):
+    _envelope(tmp_path, {"T": [["h"], ["v"]]})
+    folder = SimpleNamespace(local_dir=tmp_path)
+    assert list(BundledJSON("ref_data.json", "T", folder=folder).load_records()) == [{"h": "v"}]
+
+    bad_tabs = tmp_path / "bad_tabs.json"
+    bad_tabs.write_text(json.dumps({"tabs": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="no tabs object"):
+        list(BundledJSON(bad_tabs, "T").load_records())
+
+    bad_rows = tmp_path / "bad_rows.json"
+    bad_rows.write_text(json.dumps({"tabs": {"T": "not-a-list"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="list of rows"):
+        list(BundledJSON(bad_rows, "T").load_records())
+
+    bad_header = tmp_path / "bad_header.json"
+    bad_header.write_text(json.dumps({"tabs": {"T": ["not-a-list"]}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="header row must be a list"):
+        list(BundledJSON(bad_header, "T").load_records())
+
+    mixed_rows = _envelope(tmp_path, {"T": [["h"], "skip-me", ["v"]]})
+    assert list(BundledJSON(mixed_rows, "T").load_records()) == [{"h": "v"}]
+
+
+def test_tab_binding_describe_bearer_and_preview_fallback(tmp_path):
+    tab = GoogleSheetTab(
+        _GetTokenAuth(),
+        "prod",
+        "Report",
+        dev_mode=True,
+        dev_spreadsheet_id="dev-sheet",
+        dev_preview_dir=tmp_path / "preview",
+    )
+    md = tab.describe_markdown()
+    assert "Dev spreadsheet" in md and "dev-sheet" in md
+    log = FakeLog()
+    assert tab.bind_log(log) is tab
+    assert tab.bind_clock(ManualClock()) is tab
+    tab._backoff_base = 0
+    tab._backoff(0, 429)  # no sleep when delay <= 0
+
+    fallback = GoogleSheetTab(_Auth(), "prod", "Report", dev_mode=True)
+    assert fallback._preview_path() == (
+        Path("drive-dev") / "output" / "_sheets_preview" / "Report.csv"
+    )
+
+    opener = _Opener([_metadata(), _Response(payload={}), _Response(payload={})])
+    live_tab, _ = _tab(auth=_GetTokenAuth(), opener=opener)
+    assert live_tab.write_rows(["H"], [["v"]])["published"] is True
+    assert opener.calls[0][0].get_header("Authorization") == "Bearer fallback-token-value"
+
+
+def test_tab_send_json_http_error_retry_and_failures():
+    sleeps: list[float] = []
+    http_error = urllib.error.HTTPError(
+        "https://sheets.googleapis.com/x", 503, "Unavailable", {}, io.BytesIO(b"try-again")
+    )
+    opener = _HybridOpener([http_error, _metadata(), _Response(payload={}), _Response(payload={})])
+    tab, _ = _tab(opener=opener, sleeps=sleeps)
+    assert tab.write_rows(["H"], [["v"]])["published"] is True
+    assert sleeps == [0.5]
+
+    terminal = urllib.error.HTTPError(
+        "https://sheets.googleapis.com/x", 400, "Bad", {}, io.BytesIO(b"nope")
+    )
+    tab2, _ = _tab(opener=_HybridOpener([terminal]))
+    with pytest.raises(RuntimeError, match="HTTP 400: nope"):
+        tab2.write_rows(["H"], [])
+
+    tab3, _ = _tab(opener=_HybridOpener([urllib.error.URLError("offline")]))
+    with pytest.raises(RuntimeError, match="offline"):
+        tab3.write_rows(["H"], [])
+
+    tab4, _ = _tab(opener=_HybridOpener([TimeoutError("slow")]))
+    with pytest.raises(RuntimeError, match="slow"):
+        tab4.write_rows(["H"], [])
+
+    tab5, _ = _tab(opener=_Opener([]))
+    tab5._max_attempts = 0
+    with pytest.raises(RuntimeError, match="after 0 attempts"):
+        tab5.write_rows(["H"], [])
+
+
+def test_tab_metadata_shape_and_sheet_id_errors():
+    tab, _ = _tab(opener=_Opener([_Response(payload={})]))
+    with pytest.raises(RuntimeError, match="no sheets list"):
+        tab.write_rows(["H"], [])
+
+    opener = _Opener(
+        [
+            _Response(
+                payload={
+                    "sheets": [
+                        {"properties": None},
+                        "garbage",
+                        {"properties": {"title": "Report", "sheetId": 9}},
+                    ]
+                }
+            ),
+            _Response(payload={}),
+            _Response(payload={}),
+        ]
+    )
+    tab2, _ = _tab(opener=opener)
+    assert tab2.write_rows(["H"], [["v"]])["sheet_id"] == 9
+
+    tab3, _ = _tab(
+        opener=_Opener(
+            [_Response(payload={"sheets": [{"properties": {"title": "Report", "sheetId": "bad"}}]})]
+        )
+    )
+    with pytest.raises(RuntimeError, match="no integer sheetId"):
+        tab3.write_rows(["H"], [["v"]])
