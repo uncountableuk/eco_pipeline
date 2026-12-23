@@ -354,17 +354,19 @@ class WorkflowRunner:
         for db in touched:
             if not getattr(db, "publish_to_github", False):
                 continue
-            if getattr(db, "factory_injected", False):
+            repo = getattr(db, "code_repo_path", None)
+            if getattr(db, "factory_injected", False) and repo is None:
                 continue
-            repo = getattr(db, "code_repo_path", None) or "."
+            repo = repo or "."
             if not _GitInspector(repo).is_clean():
                 raise DirtyGitRepoError(f"refusing to run workflow from dirty tree: {repo}")
         for archive in archives:
             if not getattr(archive, "publish_to_github", False):
                 continue
-            if getattr(archive, "factory_injected", False):
+            repo = getattr(archive, "code_repo_path", None)
+            if getattr(archive, "factory_injected", False) and repo is None:
                 continue
-            repo = getattr(archive, "code_repo_path", None) or "."
+            repo = repo or "."
             if not _GitInspector(repo).is_clean():
                 raise DirtyGitRepoError(f"refusing to run workflow from dirty tree: {repo}")
 
