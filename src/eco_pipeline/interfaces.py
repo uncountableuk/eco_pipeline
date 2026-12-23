@@ -24,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from eco_pipeline.corrections import CorrectionSet
+
 FieldType = Literal["int", "float", "str", "bool", "date", "datetime", "media_ref", "json"]
 MediaStatus = Literal["pending", "present", "placeholder", "missing"]
 BatchKind = Literal["ingest", "transform", "migration", "media", "freeze"]
@@ -80,6 +82,7 @@ class BatchReport:
     skipped_ballast: int = 0
     skipped_identical: int = 0
     rejected_frozen: int = 0
+    deleted: int = 0
 
 
 @dataclass(frozen=True)
@@ -561,6 +564,8 @@ class Table:
         branch: str = "",
         hash_exclude: Sequence[str] = (),
         decoder: Callable | None = None,
+        corrections: CorrectionSet | None = None,
+        allow_empty: bool = False,
         frozen: bool,
     ) -> DataSource:
         raise NotImplementedError(_STUB)

@@ -82,6 +82,12 @@ Dev mode uses `{db}.parent/.dev_sandbox/{db_id}.dev.sqlite`: semi-
 permanent across runs, skips every Git check, never syncs, never
 publishes.
 
+`LocalReleaseAdapter` (local-only tablesets, `publish_to_github=False`)
+mirrors the same sandbox contract with `dev_mode=True`: reads and writes
+route to the same `.dev_sandbox/<db_id>.dev.sqlite`, seeded
+copy-on-write from the local production `.sqlite` when present, with
+`resync()`/`purge()` and no mutation of production local data.
+
 ## Inspection & recovery
 
 ```python

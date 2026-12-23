@@ -35,7 +35,8 @@ pipe.media_archive("survey-media") -> MediaArchive
 ```python
 t.register_data_source(version="ec5-package-4", source=ZippedCSV(folder, zip_file=..., csv_file=...),
                        map_fn=..., pk_rule=..., merge_policy="first_version_wins",
-                       on_error="fail", hash_exclude=[...], frozen=True) -> DataSource
+                       on_error="fail", hash_exclude=[...], corrections=None,
+                       allow_empty=False, frozen=True) -> DataSource
 t.data_source_load_order(src1, src2)   # default: registration order
 t.load_all_data_sources()              # ordered replay -> raw landing -> transform -> standard
 src.is_frozen(); src.source.load_records()
@@ -43,11 +44,13 @@ src.is_frozen(); src.source.load_records()
 
 - Each source lands rows in `raw` (`(table, version, source_pk)`, latest-only, hash-gated,
   frozen-triggered — the raw discipline is unchanged), then its `map_fn` produces **whatever
-  the table needs**: 1:1 rows, filtered subsets, fan-outs, aggregations. No 1:1 enforcement,
-  no engine `corrections`/`exclusions` — those live in client factory code that generates
-  `map_fn`s. `map_fn` receives `(rows)` or `(rows, emit)`; `emit` is an orchestrator-supplied
-  callback bound to `RunLog` (structured client annotations without breaking purity —
-  no DB, no network inside `map_fn`).
+  the table needs**: 1:1 rows, filtered subsets, fan-outs, aggregations. No 1:1 enforcement;
+  filtering/exclusions stay in client factory code that generates `map_fn`s. Frozen records
+  accept an audited `corrections=CorrectionSet([...])` (patches/drops applied before `map_fn`;
+  rejected on live sources), and live sources accept `allow_empty=True` to opt into pruning
+  an empty upstream export. `map_fn` receives `(rows)` or `(rows, emit)`; `emit` is an
+  orchestrator-supplied callback bound to `RunLog` (structured client annotations without
+  breaking purity — no DB, no network inside `map_fn`).
 - `__source_pk__` is injected into every input dict and **should** be preserved on outputs
   (lineage + error attribution); where a mapping legitimately drops it, the offender
   itself is quarantined (`source_pk` NULL) with the ordinal cited in `error_detail`.

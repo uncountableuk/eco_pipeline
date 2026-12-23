@@ -120,9 +120,9 @@ class TableBinding:   # one source's contract against one table (no corrections/
                                                            # unknown names fail loudly
     decoder: Callable[[Any], list[dict]] | None = None  # optional, non-CSV/JSON members
 ```
-(`corrections`/`exclusions` are **not** engine concepts — client factories bake them into
-generated `map_fn`s. `pk_rule`/`map_fn`/`hash_exclude` arrive per data-source registration;
-see `tables.md`.)
+(`exclusions` stay client `map_fn` logic; frozen-record `corrections` are a declarative
+engine seam on `Table.register_data_source` — see `transform-orchestrator.md`.
+`pk_rule`/`map_fn`/`hash_exclude` arrive per data-source registration; see `tables.md`.)
 
 @dataclass(frozen=True)
 class BatchReport:
@@ -131,6 +131,7 @@ class BatchReport:
     tables_affected: list[str]   # [] for media-only receipts (never satisfies the predicate)
     inserted: int = 0; updated: int = 0
     skipped_ballast: int = 0; skipped_identical: int = 0; rejected_frozen: int = 0
+    deleted: int = 0          # live-mirror pruned raw rows
 ```
 
 Built-in decoders: CSV/TSV (`csv`, `encoding="utf-8-sig"`, string-verbatim) and JSON/NDJSON.
@@ -146,21 +147,37 @@ for table in scope: for version in table order (registration, or data_source_loa
     if versions.frozen = 1: SKIP whole package (log HASH_IDENTICAL_SKIP, reason=already_frozen)
     upsert bindings row from registration (member, hash_exclude, merge_policy, on_error):
         drift on a frozen (table, version) -> FAIL (frozen contracts can't change silently)
+    live mirror (frozen=False, merge_policy != "append_only", slice not frozen):
+        delete prior raw_quarantine rows for this slice where
+            error_code != 'TRANSFORM_VALIDATION_FAILED'
     stream + decode rows (stdlib only; FileSource may yield lazily; loader batches
         executemany ~5k rows per txn chunk — never materializes millions of rows)
     for row:
         spk = pk_rule(row); null/empty/whitespace -> FAIL (or QUARANTINE if on_error=quarantine,
             writing raw_quarantine + QUARANTINE_ROW count); dup spk in member -> FAIL
         elif known from any EARLIER registered version of THIS table:
-            merge_policy = first_version_wins -> SKIP (BALLAST_SKIP, INFO)      # GG default
+            merge_policy = first_version_wins -> SKIP (BALLAST_SKIP, INFO)      # engine default
             merge_policy = latest_version_wins -> treat as same-triple update below
             merge_policy = append_only -> INSERT (new row; is_latest = max(ingested_at))
         elif (table, version, spk) exists:
             hash(canonical payload minus hash_exclude) == stored? SKIP identical
             else OVERWRITE (ingested_at/last_batch_id refresh; log spk + changed fields)
         else INSERT
+    live mirror only:
+        ordinal == 0 AND existing raw rows > 0 AND allow_empty=False ->
+            EmptyLiveSourceError (RUN_FAILED; transaction rolls back)
+            (ordinal counts yielded records, so an all-quarantined null-PK stream does not trip it)
+        prune raw rows in this slice whose source_pk is not in seen_pks
+            (large seen_pks staged in TEMP table _seen_pks to respect bind limits)
+        if rows were pruned: treat run as mutating; include deleted + deleted_pks in
+            batches.detail_json; emit RAW_MIRROR_PRUNED (INFO); set BatchReport.deleted
     flip versions.frozen to its target (1) in the same txn; write batch + batch_tables rows
 ```
+
+Live mirrors clean resolved/deleted ingest-stage quarantine automatically before each
+stream; stale `TRANSFORM_VALIDATION_FAILED` quarantine rows are pruned by the orchestrator
+(see `transform-orchestrator.md`). Pass `allow_empty=True` on a data source to opt into
+pruning an empty upstream export.
 
 Severity triad (when each fires):
 - `BALLAST_SKIP` at INFO: routine, expected — cross-version
@@ -170,9 +187,10 @@ Severity triad (when each fires):
 - Trigger `ABORT`: the hard backstop — only reachable by bypassing the loader (raw SQL,
   a bug). It rolls the transaction back and the run fails with `RUN_FAILED` (ERROR).
 
-Notes: the store stages source rows verbatim — filtering, corrections and retirements
-are client `map_fn` logic (traceable through versioned client code); frozen `raw` is
-never mutated and replays stay deterministic.
+Notes: the store stages source rows verbatim — filtering and retirements are client
+`map_fn` logic (traceable through versioned client code); frozen-record corrections are
+audited `CorrectionSet` declarations applied by the orchestrator without mutating `raw`;
+frozen `raw` is never mutated and replays stay deterministic.
 Failed runs write **no** batch row (the transaction rolls back; `ok` stays `1` on every
 written row and exists for forward-compat — the predicate counts `ok=1`). The durable
 failure record is `RUN_FAILED` in the run's JSONL, which is what the AI reads. Rebuild

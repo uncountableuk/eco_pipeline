@@ -22,6 +22,7 @@ from types import TracebackType
 from typing import Any
 
 from eco_pipeline import orchestrator
+from eco_pipeline.corrections import CorrectionSet
 from eco_pipeline.interfaces import (
     BatchReport,
     Clock,
@@ -103,6 +104,8 @@ class _BoundSource:
     hash_exclude: Sequence[str] = field(default_factory=tuple)
     decoder: Callable | None = None
     frozen: bool = False
+    corrections: CorrectionSet | None = None
+    allow_empty: bool = False
 
 
 class TableSet(_TableSet):
@@ -338,6 +341,7 @@ class TableSet(_TableSet):
                             branch=src.branch,
                             hash_exclude=src.hash_exclude,
                             frozen=src.frozen,
+                            allow_empty=src.allow_empty,
                         )
                         for src in table.ordered_sources()
                     ]
@@ -361,6 +365,7 @@ class TableSet(_TableSet):
                                 on_orphan=src.on_orphan,
                                 branch=src.branch,
                                 frozen=src.frozen,
+                                corrections=src.corrections,
                             )
                             for src in table.ordered_sources()
                         ],
@@ -450,6 +455,7 @@ class TableSet(_TableSet):
                         branch=bound.branch,
                         hash_exclude=bound.hash_exclude,
                         frozen=bound.frozen,
+                        allow_empty=bound.allow_empty,
                     )
                     for bound in bounds
                 ]
@@ -473,6 +479,7 @@ class TableSet(_TableSet):
                             on_orphan=bound.on_orphan,
                             branch=bound.branch,
                             frozen=bound.frozen,
+                            corrections=bound.corrections,
                         )
                         for bound in bounds
                     ],
@@ -881,12 +888,18 @@ class Table(_Table):
         branch: str = "",
         hash_exclude: Sequence[str] = (),
         decoder: Callable | None = None,
+        corrections: CorrectionSet | None = None,
+        allow_empty: bool = False,
         frozen: bool,
     ) -> DataSource:
         """Bind one version: validated, no silent defaults.
 
         ``branch`` shares a ``version`` across sibling streams of one zip
         (e.g. ``lcg``/``lm`` quadrats): identity is ``(version, branch)``.
+        ``corrections`` is frozen-only (audited patches/drops applied between
+        raw fetch and ``map_fn``); a non-empty set on a live source fails.
+        ``allow_empty=True`` opts a live source into pruning every row when
+        the upstream export is empty (default: breaker raises).
         """
         if not version or not isinstance(version, str):
             raise ValueError("register_data_source needs a non-empty version string")
@@ -904,6 +917,14 @@ class Table(_Table):
             raise ValueError(f"unknown on_error {on_error!r}")
         if on_orphan not in _VALID_ON_ORPHAN:
             raise ValueError(f"unknown on_orphan {on_orphan!r}")
+        if corrections is not None and not isinstance(corrections, CorrectionSet):
+            raise ValueError("register_data_source corrections must be a CorrectionSet or None")
+        if not frozen and corrections is not None and len(corrections) > 0:
+            raise ValueError(
+                "live sources must be corrected upstream at source, not via frozen code patches"
+            )
+        if not isinstance(allow_empty, bool):
+            raise ValueError("register_data_source allow_empty must be a bool")
         if any(s.version == version and s.branch == branch for s in self._sources):
             raise ValueError(
                 f"table {self._name!r} already has version {version!r} branch {branch!r}"
@@ -920,6 +941,8 @@ class Table(_Table):
             hash_exclude=tuple(hash_exclude),
             decoder=decoder,
             frozen=bool(frozen),
+            corrections=corrections,
+            allow_empty=allow_empty,
         )
         self._sources.append(bound)
         self._order = None

@@ -20,6 +20,12 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, NoReturn
 
+from eco_pipeline.corrections import (
+    CorrectionSet,
+    CorrectionTargetMissingError,
+    DropRecord,
+    PatchRecord,
+)
 from eco_pipeline.interfaces import BatchReport, FieldSpec
 from eco_pipeline.runlog import RunLog
 
@@ -432,6 +438,7 @@ class _VersionPlan:
     on_orphan: str = "fail"
     branch: str = ""
     frozen: bool = False
+    corrections: CorrectionSet | None = None
 
 
 def run_table_transform(
@@ -517,6 +524,7 @@ def run_table_transform(
     proposed: list[dict] = []
     quarantined = 0
     dropped_orphans = 0
+    corrections_applied = 0
     pk_fields = [field.name for field in spec if field.pk]
     seen_target_pks: set[tuple] = set()
     staged_by_version: dict[tuple[str, str], list[tuple[str, str]]] = {}
@@ -545,6 +553,20 @@ def run_table_transform(
         on_orphan = plan.on_orphan
         branch = plan.branch
         staged = staged_by_version[(version, branch)]
+        raw_slice_pks = {spk for (spk, _payload) in staged}
+        declared_corrections: list[PatchRecord | DropRecord] = (
+            list(plan.corrections.items) if plan.corrections is not None else []
+        )
+        if declared_corrections:
+            missing = sorted(
+                {
+                    item.source_pk
+                    for item in declared_corrections
+                    if item.source_pk not in raw_slice_pks
+                }
+            )
+            if missing:
+                raise CorrectionTargetMissingError(table_id, version, missing)
         if only_pks is not None:
             wanted_pks = set(only_pks)
             matched = {spk for (spk, _payload) in staged} & wanted_pks
@@ -568,7 +590,49 @@ def run_table_transform(
                 )
         staged = [(spk, payload) for (spk, payload) in staged if spk not in superseded]
         staged_by_spk = {spk: payload for (spk, payload) in staged}
-        inputs = [{**json.loads(payload), "__source_pk__": spk} for (spk, payload) in staged]
+        corrections_by_pk: dict[str, list[PatchRecord | DropRecord]] = {}
+        for item in declared_corrections:
+            corrections_by_pk.setdefault(item.source_pk, []).append(item)
+        plan_correction_actions = 0
+        inputs: list[dict[str, Any]] = []
+        for staged_spk, payload in staged:
+            raw_row = json.loads(payload)
+            dropped = False
+            for action in corrections_by_pk.get(staged_spk, ()):
+                if isinstance(action, PatchRecord):
+                    unknown_keys = sorted(key for key in action.patches if key not in raw_row)
+                    if unknown_keys and not action.allow_new_keys:
+                        raise ValueError(
+                            f"table {table_id!r} version {version!r} source_pk {staged_spk!r}:"
+                            f" correction patch unknown raw keys {unknown_keys}"
+                            " (set allow_new_keys=True to add new keys)"
+                        )
+                    for key, value in action.patches.items():
+                        raw_row[key] = value
+                    action_name = "patch"
+                else:
+                    dropped = True
+                    action_name = "drop"
+                log.info(
+                    "RECORD_CORRECTION_APPLIED",
+                    f"correction {action_name} applied to {table_id}/{version}"
+                    f" source_pk {staged_spk!r}: {action.reason}",
+                    {
+                        "table": table_id,
+                        "version": version,
+                        "source_pk": staged_spk,
+                        "action": action_name,
+                        "reason": action.reason,
+                    },
+                )
+                plan_correction_actions += 1
+            if dropped:
+                continue
+            raw_row["__source_pk__"] = staged_spk
+            inputs.append(raw_row)
+        corrections_applied += plan_correction_actions
+        passed_pks: set[str] = set()
+        failed_pks: set[str] = set()
 
         def _trap(
             index: int,
@@ -579,6 +643,7 @@ def run_table_transform(
             _by_spk: dict[str, str] = staged_by_spk,
             _version: str = version,
             _branch: str = branch,
+            _failed_pks: set[str] = failed_pks,
         ) -> None:
             """Quarantine one mapped row (trap (c)); the caller skips it.
 
@@ -590,6 +655,8 @@ def run_table_transform(
             serialised instead of misattributing ``_staged[index]``.
             """
             nonlocal quarantined
+            if spk is not None:
+                _failed_pks.add(spk)
             if spk is not None and spk in _by_spk:
                 payload = _by_spk[spk]
                 offender_spk: str | None = spk
@@ -718,7 +785,29 @@ def run_table_transform(
                         continue
                     _fail(log, "TRANSFORM_VALIDATION_FAILED", message)
                 seen_target_pks.add(target_key)
+            if spk is not None:
+                passed_pks.add(spk)
             proposed.append(row)
+
+        # Prune stale TRANSFORM_VALIDATION_FAILED quarantine rows for this
+        # slice: keys no longer in raw (upstream deletion) or keys that
+        # passed validation on this run are resolved and leave the queue.
+        stale_rows = conn.execute(
+            "SELECT quarantine_id, source_pk FROM raw_quarantine"
+            " WHERE table_id = ? AND version_id = ? AND branch_id = ?"
+            " AND error_code = 'TRANSFORM_VALIDATION_FAILED' AND source_pk IS NOT NULL",
+            (table_id, version, branch),
+        ).fetchall()
+        stale_ids = [
+            quarantine_id
+            for (quarantine_id, spk) in stale_rows
+            if spk not in raw_slice_pks or (spk in passed_pks and spk not in failed_pks)
+        ]
+        if stale_ids:
+            conn.executemany(
+                "DELETE FROM raw_quarantine WHERE quarantine_id = ?",
+                [(quarantine_id,) for quarantine_id in stale_ids],
+            )
 
     if quarantined:
         log.warn(
@@ -764,6 +853,7 @@ def run_table_transform(
             code_commit=code_commit,
             only_versions=only_versions,
             only_pks=only_pks,
+            corrections=corrections_applied,
         )
 
     columns = ", ".join(f'"{field.name}"' for field in spec)
@@ -790,7 +880,12 @@ def run_table_transform(
     batch_id = conn.execute(
         "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
         " detail_json) VALUES ('transform', 1, ?, ?, ?, ?)",
-        (code_commit, clock_now, clock_now, json.dumps({"reconciled_ingest": reconciled})),
+        (
+            code_commit,
+            clock_now,
+            clock_now,
+            json.dumps({"reconciled_ingest": reconciled, "corrections": corrections_applied}),
+        ),
     ).lastrowid
     if batch_id is None:
         raise RuntimeError("transform batch INSERT produced no rowid")
@@ -814,6 +909,7 @@ def _write_upsert(
     code_commit: str | None,
     only_versions: Sequence[str] | None,
     only_pks: Sequence[str] | None,
+    corrections: int = 0,
 ) -> BatchReport:
     """Scoped write: update-or-insert by target PK, never delete unmapped rows.
 
@@ -861,6 +957,7 @@ def _write_upsert(
         "pks": list(only_pks) if only_pks is not None else None,
         "inserted": inserted,
         "updated": updated,
+        "corrections": corrections,
     }
     batch_id = conn.execute(
         "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
