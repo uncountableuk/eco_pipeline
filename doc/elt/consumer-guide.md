@@ -37,4 +37,5 @@ the real db_id-bound adapter API, protocols, DDL in `pipeline.md`, `raw-store.md
 with the Slice 1 harness from `testing.md` (triggers, atomic rollback, rebuild-equivalence,
 redaction) standing first.
 
-See also: `logging.md` (codes) · `pipeline.md` (stages) · GG `ecologist-skills.md`.
+See also: `logging.md` (codes) · `pipeline.md` (stages) · `composition.md`
+(Step/Workflow, config, cache, CLI) · `testing.md`.

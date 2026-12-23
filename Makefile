@@ -1,6 +1,4 @@
-# eco_pipeline development workflow. Mirrors the glorious-grasslands
-# interface (lint/test/coverage-gate entrypoints) so CI and habits transfer.
-# Same commands run locally and in CI.
+# eco_pipeline development workflow. Same commands run locally and in CI.
 
 .PHONY: help install lint fix test coverage-gate mypy e2e sync sync-check
 

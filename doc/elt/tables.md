@@ -9,6 +9,9 @@ Canonical signatures: `interfaces.md`.
 ```python
 ts = pipe.register_tableset("survey_data", db_id="survey-data", publish_to_github=True,
                             github_repo=..., github_token=..., media_archive=archive)
+# Or the three-level hierarchy:
+db = pipe.register_database("records", db_id="records", publish_to_github=True, ...)
+ts = db.register_tableset("survey_data")  # logical namespace within one physical database
 ts.register_table("surveys", schema=[...]) -> Table
 ts.load_all()              # tables in client-safe order; fetch+load+transform+publish
 ts.open_db()               # read-only downstream access (sqlite3 or SQLAlchemy URL)
@@ -80,3 +83,16 @@ registered spec (drift-guarded, idempotent — never hand-duplicate DDL), and
 
 See also: `interfaces.md` · `raw-store.md` (landing rules) ·
 `transform-orchestrator.md` (mapping execution) · `pipeline.md` (ordering, publish).
+
+
+## Step-facing handles (Wave 2)
+
+`Table` assets implement `AssetSpec` (`asset_id`, `kind="table"`, `label`,
+`describe_markdown`). Steps receive a read-only `ReadTable` (`conn`, `db_path`,
+`table_name`, `spec`, `fetch_dicts(where=..., params=...)`) for inputs and a
+transactional `WriteTable` (`conn`, `table_name`, `spec`, `replace_rows(rows)`,
+`upsert_rows(rows)`) for outputs. `WriteTable` validates every row against the
+registered `FieldSpec` list and the runner emits the automatic
+`batches(kind='transform', ok=1)` receipt on step success. `TableSet` inputs
+inject a `Mapping[str, ReadTable]` (tables and views); outputs inject
+`Mapping[str, WriteTable]` for registered tables.

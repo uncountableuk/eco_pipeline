@@ -1,6 +1,6 @@
 ---
 name: eco-add-form-version
-description: Roll a survey form to a new season version — diff headers, golden fixture, retire the old live package with the freeze ceremony.
+description: Roll a survey form to a new season version — diff headers, golden fixture, retire the old live package with the freeze ceremony, and verify the described Workflow topology.
 scope: generic
 technology: eco-pipeline
 requires: workflow-contract, issue-management, testing, implementation
@@ -49,7 +49,10 @@ package in one call.
 **[eco-add-form-version · Step 4: verify]** Ordered replay equivalence: reload
 all versions from scratch and confirm the standard tables match the pre-ceremony
 state plus the new version's rows (`logical_state_hash` moves only where the new
-rows land). Post the freeze receipt + replay evidence to the issue.
+rows land). Check the registered `Step`/`Workflow` contract with
+`workflow.describe()` / `cli describe` and run through `pipe.run_workflow`
+(with `--strict-quarantine` when validating the new map). Post the freeze
+receipt + replay evidence to the issue.
 
 ## Options (surface the relevant ones at every step)
 

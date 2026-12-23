@@ -65,4 +65,30 @@ pipe.run_all()                     # OPTIONAL bundle: sync → tablesets in orde
 
 See also: `interfaces.md` (canonical surface) · `tables.md` (TableSet/Table lifecycle) ·
 `raw-store.md` · `transform-orchestrator.md` · `media.md` · `cloud-folders.md` ·
-GG `pipeline-guide.md` (worked usage).
+`composition.md` (Database/Step/Workflow, configuration, cache, CLI and
+`.describe()`).
+
+
+## Wave 2 additions
+
+- Register physical databases with `pipe.register_database(name, db_id=...,
+  ...)` and logical TableSets inside them (`database.register_tableset(...)`);
+  legacy `pipe.register_tableset(...)` stays supported and maps to a
+  `TableSet` backed by its own `Database`.
+- `pipe.register_site_config(SiteConfig(...))` registers frozen identity and
+  rules; `pipe.site_config`, `pipe.get_client_repo_name()`, and
+  `pipe.get_eco_pipeline_repo_name()` expose them, and published
+  databases/archives default `github_repo` to the client repo.
+- Local assets: `pipe.local_file(...)` / `pipe.local_dir(...)` (with optional
+  read-only `repo_static=...`).
+- Configuration: `pipe.get_config`, `pipe.set_config`, `pipe.reset_config`
+  persist per machine in `ConfigStore`; step-qualified and broadcast keys are
+  supported.
+- Workflows: `pipe.register_step`, `pipe.register_workflow`, `pipe.workflow`,
+  `pipe.run_workflow(name, overrides=..., no_cache=...,
+  ephemeral_outputs=..., strict_quarantine=..., summary_out=...)` run the
+  six-phase lifecycle (lock, boundary sync, prerequisites, deferred writes,
+  guarded publish + folder push + keep-manifest pruning, log flush).
+- `pipe.describe(dev_mode=...)` emits deterministic Markdown + Mermaid
+  topology; `python -m eco_pipeline.cli` exposes `run`, `config`, and
+  `describe`.

@@ -315,7 +315,14 @@ class MediaSourceAdapter(Protocol):
     adapters with an age gate may skip stale photos without fetching.
     """
 
-    def download(self, name: str, dest: Path, captured_at: str | None = None) -> bool: ...
+    def download(
+        self,
+        name: str,
+        dest: Path,
+        captured_at: str | None = None,
+        *,
+        max_age_days: int | None = None,
+    ) -> bool: ...
 
 
 class SyncRunner(Protocol):

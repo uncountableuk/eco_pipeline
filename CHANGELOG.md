@@ -4,6 +4,46 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Composable Wave 2 core: `Database`/`TableSet`/`Table` hierarchy (legacy
+  `register_tableset` compatibility preserved), asset specs and handles
+  (`ReadTable`, `WriteTable`, `RawSlice`/`RawSliceHandle`, `MediaReader`,
+  `MediaWriter`, `SheetTabSink`), `LocalFile`/`LocalDir` with `repo_static`
+  dev/prod read-only resolution, and deferred-publish sessions with local
+  `.wf-bak` rollback snapshots.
+- First-class configuration and cache services (`config.py`, `cache.py`):
+  frozen `SiteConfig` identity/rules with digest and secret-key rejection,
+  `ConfigField`/`StepConfig` coercions (including clock-resolved `today`),
+  per-machine SQLite `ConfigStore`, `Pipeline.get_config`/`set_config`/
+  `reset_config`, and auto-salted per-machine `StepCache` with
+  `verify_output_paths`, `no_cache`, and `prune_missing_keys`.
+- Declarative `Step`/`Workflow` engine (`steps.py`, `workflow.py`) with
+  built-in `fetch_live_source`, network-free `stage_raw`,
+  `load_standard_tables`, and `archive_media`; six-phase `WorkflowRunner`
+  (single-writer lock, git check, boundary folder sync, prerequisite
+  pre-flight, deferred writes, guarded publish with media-before-db order,
+  full folder push, `.keep_manifest.json` scoped remote pruning, log flush);
+  `--ephemeral-outputs`, strict quarantine, summary output, and runtime media
+  `max_age_days` propagation.
+- Deterministic Markdown/Mermaid `.describe()` topology for assets, steps,
+  workflows, and pipelines, plus unified
+  `python -m eco_pipeline.cli` (`run`, `config show|set|reset`, `describe`).
+- Registered `WORKFLOW_STARTED`, `WORKFLOW_COMPLETED`, and `CONFIG_UPDATED`
+  log codes; public `doc/elt/` composition/config/cache documentation and
+  updated generic skills; expanded public-readiness privacy scan over
+  `doc/**` and `ai-tools/**`; fresh-checkout-safe `sync_skills.py --check`
+  wired into CI as `make sync-check`.
+
+### Changed
+- `MediaSourceAdapter.download` accepts optional runtime `max_age_days`,
+  `MediaService.backfill` accepts `max_age_days`/`export_new_dir`, and
+  `MediaReader.blob_hash` provides index-only hash lookup.
+- `WorkflowRunner` treats workflow completion as the publish owner:
+  folders push with `include_deferred=True` and `.keep_manifest.json` is
+  excluded from copy pushes while scoped remote pruning runs after push.
+
 ## [2026-12-23]
 
 ### Added
@@ -32,7 +72,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Public-readiness and repository-hygiene tests covering metadata, community
   files, devcontainer configuration, and fatal secret/private-ID patterns.
 - Standalone `.devcontainer/` (Python 3.14 dev image, GitHub CLI feature,
-  `rclone`, editable install and pre-commit hooks) with no GG secrets, volumes,
+  `rclone`, editable install and pre-commit hooks) with no consumer secrets, volumes,
   or dependencies.
 
 ### Changed
@@ -166,4 +206,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
-- First major feature: `SQLiteReleaseAdapter` core (stdlib-only GitHub Releases sync for local SQLite Systems of Record) plus repo scaffolding (agent-skills methodology ported from glorious-grasslands, auto-generated `AGENTS.md`, this changelog process).
+- First major feature: `SQLiteReleaseAdapter` core (stdlib-only GitHub Releases sync for local SQLite Systems of Record) plus repo scaffolding (agent-skills methodology, auto-generated `AGENTS.md`, this changelog process).

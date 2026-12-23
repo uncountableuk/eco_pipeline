@@ -2,8 +2,7 @@ name: CI
 
 # Enforcing lint + tests + coverage on every PR (single Python, no
 # external services). Runner pinned to ubuntu-24.04; re-evaluate yearly.
-# Mirrors the glorious-grasslands PR checks so the two repos share one
-# gate vocabulary.
+# Enforces the shared gate vocabulary (lint, types, sync-check, tests, coverage).
 
 on:
   pull_request:
@@ -48,10 +47,8 @@ jobs:
       - name: Tests (pytest, zero skipped)
         run: make test
 
-      # NOTE: no `make sync-check` here by design. The generated harness
-      # view (AGENTS.md, .opencode/skills/) is gitignored — nothing exists
-      # to diff against on a fresh checkout, so the check can only fail.
-      # It remains a local-dev gate (boot runs `make sync` first); the sync
-      # machinery itself is unit-tested under `make test`.
+      - name: Skill sync check (read-only)
+        run: make sync-check
+
       - name: Coverage gate (80%+)
         run: make coverage-gate

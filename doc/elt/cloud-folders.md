@@ -59,4 +59,16 @@ gdrive = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
   then `publish_outputs()` pushes up (guarded). No bare paths in client code — all file IO
   goes through `pipe`'s registered folders.
 
-See also: `interfaces.md` · `pipeline.md` (bracketing, guards) · GG `pipeline-guide.md`.
+- `LocalFile` / `LocalDir` assets declared with `pipe.local_file(...)` /
+  `pipe.local_dir(...)`, or `folder.file(...)` / `folder.subdir(...)`, resolve
+  to `Path` handles for steps. With `repo_static=...`, resolution is read-only
+  to that repository path in both dev and prod modes.
+- Workflow completion owns publishing: `WorkflowRunner` pulls every registered
+  folder at entry and pushes every registered folder at completion with
+  `include_deferred=True` (in both prod and dev). After the push, report-owned
+  output directories with a `.keep_manifest.json` are pruned strictly within
+  that folder-relative subdir via `pipe.prune_remote_dir(...)`; the manifest
+  file itself is excluded from `rclone copy`.
+- Directional `sync_type` no-ops still apply during workflow boundary syncs.
+
+See also: `interfaces.md` · `pipeline.md` (bracketing, guards) · `composition.md`.

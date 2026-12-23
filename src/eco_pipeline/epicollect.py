@@ -6,7 +6,7 @@ implements ``MediaSourceAdapter`` (``download``) off a single session + token
 cache. Consumers provide credentials plus a declarative ``EpicollectPullSpec``
 (explicit export entries + date range) — no consumer domain knowledge lives
 here: no package windows, no filenames, no form/branch discovery defaults.
-Callers that discover refs dynamically (e.g. GG's 1-main-2-branch layout) do
+Callers that discover refs dynamically (e.g. nested form/branch repeats) do
 so with ``fetch_forms()`` in their own mapping code.
 
 Session is duck-typed and injected (``get``/``post``): production passes a

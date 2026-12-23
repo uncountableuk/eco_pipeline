@@ -65,3 +65,15 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
    `__source_pk__`-dropping mappings (errors attributed by ordinal).
 
 See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (slice order).
+
+
+## Wave 2 verification additions
+
+- Unit suites cover `SiteConfig`/`ConfigField`/`StepConfig` coercions, secret
+  rejection, ConfigStore dev/prod isolation and stale rows, StepCache salting
+  and ephemeral output mode, Database/TableSet/Table compatibility and asset
+  handles, Workflow six-phase behaviour (lock, prerequisites, deferred publish
+  and `.wf-bak` rollback, strict quarantine, keep-manifest pruning, summary),
+  media `max_age_days` propagation, `.describe()` snapshots and CLI commands.
+- `make sync-check` runs read-only on fresh checkouts (canonical validation
+  when the generated harness tree is absent; drift fails once it exists).

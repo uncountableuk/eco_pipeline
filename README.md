@@ -53,8 +53,8 @@ tokens or paste them into issues.
 ## Documentation
 
 - [`doc/elt/README.md`](doc/elt/README.md) — canonical ELT specification set
-  (interfaces, raw store, tables, media, logging, testing, and the consumer
-  guide).
+  (interfaces, raw store, tables, media, composition/configuration/cache,
+  logging, testing, and the consumer guide).
 - [`doc/sqlite-release-adapter.md`](doc/sqlite-release-adapter.md) — usage
   guide for SQLite systems of record on GitHub Releases.
 - [`doc/elt/consumer-guide.md`](doc/elt/consumer-guide.md) — how a project

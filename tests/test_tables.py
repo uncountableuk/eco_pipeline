@@ -113,13 +113,13 @@ def test_emit_variant_map_fn(tmp_path):
     tableset = pipe.register_tableset("ts", db_id="ts-db")
 
     def _emitting(rows, emit):
-        emit("GG_TEST_EMIT", "INFO", "saw rows", {"n": len(rows)})
+        emit("ACME_TEST_EMIT", "INFO", "saw rows", {"n": len(rows)})
         return [{"id": r["id"], "__source_pk__": r["__source_pk__"]} for r in rows]
 
     _wired_table(tableset, map_fn=_emitting)
     tableset.load_all()
     raw = pipe.log.path.read_text(encoding="utf-8")
-    assert "GG_TEST_EMIT" in raw
+    assert "ACME_TEST_EMIT" in raw
 
 
 def test_noop_run_writes_no_batches(tmp_path):

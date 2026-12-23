@@ -1,6 +1,6 @@
 """Pytest bootstrap: make src/ importable without installing the package.
 
-Mirrors the glorious-grasslands pattern so CI resolves imports the same
+Resolves repo imports the same way in local and CI runs so tests resolve
 way (no editable install needed for the test run itself).
 """
 

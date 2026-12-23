@@ -1,6 +1,6 @@
 ---
 name: eco-design-pipeline
-description: Bootstrap a new wildlife survey pipeline — quiz the ecologist, inspect a sample export, scaffold TableSets, FieldSpecs, map_fns, and golden fixtures.
+description: Bootstrap a new wildlife survey pipeline — quiz the ecologist, inspect a sample export, scaffold Databases/TableSets/Table assets, FieldSpecs, map_fns, Steps/Workflows, SiteConfig/ConfigFields, and golden fixtures.
 scope: generic
 technology: eco-pipeline
 requires: workflow-contract, issue-management, testing, implementation
@@ -39,17 +39,17 @@ columns, date formats, media columns, and any junk columns (accuracy/UTM-style �
 drop candidates, never hash-excluded identity). Do not guess headers.
 
 **[eco-design-pipeline · Step 3: hierarchy proposal]** Propose, then confirm:
-- `TableSet` per database lifecycle (survey data vs derived outputs are separate
-  tablesets — see `doc/elt/tables.md`).
+- `Database` per physical SQLite lifecycle (survey data vs derived outputs are
+  separate databases); `TableSet` is a logical namespace inside a database
+  (`db.register_tableset(...)`). Legacy flat `pipe.register_tableset(...)`
+  remains valid for incremental adoption — see `doc/elt/composition.md`.
 - One `Table` per repeat level (`surveys` → `quadrats`, `deployments` →
   `sequences` → `classifications`); one `DataSource` per (version, branch) with
   `branch` alongside `version` when a zip fans into several CSVs.
-- `FieldSpec` per column: `str`/`int`/`float`/`bool`/`date`/`datetime`/`media_ref`;
-  PKs non-nullable; parent links as `fk` with an explicit `on_orphan`
-  (`fail` default — quarantine/drop only on request, never cascade).
-  NOTE: `fk`/`on_orphan` land in Slice 2 and multi-branch `branch`
-  support in Slice 2.5 — until those merge, model branches as suffixed
-  versions and enforce parentage in `map_fn` (fail loudly on orphans).
+- `FieldSpec` per column: `str`/`int`/`float`/`bool`/`date`/`datetime`/`json`/
+  `media_ref`; PKs non-nullable; parent links as `fk` with an explicit
+  `on_orphan` (`fail` default — quarantine/drop only on request, never
+  cascade). `TableSet.register_view(name, sql)` exposes read-only views.
 - `pk_rule` per version (system id columns, never free text), `merge_policy`
   per version (`first_version_wins` for cumulative re-exports,
   `latest_version_wins` for live edits, `append_only` for history).
@@ -58,12 +58,21 @@ drop candidates, never hash-excluded identity). Do not guess headers.
   true export-metadata drops).
 
 **[eco-design-pipeline · Step 4: scaffold]** Generate, never hand-write twice:
+- Register `SiteConfig` identity/rules (`pipe.register_site_config`) and
+  declare step options as `ConfigField`s on the consuming `Step` (never
+  `os.environ` inside steps).
 - Pure `map_fn`s (row in → rows out; free-form: 1:1, filter, fan-out,
   aggregate) preserving `__source_pk__`; factory data (column maps,
   corrections) lives in the client, never engine concepts.
+- Declare assets (`Database`/`TableSet`/`Table`, `LocalFile`/`LocalDir`,
+  `MediaArchive`, source clients) and compose `Step`s into named `Workflow`s;
+  use built-in `fetch_live_source`, `stage_raw`, `load_standard_tables`, and
+  `archive_media` where they fit. Steps return metrics or `None` and declare
+  optional `config`/`site`/`cache` handles.
 - One golden fixture per version: small anonymised CSV in → expected JSON
   out (versions share maps by reference, never by copy-paste).
-- `dev_mode=True` smoke on a temp `data_root` (fake remotes only).
+- `dev_mode=True` smoke on a temp `data_root` using `pipe.run_workflow(...)`
+  or `python -m eco_pipeline.cli ... describe` (fake remotes only).
 
 **[eco-design-pipeline · Step 5: gates]** `make lint` (ruff incl. `S`), `make mypy`
 strict, full suite green, coverage at the profile bar — per `testing` and

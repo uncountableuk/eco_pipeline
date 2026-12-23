@@ -216,6 +216,8 @@ def check_failures():
 def check_check_mode():
     _case, canonical, generated = fresh_env("check-mode")
     make_skill(canonical, "alpha")
+    # Fresh checkout (no generated tree): canonical validation only.
+    assert check_tree(canonical, generated) == []
     sync_tree(canonical, generated)
     assert check_tree(canonical, generated) == []
     target = generated / "alpha" / "SKILL.md"
@@ -223,7 +225,7 @@ def check_check_mode():
     target.write_text("tampered\n", encoding="utf-8")
     assert check_tree(canonical, generated) != []
     rmtree(generated)
-    assert check_tree(canonical, generated) != []
+    assert check_tree(canonical, generated) == []
 
 
 def check_frontmatter_first():
@@ -326,7 +328,7 @@ def check_context_drift():
     src_dir = case_dir / "ai-tools"
     src_dir.mkdir(parents=True)
     (src_dir / "agent-initial-context.md").write_text("# Context\n", encoding="utf-8")
-    assert check_agent_context(case_dir) != []  # missing dest
+    assert check_agent_context(case_dir) == []  # fresh checkout: dest not generated yet
     sync_agent_context(case_dir)
     assert check_agent_context(case_dir) == []
     dest = case_dir / "AGENTS.md"
@@ -425,7 +427,7 @@ CASES = [
     ("generated files read-only", check_read_only),
     ("_shared excluded", check_shared_excluded),
     ("validation failures", check_failures),
-    ("check mode clean/dirty/missing", check_check_mode),
+    ("check mode clean/dirty/fresh", check_check_mode),
     ("frontmatter stays first", check_frontmatter_first),
     ("list-projects", check_list_projects),
     ("requires refs", check_requires),

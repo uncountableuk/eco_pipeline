@@ -7,7 +7,7 @@ diagnostic diffs. Dimensions, keyed row matching, numeric-tolerant values
 
 Float-stringification radar: ``"10"`` vs ``10.0`` compares numerically
 equal but is recorded under ``coerced`` — callers chasing exact
-workbook cells (GG Phase-5 ``SITE_DATA``) pass
+workbook cells (e.g. survey summary tabs) pass
 ``allow_coerced=False`` to fail on those too.
 """
 

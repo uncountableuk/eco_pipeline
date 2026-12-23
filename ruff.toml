@@ -1,4 +1,4 @@
-# Ruff: same rules as glorious-grasslands so the shared bar holds.
+# Ruff: strict lint/format bar shared across engine checkouts.
 # doc/ holds prose blueprints (spec, not code) — never formatted.
 line-length = 100
 exclude = ["doc/**"]

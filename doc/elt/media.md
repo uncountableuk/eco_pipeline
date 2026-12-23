@@ -73,7 +73,7 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
 - `backfill(name)`: blank → standard `NULL`, no index row. Else check archives (rebuild
   re-attach **by name** via each archive's `blob_names` table — no download needed) →
   scratch → download via the client's `MediaSourceAdapter`
-  (`download(name, dest, captured_at=None) -> bool`; `False` = 404/missing → `missing` +
+  (`download(name, dest, captured_at=None, *, max_age_days=None) -> bool`; `False` = 404/missing → `missing` +
   `MEDIA_MISSING`). The backfill passes each index row's `captured_at`; adapters with a
   configured `max_media_age_days` skip stale captures *before* any fetch
   (`EPICOLLECT_MEDIA_SKIPPED_STALE`) — out-of-season rebuilds never touch the network.
@@ -126,4 +126,19 @@ placeholder set is hashed and loaded into `media_placeholders` at the start of
 `backfill_media()` (after remote sync), never at configuration time.
 
 See also: `transform-orchestrator.md` (allocation point) · `pipeline.md` (stage order,
-publish rule) · `logging.md` (codes) · GG `pipeline-guide.md` (GG fields, cadence).
+publish rule) · `logging.md` (codes) · `composition.md` (MediaReader/MediaWriter
+handles and `archive_media`).
+
+
+## Wave 2 additions
+
+- `MediaService.backfill(..., max_age_days=..., export_new_dir=...)`:
+  runtime `max_age_days` overrides a source adapter's construction-time age
+  gate when the adapter accepts the optional keyword; legacy adapters without
+  it keep their construction-time gate. `export_new_dir` atomically copies
+  only genuinely downloaded blobs (`"downloaded"` outcome).
+- `MediaReader.blob_hash(ref)` is an index-only lookup returning `None` for
+  unknown/blank hash; `MediaWriter.backfill(...)`/`.retry(...)` are the step
+  output handle surfaces.
+- `archive_media` built-in step declares a `max_media_age_days` ConfigField
+  and injects the resolved runtime value into `MediaService.backfill`.

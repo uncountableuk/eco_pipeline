@@ -1,7 +1,6 @@
 # ELT principles (engine)
 
-Part of the [ELT set](README.md). Project-neutral rules every consumer inherits. (GG adopts
-these verbatim; GG-specific operating rules live in GG `doc/elt/ecologist-skills.md`.)
+Part of the [ELT set](README.md). Project-neutral rules every consumer inherits.
 
 ## Principles
 
@@ -54,4 +53,10 @@ a consumer may prove an ORM/frame dependency earns its keep — but the decision
 on that consumer's issue, never assumed. External transports (`rclone` binary) are invoked,
 never reimplemented, behind injectable seams for tests.
 
-See also: `pipeline.md` (how the principles are executed) · `raw-store.md` · GG skills doc.
+10. **Handle-based, declarative composition.** Steps receive explicit asset
+    handles (`ReadTable`/`WriteTable`, `Path`, media/sheet handles, `StepConfig`,
+    `SiteConfig`, `StepCache`) and are executed only through registered
+    `Workflow`s. Configuration is code-registered `SiteConfig` plus per-machine
+    `StepConfig`/`ConfigStore`; cache salting is automatic.
+
+See also: `pipeline.md` (how the principles are executed) · `raw-store.md` · `composition.md`.
