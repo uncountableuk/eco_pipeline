@@ -76,6 +76,11 @@ bespoke scripts, leaving six structural gaps:
    a workflow are held in a `defer_publish=True` write session and published
    once at the end, only after every step succeeds and every touched database
    is consumable. Media shards publish before the database that indexes them.
+   For local-disk coherency, the workflow write session snapshots the database
+   after entry sync to a sibling `<db_path>.wf-bak` before Step 1 and restores
+   it on an uncaught step exception (unlinking `.wf-bak` after Phase 5
+   success), giving all-or-nothing local atomicity as well as no premature
+   GitHub Release publish.
 5. **Live Mirroring vs. Frozen Immutability:** live sources mirror upstream
    deletions within their `(table_id, version_id, branch_id)` slice (guarded by
    an empty-source circuit breaker); frozen sources load chronologically,
@@ -121,6 +126,10 @@ Pipeline (SiteConfig: org_name, client_repo, eco_pipeline_repo, logo_path, rules
 `datetime`, `json`, `media_ref`, nullable, logical `fk`, `on_orphan`).
 `TableSet` supports `register_table(...)` and
 `register_view(name, sql)` for read-only SQL views consumed like tables.
+`pipe.tableset(name)` resolves a `TableSet` registered inside any `Database`
+by name (as well as legacy top-level `pipe.register_tableset(...)`
+registrations), so consumers can transition incrementally without breaking
+existing lookup helpers.
 Purely local assets outside any synced `CloudFolder` — or static repository
 directories — are declared with
 `pipe.local_file(rel_path, *, repo_static: Path | str | None = None)` /
@@ -314,11 +323,25 @@ google_auth = pipe.register_google_auth(
   - `BundledJSON(file=ref_json, tab="Site Registry", header_row=0)` subclasses
     `FileSource` and yields `dict[str, str]` rows per tab into `RawStore`,
     preserving trailing spaces, multiline cells, and offline replayability.
+    Because Sheets `values:batchGet` truncates trailing empty cells and returns
+    blank spacer rows, `BundledJSON` right-pads short rows with `""`, skips
+    rows whose cells are all empty/whitespace (so `RawStore` never aborts on a
+    null `source_pk`), and ignores trailing empty `""` header cells.
 - **Outbound Sheet Publishing (`GoogleSheetTab`):**
-  - Uses Sheets v4 `values:update` (`USER_ENTERED` or `RAW`) from `A1`
-    followed by `spreadsheets:batchUpdate` (`updateSheetProperties` grid row
-    dimension resize, flooring at `max(2, len(rows) + 1)` for frozen headers),
-    reproducing non-destructive overwrite in stdlib.
+  - Uses Sheets v4 `values:update` from `A1` with configurable
+    `value_input_option: Literal["USER_ENTERED", "RAW"] = "USER_ENTERED"`
+    (`USER_ENTERED` default preserves date parsing for pivot grouping),
+    followed by `spreadsheets:batchUpdate` `updateSheetProperties`.
+  - Resolves `tab_name -> sheetId: int` via
+    `GET /v4/spreadsheets/{id}?fields=sheets.properties(sheetId,title,gridProperties)`
+    (cached per instance; descriptive loud error when the tab is missing).
+  - Resizes **both** grid dimensions atomically:
+    `rowCount = max(2, len(rows) + 1)` (frozen-header floor) and
+    `columnCount = max(1, len(headers))` with
+    `fields: "gridProperties.rowCount,gridProperties.columnCount"`; when
+    `rows` is empty, blanks `A2:<last_col>2` first so stale columns/rows are
+    cleared (e.g. shrinking a 39-column sheet to an 18-column view), never
+    clearing the live tab before a successful write.
   - In `dev_mode=True`, writes `dev_spreadsheet_id` when configured; otherwise
     logs `SHEET_PUBLISH_SKIPPED_DEV (INFO)` and writes a local preview CSV
     under `<drive-dev>/output/_sheets_preview/<tab>.csv` (synced to the dev
@@ -458,8 +481,9 @@ ephemeral_outputs=False, strict_quarantine=False)`:
    external table is consumable; collect all missing prerequisites and raise
    `MissingPrerequisiteError` before Step 1.
 4. **Phase 4 — Sequential Step Execution Loop:**
-   emit `WORKFLOW_STARTED (INFO)`; open `write_path(..., defer_publish=True)`
-   per touched database; for each step open `log.span(step.name, ...)`,
+   emit `WORKFLOW_STARTED (INFO)`; open a deferred write session per touched
+   database (snapshotting local `<db_path>.wf-bak` after entry sync and
+   restoring it on uncaught failure); for each step open `log.span(step.name, ...)`,
    resolve handles (`config`, `site`, `cache`), call
    `metrics = step.fn(**handles)`, enforce optional `strict_quarantine=True`
    (`QuarantineNotEmptyError`; default logs `QUARANTINE_ROW (WARN)` and lets
@@ -469,7 +493,7 @@ ephemeral_outputs=False, strict_quarantine=False)`:
 5. **Phase 5 — Guarded Publish, Unconditional Cloud Push & Scoped Output Pruning:**
    only after all steps succeed: verify each touched database
    `is_consumable()`; in `dev_mode=False`, publish touched media shards first
-   then touched databases once; push every registered `CloudFolder` with full
+   then touched databases once; remove `<db_path>.wf-bak` snapshots; push every registered `CloudFolder` with full
    folder contents (`folder.push(include_deferred=True)` — prod remote in
    prod, dev remote in dev; workflow completion owns publishing, so no
    `deferred_subdirs` exclusion remains at Phase 5 and the legacy

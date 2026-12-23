@@ -4,7 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2026-12-23]
+
+### Added
+- Standalone public blueprint set under `doc/blueprints/`: `README.md`, `001` state of the union/roadmap, `002` composable steps/workflows & live/frozen engine evolution, `003` configuration & StepCache, `004` built-in web dashboard & client tabs, `005` ephemeral runner primitives & directional sync.
+- Public-standalone boundary, milestone routing and blueprint checks codified in `ai-tools/` profile/skills (`issue-management` one-way cross-reference rules, `project-issue`, `project-release`, `eco-run-and-triage`), plus a `tests/test_public_readiness.py` blueprint/docs privacy guard.
+
+### Changed
+- Closed blueprint contract gaps: `repo_static` and `media_ref` in asset/`FieldSpec` contracts, runtime `max_age_days` media plumbing, Phase 5 full push (`include_deferred=True`) + scoped keep-set pruning with local `.wf-bak` failure rollback, Google Sheets `GoogleSheetTab` sheetId/`columnCount`/`USER_ENTERED` and `BundledJSON` row/header normalization, explicit `DashboardTab`/`DashboardContext` contract, and documented `v0.3.0`/`v0.4.0`/`v0.5.0` milestones.
 
 ## [2026-12-22] - v0.2.1
 
