@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2026-12-23]
 
 ### Added
 - Composable core: `Database`/`TableSet`/`Table` hierarchy (legacy
@@ -35,6 +35,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   updated generic skills; expanded public-readiness privacy scan over
   `doc/**` and `ai-tools/**`; fresh-checkout-safe `sync_skills.py --check`
   wired into CI as `make sync-check`.
+- Google integrations (stdlib only): `GoogleOAuth` (`google_auth.py`) with lazy base64/raw-JSON authorized-user token parsing, client override precedence, `urllib.request` refresh-token exchange, expiry-aware in-memory access-token cache, `RunLog` secret registration, `.rclone_credentials()` bridge, and `Pipeline.register_google_auth`; `GoogleDrive(auth=...)` now consumes that handle lazily.
+- `GoogleSheetsWorkbook` + `BundledJSON` (`gsheets.py`) for one-round-trip `values:batchGet` reference extraction with quoted repeated A1 ranges, deterministic UTF-8 `ref_data.json` envelope, 0-based header rows, short-row padding, blank-row skipping, trailing-empty-header trimming, and offline replay.
+- `GoogleSheetTab` (`gsheets.py`) outbound Google Sheets v4 writer: cached `tab_name -> sheetId` lookup, non-destructive `values:update` from `A1` (`USER_ENTERED` default, `RAW` opt-in), combined `rowCount`/`columnCount` resize with empty-rows `A2` blanking, bounded 429/5xx retries, dev spreadsheet routing, and dev preview CSV + `SHEET_PUBLISH_SKIPPED_DEV`.
+- Registered `GSHEETS_WORKBOOK_FETCHED`, `GSHEETS_TAB_PUBLISHED`, and `SHEET_PUBLISH_SKIPPED_DEV` log codes; top-level exports for the new Google adapters.
+- Standalone public blueprint set under `doc/blueprints/`: `README.md`, `001` state of the union/roadmap, `002` composable steps/workflows & live/frozen engine evolution, `003` configuration & StepCache, `004` built-in web dashboard & client tabs, `005` ephemeral runner primitives & directional sync.
+- Public-standalone boundary, milestone routing and blueprint checks codified in `ai-tools/` profile/skills (`issue-management` one-way cross-reference rules, `project-issue`, `project-release`, `eco-run-and-triage`), plus a `tests/test_public_readiness.py` blueprint/docs privacy guard.
+- Safety and storage primitives: `PipelineLock`/`PipelineLockedError` (`lock.py`) with non-blocking `flock` on `<data_root>/.pipeline.lock` + run metadata; `LocalReleaseAdapter` dev copy-on-write `.dev_sandbox` routing with `resync()`/`purge()` (and pipeline local-factory dev wiring); `RawStore` live-source deletion mirroring with prior ingest-quarantine clearing, empty-source `EmptyLiveSourceError` circuit breaker, unseen `source_pk` pruning (TEMP `_seen_pks` over bind limits), `RAW_MIRROR_PRUNED` audit code and `BatchReport.deleted`; audited frozen `CorrectionSet`/`PatchRecord`/`DropRecord`/`CorrectionTargetMissingError` with pre-map patch/drop application, `allow_new_keys` guard, `RECORD_CORRECTION_APPLIED` audit logs, transform receipt correction count, and stale `TRANSFORM_VALIDATION_FAILED` quarantine cleanup.
+- Top-level exports for the new safety/storage primitives and `Table.register_data_source` threading of frozen-only `corrections` and live `allow_empty` through full and scoped transforms.
 
 ### Changed
 - Hardened the composable core: fast non-committing `ensure_schema` guard,
@@ -51,20 +59,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `WorkflowRunner` treats workflow completion as the publish owner:
   folders push with `include_deferred=True` and `.keep_manifest.json` is
   excluded from copy pushes while scoped remote pruning runs after push.
-
-## [2026-12-23]
-
-### Added
-- Google integrations (stdlib only): `GoogleOAuth` (`google_auth.py`) with lazy base64/raw-JSON authorized-user token parsing, client override precedence, `urllib.request` refresh-token exchange, expiry-aware in-memory access-token cache, `RunLog` secret registration, `.rclone_credentials()` bridge, and `Pipeline.register_google_auth`; `GoogleDrive(auth=...)` now consumes that handle lazily.
-- `GoogleSheetsWorkbook` + `BundledJSON` (`gsheets.py`) for one-round-trip `values:batchGet` reference extraction with quoted repeated A1 ranges, deterministic UTF-8 `ref_data.json` envelope, 0-based header rows, short-row padding, blank-row skipping, trailing-empty-header trimming, and offline replay.
-- `GoogleSheetTab` (`gsheets.py`) outbound Google Sheets v4 writer: cached `tab_name -> sheetId` lookup, non-destructive `values:update` from `A1` (`USER_ENTERED` default, `RAW` opt-in), combined `rowCount`/`columnCount` resize with empty-rows `A2` blanking, bounded 429/5xx retries, dev spreadsheet routing, and dev preview CSV + `SHEET_PUBLISH_SKIPPED_DEV`.
-- Registered `GSHEETS_WORKBOOK_FETCHED`, `GSHEETS_TAB_PUBLISHED`, and `SHEET_PUBLISH_SKIPPED_DEV` log codes; top-level exports for the new Google adapters.
-- Standalone public blueprint set under `doc/blueprints/`: `README.md`, `001` state of the union/roadmap, `002` composable steps/workflows & live/frozen engine evolution, `003` configuration & StepCache, `004` built-in web dashboard & client tabs, `005` ephemeral runner primitives & directional sync.
-- Public-standalone boundary, milestone routing and blueprint checks codified in `ai-tools/` profile/skills (`issue-management` one-way cross-reference rules, `project-issue`, `project-release`, `eco-run-and-triage`), plus a `tests/test_public_readiness.py` blueprint/docs privacy guard.
-- Safety and storage primitives: `PipelineLock`/`PipelineLockedError` (`lock.py`) with non-blocking `flock` on `<data_root>/.pipeline.lock` + run metadata; `LocalReleaseAdapter` dev copy-on-write `.dev_sandbox` routing with `resync()`/`purge()` (and pipeline local-factory dev wiring); `RawStore` live-source deletion mirroring with prior ingest-quarantine clearing, empty-source `EmptyLiveSourceError` circuit breaker, unseen `source_pk` pruning (TEMP `_seen_pks` over bind limits), `RAW_MIRROR_PRUNED` audit code and `BatchReport.deleted`; audited frozen `CorrectionSet`/`PatchRecord`/`DropRecord`/`CorrectionTargetMissingError` with pre-map patch/drop application, `allow_new_keys` guard, `RECORD_CORRECTION_APPLIED` audit logs, transform receipt correction count, and stale `TRANSFORM_VALIDATION_FAILED` quarantine cleanup.
-- Top-level exports for the new safety/storage primitives and `Table.register_data_source` threading of frozen-only `corrections` and live `allow_empty` through full and scoped transforms.
-
-### Changed
 - Closed blueprint contract gaps: `repo_static` and `media_ref` in asset/`FieldSpec` contracts, runtime `max_age_days` media plumbing, Phase 5 full push (`include_deferred=True`) + scoped keep-set pruning with local `.wf-bak` failure rollback, Google Sheets `GoogleSheetTab` sheetId/`columnCount`/`USER_ENTERED` and `BundledJSON` row/header normalization, explicit `DashboardTab`/`DashboardContext` contract, and documented `v0.3.0`/`v0.4.0`/`v0.5.0` milestones.
 - Log-code registry AST scan now walks `src/eco_pipeline/**/*.py` recursively; added `RAW_MIRROR_PRUNED` and `RECORD_CORRECTION_APPLIED` to `codes.py` and `doc/elt/logging.md`; updated `raw-store.md`, `transform-orchestrator.md`, `tables.md`, `interfaces.md`, and `sqlite-release-adapter.md` contracts.
 
