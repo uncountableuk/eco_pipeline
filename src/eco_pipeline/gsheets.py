@@ -340,7 +340,7 @@ class GoogleSheetTab:
         """Concise human-readable label."""
         return f"Google Sheet: {self.tab_name}"
 
-    def describe_markdown(self, *, dev_mode: bool = False) -> str:
+    def describe_markdown(self, dev_mode: bool = False) -> str:
         """Cold-reader Markdown summary of the sheet target."""
         effective_dev = self.dev_mode or dev_mode
         lines = [

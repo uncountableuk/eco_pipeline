@@ -142,8 +142,17 @@ class GoogleOAuth:
         self._register_secret(client_secret)
         self._register_secret(oauth_token_b64)
         self._register_secret(oauth_token)
+        if log is not None:
+            self._preload_token_secrets()
 
     # -- binding / redaction --------------------------------------------
+
+    def _preload_token_secrets(self) -> None:
+        """Best-effort offline parse so token secrets join redaction early."""
+        try:
+            self._token()
+        except RuntimeError:
+            return
 
     def bind_log(self, log: Any) -> GoogleOAuth:
         """Bind a RunLog after construction and register known secrets."""
@@ -155,6 +164,8 @@ class GoogleOAuth:
             self._register_secret(self._token_data.get("client_secret"))
             self._register_secret(self._token_data.get("refresh_token"))
             self._register_secret(self._token_data.get("access_token"))
+        else:
+            self._preload_token_secrets()
         if self._access_token:
             self._register_secret(self._access_token)
         return self
@@ -298,6 +309,8 @@ class GoogleOAuth:
         cid = self._client_id()
         secret = self._client_secret()
         token_dict = dict(self._token())
+        token_dict["client_id"] = cid
+        token_dict["client_secret"] = secret
         self._refresh_token()
         payload = json.dumps(
             token_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False

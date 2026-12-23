@@ -171,9 +171,9 @@ def test_secrets_registered_for_redaction(tmp_path):
     )
     assert "arg-secret" in log.secrets
     assert token_b64 in log.secrets
+    assert "refresh-token-value" in log.secrets
     auth.access_token()
     assert "fresh-access" in log.secrets
-    assert "refresh-token-value" in log.secrets
     log.info(
         "TEST_EVENT",
         f"secret arg-secret refresh-token-value fresh-access token-cid {token_b64}",
@@ -206,6 +206,8 @@ def test_rclone_credentials_bridge_into_google_drive(tmp_path):
     }
     decoded = json.loads(base64.b64decode(creds["GOOGLE_DRIVE_OAUTH_TOKEN_B64"]))
     assert decoded["refresh_token"] == "refresh-token-value"  # noqa: S105 - fixture
+    assert decoded["client_id"] == "arg-cid"
+    assert decoded["client_secret"] == "arg-secret"  # noqa: S105 - fixture
 
     conf = tmp_path / "rclone.conf"
     drive = GoogleDrive(auth=auth, runner=FakeSyncRunner(), config_path=conf)
