@@ -3,6 +3,7 @@
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -522,3 +523,62 @@ def test_gated_adapter_skips_stale_without_network(tmp_path):
     assert got["old.jpg"] == "missing"
     assert got["fresh.jpg"] == "present"
     assert got["unknown.jpg"] == "missing"
+
+
+def test_media_blob_hash_export_and_legacy_max_age(tmp_path):
+    factory = FakeReleaseAdapterFactory(tmp_path / "releases")
+    clock = ManualClock()
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="media-blob-hash",
+        release_adapter_factory=factory,
+        sync_runner=FakeSyncRunner(),
+        clock=clock,
+    )
+    db = pipe.register_database("records", db_id="primary")
+    adapter_calls: list[tuple[str, Any]] = []
+
+    class _LegacyAdapter:
+        def download(self, name, dest, captured_at=None):
+            adapter_calls.append((name, captured_at))
+            dest.write_bytes(b"data")
+            return True
+
+    archive = pipe.register_media_archive(
+        "media",
+        source_adapter=_LegacyAdapter(),
+        max_archive_bytes=10_000,
+    )
+    assert "Media archive" in archive.describe_markdown()
+    ts = db.register_tableset("field", media_archive=archive)
+    table = ts.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("photo", "media_ref"),
+        ],
+    )
+    table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A", "photo": "p.jpg"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "photo": row["photo"], "__source_pk__": row["__source_pk__"]}
+            for row in rows
+        ],
+        frozen=True,
+    )
+    ts.load_all()
+    export_dir = tmp_path / "exported"
+    report = ts.media.backfill(max_age_days=5, export_new_dir=export_dir)
+    assert report.inserted == 1
+    assert adapter_calls == [("p.jpg", None)]
+    assert (export_dir / "p.jpg").read_bytes() == b"data"
+    assert ts.media.blob_hash("p.jpg") is not None
+    assert ts.media.blob_hash(1) == ts.media.blob_hash("p.jpg")
+    assert ts.media.blob_hash("missing.jpg") is None
+    assert ts.media.blob_hash(999) is None
+    assert ts.media.blob_hash(True) is None
+    # retry accepts runtime max_age_days path
+    ts.media.backfill(names=["p.jpg"], only_statuses=("missing", "placeholder"))
+    ts.media.retry()

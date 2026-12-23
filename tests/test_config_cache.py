@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,11 +13,14 @@ from eco_pipeline.cache import StepCache
 from eco_pipeline.config import (
     ConfigError,
     ConfigField,
+    ConfigRegistrationError,
     ConfigStore,
     MissingRequiredConfigError,
     SiteConfig,
     StepConfig,
     coerce_config_value,
+    ensure_config_field_compatible,
+    resolve_config_value,
 )
 from tests.fakes import ManualClock
 
@@ -169,3 +173,93 @@ def test_step_cache_digest_scope_salting_no_cache_and_pruning(tmp_path):
 def test_missing_required_config_error_is_value_error_subclass():
     assert issubclass(MissingRequiredConfigError, ValueError)
     assert Path("x")
+
+
+def test_config_validation_coercion_and_canonical_edges(tmp_path):
+    with pytest.raises(ConfigError, match="must match"):
+        ConfigField("Bad-Key", "str")
+    with pytest.raises(ConfigError, match="required must be a bool"):
+        ConfigField("x", "str", required=1)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="choices must be a tuple"):
+        ConfigField("x", "str", choices=["a"])  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="choices must not be empty"):
+        ConfigField("x", "str", choices=())
+    with pytest.raises(ConfigError, match="wants str"):
+        coerce_config_value(ConfigField("s", "str"), 1)
+    with pytest.raises(ConfigError, match="wants int"):
+        coerce_config_value(ConfigField("i", "int"), "abc")
+    with pytest.raises(ConfigError, match="wants float"):
+        coerce_config_value(ConfigField("f", "float"), True)
+    with pytest.raises(ConfigError, match="wants float"):
+        coerce_config_value(ConfigField("f", "float"), "abc")
+    with pytest.raises(ConfigError, match="wants float"):
+        coerce_config_value(ConfigField("f", "float"), object())
+    with pytest.raises(ConfigError, match="wants str_list"):
+        coerce_config_value(ConfigField("l", "str_list"), ["A", 1])
+    with pytest.raises(ConfigError, match="wants str_list"):
+        coerce_config_value(ConfigField("l", "str_list"), 5)
+    with pytest.raises(ConfigError, match="unknown config field type"):
+        coerce_config_value(
+            SimpleNamespace(name="x", type="bogus", default=None, required=False, choices=None), 1
+        )
+    assert (
+        coerce_config_value(ConfigField("d", "date"), datetime(2026, 7, 5, 12, tzinfo=UTC))
+        == "2026-07-05"
+    )
+    assert (
+        coerce_config_value(ConfigField("d", "date"), "today")
+        == datetime.now(UTC).date().isoformat()
+    )
+    with pytest.raises(ConfigError, match="not one of"):
+        resolve_config_value(ConfigField("mode", "str", choices=("a", "b")), "c")
+
+    with pytest.raises(ConfigError, match="non-finite"):
+        SiteConfig(org_name="X", client_repo="a/b", rules={"f": float("nan")})
+    with pytest.raises(ConfigError, match="keys must be strings"):
+        SiteConfig(org_name="X", client_repo="a/b", rules={"m": {1: "x"}})
+    with pytest.raises(ConfigError, match="eco_pipeline_repo"):
+        SiteConfig(org_name="X", client_repo="a/b", eco_pipeline_repo="bad")
+    with pytest.raises(ConfigError, match="rules must be a mapping"):
+        SiteConfig(org_name="X", client_repo="a/b", rules=[1])  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="rule key"):
+        SiteConfig(org_name="X", client_repo="a/b", rules={"Bad": 1})
+    site = SiteConfig(org_name="X", client_repo="a/b", logo_path="logo.png")  # type: ignore[arg-type]
+    assert isinstance(site.logo_path, Path)
+
+    standalone = StepConfig({"a": 1})
+    assert len(standalone) == 1 and standalone.step_name == ""
+    with pytest.raises(TypeError, match="either"):
+        StepConfig({"a": 1}, {"b": 2})
+    assert "StepConfig" in repr(standalone)
+    schema = {"a": ConfigField("a", "str", default="x")}
+    cfg = StepConfig("s", {"a": "x"}, schema=schema)
+    assert cfg.schema["a"].name == "a"
+    complex_cfg = StepConfig(
+        "s",
+        {"items": [1, 2], "day": date(2026, 1, 2), "ts": datetime(2026, 1, 2)},
+    )
+    assert len(complex_cfg.digest()) == 64
+
+    store = ConfigStore(tmp_path, dev_mode=False)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("INSERT INTO step_config_values VALUES ('s', 'bad', 'not-json', 't')")
+    assert store.raw_values()[("s", "bad")] == "not-json"
+    store.set_values({}, updated_at="t")
+    assert store.delete_keys([]) == 0
+
+    with pytest.raises(ConfigRegistrationError, match="conflicting choices"):
+        ensure_config_field_compatible(
+            ConfigField("k", "str", choices=("a", "b")),
+            ConfigField("k", "str", choices=("a", "c")),
+        )
+
+
+def test_cache_digest_all_types_and_empty_salt(tmp_path):
+    values = [None, True, 1.5, {"b": 1, "a": 2}, [1, 2], {1, 2}, object()]
+    first = StepCache.digest(*values)
+    assert first == StepCache.digest(*values)
+    assert len(first) == 64
+    cache = StepCache(tmp_path, step_name="s", salt="")
+    assert cache.is_fresh("k", "d") is False
+    cache.record("k", "d")
+    assert cache.is_fresh("k", "d") is True

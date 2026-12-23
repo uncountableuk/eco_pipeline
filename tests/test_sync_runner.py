@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from eco_pipeline.folders import CloudFolder, GoogleDrive
+from eco_pipeline.folders import CloudFolder, GoogleDrive, LocalFile
 from eco_pipeline.interfaces import CloudProvider
 from eco_pipeline.rclone import RcloneSyncRunner
 from tests.fakes import FakeProvider, FakeSyncRunner, ManualClock
@@ -259,3 +259,84 @@ def test_rclone_refreshed_token_survives_resync(tmp_path):
     after = conf.read_text(encoding="utf-8")
     assert "fresh-from-google" in after  # not clobbered back to the expired token
     assert conf.stat().st_mtime_ns == before
+
+
+def test_folders_google_drive_and_local_asset_edges(tmp_path):
+    with pytest.raises(ValueError, match="must be relative"):
+        LocalFile("/abs/file", data_root=tmp_path)
+    with pytest.raises(ValueError, match="escapes its root"):
+        LocalFile("../escape", data_root=tmp_path)
+    with pytest.raises(ValueError, match="needs a folder"):
+        LocalFile("x")
+    asset = LocalFile("file.txt", data_root=tmp_path)
+    assert asset.path == tmp_path / "file.txt"
+    asset.data_root = None
+    with pytest.raises(RuntimeError, match="no resolvable root"):
+        asset.resolve()
+
+    class _Provider(FakeProvider):
+        pass
+
+    provider = _Provider(FakeSyncRunner(), "unused")
+    with pytest.raises(ValueError, match="non-empty remote_id"):
+        CloudFolder(provider, "gdrive", "", data_root=tmp_path)
+    with pytest.raises(ValueError, match="unknown sync_type"):
+        CloudFolder(provider, "gdrive", "r", data_root=tmp_path, sync_type="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="project-relative"):
+        CloudFolder(provider, "/abs", "r", data_root=tmp_path)
+    push_only = CloudFolder(provider, "gdrive", "r", data_root=tmp_path, sync_type="push")
+    push_only.pull()
+    push_only.sync()
+    pull_only = CloudFolder(provider, "gdrive", "r", data_root=tmp_path, sync_type="pull")
+    pull_only.push()
+
+    # GoogleDrive config path derived from runner, token errors, config identity errors
+    runner = RcloneSyncRunner(config_path=tmp_path / "runner.conf")
+    drive = GoogleDrive({}, runner=runner)
+    assert drive._config_file() == tmp_path / "runner.conf"
+    bad_json = GoogleDrive(
+        {
+            "GOOGLE_DRIVE_CLIENT_ID": "cid",
+            "GOOGLE_DRIVE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_OAUTH_TOKEN": "not-json",
+        },
+        runner=FakeSyncRunner(),
+    )
+    with pytest.raises(RuntimeError, match="not JSON"):
+        bad_json._render_config()
+    no_refresh = GoogleDrive(
+        {
+            "GOOGLE_DRIVE_CLIENT_ID": "cid",
+            "GOOGLE_DRIVE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_OAUTH_TOKEN": "{}",
+        },
+        runner=FakeSyncRunner(),
+    )
+    with pytest.raises(RuntimeError, match="no refresh_token"):
+        no_refresh._render_config()
+    assert bad_json._config_identity("client_id = x\nclient_secret = y\ntoken = not-json") is None
+    assert no_refresh._config_identity("client_id = x\nclient_secret = y\ntoken = {}") is None
+    existing_conf = tmp_path / "existing.conf"
+    existing_conf.write_text("[gdrive]\n", encoding="utf-8")
+    empty_drive = GoogleDrive({}, runner=FakeSyncRunner(), config_path=existing_conf)
+    empty_drive._ensure_configured()
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], timeout: int):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout="a.csv\nsub/b.csv\n", stderr="")
+
+    live_runner = RcloneSyncRunner(config_path=tmp_path / "live.conf", run=fake_run)
+    live = GoogleDrive(
+        {
+            "GOOGLE_DRIVE_CLIENT_ID": "cid",
+            "GOOGLE_DRIVE_CLIENT_SECRET": "sec",
+            "GOOGLE_DRIVE_OAUTH_TOKEN": '{"refresh_token": "rt"}',
+        },
+        runner=live_runner,
+        config_path=tmp_path / "live.conf",
+    )
+    live.delete_remote("remote", "x/y")
+    assert live.list_remote_files("remote", "x") == ["a.csv", "sub/b.csv"]
+    assert len(calls) == 2

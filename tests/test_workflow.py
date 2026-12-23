@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,13 +16,22 @@ from eco_pipeline.config import (
     ConfigField,
     ConfigRegistrationError,
     MissingRequiredConfigError,
+    StepConfig,
     UnknownConfigKeyError,
 )
-from eco_pipeline.database import ReadTable, WriteTable
+from eco_pipeline.database import (
+    MediaReader,
+    RawSlice,
+    ReadTable,
+    SheetTabSink,
+    WriteTable,
+)
 from eco_pipeline.interfaces import FieldSpec
+from eco_pipeline.media import MediaArchive
 from eco_pipeline.pipeline import Pipeline
 from eco_pipeline.steps import (
     Step,
+    _callable_accepts,
     archive_media,
     fetch_live_source,
     load_standard_tables,
@@ -30,9 +41,14 @@ from eco_pipeline.workflow import (
     MissingPrerequisiteError,
     QuarantineNotEmptyError,
     Workflow,
+    WorkflowError,
+    WorkflowRunner,
+    _emit_raw,
+    _validate_keep_manifest,
 )
 from tests.fakes import (
     DictSource,
+    FakeLog,
     FakeProvider,
     FakeReleaseAdapterFactory,
     FakeSyncRunner,
@@ -588,3 +604,556 @@ def test_builtin_fetch_live_source_and_archive_media_max_age(tmp_path):
             )
         finally:
             conn.close()
+
+
+def _git(repo: Path, *args: str) -> None:
+    proc = subprocess.run(  # noqa: S603 - fixed list-form test subprocess
+        ["git", *args],  # noqa: S607 - test-local git binary
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def _temp_git_repo(tmp_path: Path, *, dirty: bool = False) -> Path:
+    repo = tmp_path / ("dirty-repo" if dirty else "clean-repo")
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "note.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    if dirty:
+        (repo / "note.txt").write_text("dirty\n", encoding="utf-8")
+    return repo
+
+
+def test_steps_builtins_edge_paths(tmp_path):
+    with pytest.raises(ValueError, match="fn must be callable"):
+        Step("s", {}, {}, object())  # type: ignore[arg-type]
+    # **kwargs accepts config without explicit config parameter
+    Step("s", {}, {}, lambda **kwargs: None, config={"k": ConfigField("k", "str")})
+    assert _callable_accepts(lambda x=1: None, "x")
+    assert not _callable_accepts(lambda: None, "x")
+
+    pipe, _, _, _ = _pipe(tmp_path)
+    target = pipe.local_file("out/live.json")
+    target_path = target.resolve()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text("existing", encoding="utf-8")
+    calls: list[str] = []
+
+    class _FetchApi:
+        asset_id = "api:fetch"
+        kind = "api"
+        label = "Fetch API"
+
+        def fetch(self, dest: Path) -> None:
+            calls.append("fetch")
+
+    step = fetch_live_source("get", api=_FetchApi(), target=target, default_refresh=False)
+    pipe.register_workflow(Workflow("fetch_wf", [step]))
+    result = pipe.run_workflow("fetch_wf")
+    assert result["steps"][0]["metrics"]["skipped"] == 1
+    assert calls == []
+
+    class _ZipApi:
+        asset_id = "api:zip"
+        kind = "api"
+        label = "Zip API"
+
+        def get_zip(self, dest: Path) -> None:
+            calls.append("zip")
+
+    step2 = fetch_live_source("get2", api=_ZipApi(), target=target, default_refresh=True)
+    pipe.register_workflow(Workflow("fetch_zip", [step2]))
+    pipe.run_workflow("fetch_zip")
+    assert calls == ["zip"]
+
+    def callable_api(dest: Path, refresh: bool = False) -> None:
+        calls.append(f"callable:{refresh}")
+
+    step3 = fetch_live_source("get3", api=callable_api, target=target, default_refresh=True)
+    pipe.register_workflow(Workflow("fetch_callable", [step3]))
+    pipe.run_workflow("fetch_callable")
+    assert calls[-1] == "callable:True"
+
+    class _BadApi:
+        asset_id = "api:bad"
+        kind = "api"
+        label = "Bad"
+
+    step4 = fetch_live_source("get4", api=_BadApi(), target=target, default_refresh=True)
+    pipe.register_workflow(Workflow("fetch_bad", [step4]))
+    with pytest.raises(RuntimeError, match="no supported live fetch"):
+        pipe.run_workflow("fetch_bad")
+
+    # stage_raw/load_standard_tables table selection variants
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        frozen=False,
+    )
+    assert "raw" in stage_raw("by_mapping", tables={"items": table}).outputs
+    assert "raw" in stage_raw("by_tableset", tables=ts).outputs
+    assert "raw" in stage_raw("by_database", tables=db).outputs
+    assert "raw" in stage_raw("by_single", tables=table).outputs
+    with pytest.raises(ValueError, match="must be a Table"):
+        stage_raw("bad", tables="items")
+    with pytest.raises(ValueError, match="unknown table reference"):
+        stage_raw("bad2", tables=["items"])
+    assert "raw" in load_standard_tables("load_ts", database=ts).outputs
+    assert "raw" in load_standard_tables("load_all", database=db).outputs
+    assert "raw" in load_standard_tables("load_one", database=db, tables=[table]).outputs
+    with pytest.raises(ValueError, match="Database or TableSet"):
+        load_standard_tables("bad_db", database=object())
+    with pytest.raises(ValueError, match="unknown table"):
+        load_standard_tables("bad_table", database=ts, tables=["nope"])
+
+    export_dir = pipe.local_dir("exported")
+    archive = pipe.register_media_archive("media")
+    step_export = archive_media(
+        "archive_export",
+        database=db,
+        media_archive=archive,
+        export_new_dir=export_dir,
+    )
+    assert "export" in step_export.outputs
+
+
+def test_keep_manifest_validation_and_summary_failure(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    manifest = out / ".keep_manifest.json"
+    manifest.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        _validate_keep_manifest(out)
+    manifest.write_text(json.dumps({"version": 2, "paths": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="version 1"):
+        _validate_keep_manifest(out)
+    manifest.write_text(json.dumps({"version": 1, "paths": "x"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="list of strings"):
+        _validate_keep_manifest(out)
+    manifest.write_text(json.dumps({"version": 1, "paths": ["/abs"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsafe path"):
+        _validate_keep_manifest(out)
+    manifest.write_text(json.dumps({"version": 1, "paths": ["a/../../b"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsafe path"):
+        _validate_keep_manifest(out)
+
+    # invalid workflow declarations
+    with pytest.raises(ValueError, match="invalid workflow name"):
+        Workflow("Bad Name", [])
+    with pytest.raises(TypeError, match="Step or Workflow"):
+        Workflow("bad", [object()])  # type: ignore[list-item]
+
+    # FakeLog fallback emitter and failed summary output
+    log = FakeLog()
+    _emit_raw(log, "ERROR", "RUN_FAILED", "boom", {"x": 1})
+    assert log.calls == [("ERROR", "RUN_FAILED", "boom", {"x": 1})]
+
+    pipe, _, _, _ = _pipe(tmp_path)
+    report = pipe.local_file("output/report.txt")
+
+    def explode(report: Path) -> None:
+        raise RuntimeError("summary-fail")
+
+    pipe.register_workflow(Workflow("explode", [Step("explode", {}, {"report": report}, explode)]))
+    summary = tmp_path / "summary.md"
+    with pytest.raises(RuntimeError, match="summary-fail"):
+        pipe.run_workflow("explode", summary_out=summary)
+    body = summary.read_text(encoding="utf-8")
+    assert "summary-fail" in body and "failed" in body
+
+
+def test_workflow_dirty_git_sync_prerequisites_and_asset_edges(tmp_path):
+    # Dirty git refusal with explicit code_repo_path on published DB/archive
+    dirty_repo = _temp_git_repo(tmp_path, dirty=True)
+    pipe, _, _, _ = _pipe(tmp_path)
+    db = pipe.register_database(
+        "records",
+        db_id="primary",
+        publish_to_github=True,
+        github_repo="o/r",
+        github_token="tok",  # noqa: S106 - fake credential
+        code_repo_path=dirty_repo,
+    )
+    ts_dirty = db.register_tableset("field")
+    table_dirty = ts_dirty.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+
+    def write_item(item: WriteTable) -> None:
+        item.replace_rows([{"id": "A"}])
+
+    pipe.register_workflow(
+        Workflow("dirty", [Step("write_item", {}, {"item": table_dirty}, write_item)])
+    )
+    with pytest.raises(Exception, match="dirty tree"):
+        pipe.run_workflow("dirty")
+
+    # Archive dirty check branch
+    pipe2, _, _, _ = _pipe(tmp_path / "p2")
+    archive = pipe2.register_media_archive(
+        "media",
+        publish_to_github=True,
+        github_repo="o/r",
+        github_token="tok",  # noqa: S106 - fake credential
+        code_repo_path=dirty_repo,
+    )
+    db2 = pipe2.register_database("records", db_id="primary2")
+    db2.register_tableset("field", media_archive=archive)
+    out2 = pipe2.local_file("output/report.txt")
+    pipe2.register_workflow(
+        Workflow(
+            "dirty_media", [Step("w", {}, {"report": out2}, lambda report: report.write_text("x"))]
+        )
+    )
+    with pytest.raises(Exception, match="dirty tree"):
+        pipe2.run_workflow("dirty_media")
+
+    # Sync called once for published touched DBs when clean input
+    sync_events: list[str] = []
+
+    class _SyncAdapter:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        @contextmanager
+        def read_path(self):
+            yield self.path
+
+        @contextmanager
+        def write_path(self, *, defer_publish: bool = False):
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            yield self.path
+
+        def sync(self):
+            sync_events.append("sync")
+
+        def publish(self):
+            sync_events.append("publish")
+
+    class _SyncFactory:
+        def __init__(self) -> None:
+            self.handles: dict[str, _SyncAdapter] = {}
+
+        def __call__(self, db_id: str):
+            if db_id not in self.handles:
+                self.handles[db_id] = _SyncAdapter(tmp_path / "sync" / f"{db_id}.sqlite")
+            return self.handles[db_id]
+
+        def exists(self, db_id: str) -> bool:
+            return False
+
+        def remote_exists(self, db_id: str) -> bool:
+            return False
+
+    pipe3 = Pipeline(
+        tmp_path / "p3",
+        run_label="sync",
+        release_adapter_factory=_SyncFactory(),
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    db3 = pipe3.register_database(
+        "records",
+        db_id="sync-db",
+        publish_to_github=True,
+        github_repo="o/r",
+        github_token="tok",  # noqa: S106 - fake credential
+    )
+    ts3 = db3.register_tableset("field")
+    table3 = ts3.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    table3.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        frozen=False,
+    )
+    ts3.load_all()
+    sync_events.clear()
+    pipe3.register_workflow(
+        Workflow(
+            "sync_wf",
+            [load_standard_tables("load", database=db3, tables=["items"])],
+        )
+    )
+    pipe3.run_workflow("sync_wf")
+    assert sync_events.count("sync") >= 1 and "publish" in sync_events
+
+    # Asset missing checks: LocalDir, non-consumable Table/TableSet, RawSlice/MediaArchive skip
+    pipe4, _, _, _ = _pipe(tmp_path / "p4")
+    runner = WorkflowRunner(pipe4, Workflow("tmp", []))
+    missing_dir = pipe4.local_dir("no_dir")
+    assert "missing directory" in (runner._asset_missing(missing_dir) or "")
+    assert runner._asset_missing(pipe4.local_dir(".")) is None
+    db4 = pipe4.register_database("records", db_id="primary4")
+    ts4 = db4.register_tableset("field")
+    table4 = ts4.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    assert "not consumable" in (runner._asset_missing(table4) or "")
+    assert "not consumable" in (runner._asset_missing(ts4) or "")
+    assert runner._asset_missing(RawSlice("raw", database=db4)) is None
+    archive4 = pipe4.register_media_archive("media")
+    assert runner._asset_missing(archive4) is None
+
+    # _step_path fallback read_path and missing path error
+    read_resources: list[Any] = []
+    path = runner._step_path(db4, {}, read_resources)
+    assert isinstance(path, Path) and read_resources
+    for res in read_resources:
+        res.__exit__(None, None, None)
+    with pytest.raises(RuntimeError, match="cannot resolve database read path"):
+        runner._step_path(SimpleNamespace(active_db_path=lambda: None), {}, [])
+
+    # _archive_service fallback via _archive_database and missing link error
+    db4.register_tableset("linked", media_archive=archive4)
+    archive4._archive_database = db4
+    tableset, service = runner._archive_service(archive4, {})
+    assert tableset.name == "linked" and service is not None
+    orphan = MediaArchive("orphan")
+    with pytest.raises(RuntimeError, match="not linked"):
+        runner._archive_service(orphan, {})
+
+
+def test_workflow_tableset_mapping_sheet_sink_media_reader_and_errors(tmp_path):
+    pipe, _, _, _ = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    ts.register_table(
+        "items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("n", "int"),
+        ],
+    )
+    ts.register_view("v_items", "SELECT id FROM items")
+    report = pipe.local_file("output/report.txt")
+
+    def write_items(field: dict[str, WriteTable]) -> dict[str, int]:
+        field["items"].replace_rows([{"id": "A", "n": 1}, {"id": "B", "n": 2}])
+        return {"written": 2}
+
+    def read_items(field: dict[str, ReadTable], report: Path) -> dict[str, int]:
+        rows = field["items"].fetch_dicts()
+        assert "v_items" in field
+        report.write_text(",".join(row["id"] for row in rows), encoding="utf-8")
+        return {"read": len(rows)}
+
+    pipe.register_workflow(
+        Workflow(
+            "mapping",
+            [
+                Step("write_items", {}, {"field": ts}, write_items),
+                Step("read_items", {"field": ts}, {"report": report}, read_items),
+            ],
+        )
+    )
+    result = pipe.run_workflow("mapping")
+    assert result["steps"][0]["metrics"] == {"written": 2}
+    assert report.resolve().read_text(encoding="utf-8") == "A,B"
+
+    # SheetTabSink output asset path
+    log_binds: list[str] = []
+
+    class _SheetTab:
+        asset_id = "gsheet:sheet/Report"
+        kind = "gsheet"
+        label = "Google Sheet: Report"
+        tab_name = "Report"
+        spreadsheet_id = "sheet"
+
+        def describe_markdown(self, *, dev_mode: bool = False) -> str:
+            return "sheet"
+
+        def bind_log(self, log: Any) -> _SheetTab:
+            log_binds.append("log")
+            return self
+
+        def bind_clock(self, clock: Any) -> _SheetTab:
+            log_binds.append("clock")
+            return self
+
+        def write_rows(self, headers: list[Any], rows: list[Any]) -> dict[str, Any]:
+            return {"published": True, "rows": len(rows)}
+
+    tab = _SheetTab()
+
+    def write_sheet(sheet: Any) -> dict[str, int]:
+        assert isinstance(sheet, SheetTabSink)
+        sheet.write_rows(["id"], [["A"]])
+        return {"sheets": 1}
+
+    pipe.register_workflow(
+        Workflow("sheet", [Step("write_sheet", {}, {"sheet": tab}, write_sheet)])
+    )
+    assert pipe.run_workflow("sheet")["status"] == "completed"
+    assert log_binds == ["log", "clock"]
+
+    # Direct runner checks: metrics validation, build kwargs errors, source bind,
+    # media reader input, Step asset rejection, keep-manifest edge paths.
+    runner = WorkflowRunner(pipe, Workflow("scratch", []))
+    metric_step = Step("metric_step", {}, {}, lambda: None)
+    with pytest.raises(ValueError, match="non-mapping"):
+        runner._validate_metrics(metric_step, 5)
+    with pytest.raises(ValueError, match="non-string metric key"):
+        runner._validate_metrics(metric_step, {1: 2})
+    with pytest.raises(ValueError, match="must be int/float/str/bool"):
+        runner._validate_metrics(metric_step, {"x": []})
+
+    class _NoSignatureCallable:
+        @property
+        def __signature__(self):
+            raise ValueError("no signature")
+
+        def __call__(self) -> None:
+            return None
+
+    sigless_step = Step("sigless", {}, {}, _NoSignatureCallable())
+    kwargs = runner._build_kwargs(
+        sigless_step,
+        {},
+        StepConfig("sigless", {}),
+        no_cache=False,
+        ephemeral_outputs=False,
+    )
+    assert "config" in kwargs and "site" in kwargs and "cache" in kwargs
+    extra_param_step = Step("extra_param", {}, {}, lambda missing, **kwargs: None)
+    with pytest.raises(RuntimeError, match="unresolved parameter"):
+        runner._build_kwargs(
+            extra_param_step,
+            {},
+            StepConfig("extra_param", {}),
+            no_cache=False,
+            ephemeral_outputs=False,
+        )
+
+    class _RaisingClient:
+        def bind_log(self, log: Any) -> None:
+            raise RuntimeError("bind failed")
+
+    assert isinstance(
+        runner._resolve_asset_handle(
+            _RaisingClient(),
+            name="api",
+            is_output=False,
+            sessions={},
+            read_resources=[],
+            write_tables=[],
+            config=StepConfig("s", {}),
+        ),
+        _RaisingClient,
+    )
+
+    archive = pipe.register_media_archive("media")
+    ts_media = db.register_tableset("linked", media_archive=archive)
+    media_reader = runner._resolve_asset_handle(
+        archive,
+        name="media",
+        is_output=False,
+        sessions={},
+        read_resources=[],
+        write_tables=[],
+        config=StepConfig("s", {}),
+    )
+    assert isinstance(media_reader, MediaReader)
+    assert ts_media.tables == {}
+    with pytest.raises(TypeError, match="steps cannot be passed"):
+        runner._resolve_asset_handle(
+            metric_step,
+            name="step",
+            is_output=False,
+            sessions={},
+            read_resources=[],
+            write_tables=[],
+            config=StepConfig("s", {}),
+        )
+
+    # _quarantine_count branches
+    fake_session = SimpleNamespace(path=None, database=SimpleNamespace(name="db"))
+    assert runner._quarantine_count(fake_session) == 0  # type: ignore[arg-type]
+    bad_path = tmp_path / "bad.sqlite"
+    bad_path.write_text("not sqlite", encoding="utf-8")
+    fake_session.path = bad_path
+    assert runner._quarantine_count(fake_session) == 0  # type: ignore[arg-type]
+
+    # _collect_keep_manifests no-manifest and folder-root branches
+    folder = pipe.register_cloud_folder(
+        FakeProvider(FakeSyncRunner(), "unused"),
+        "gdrive",
+        "prod",
+        dev_remote_id="dev",
+    )
+    no_manifest_step = Step(
+        "no_manifest", {}, {"out": folder.subdir("output/none")}, lambda out: None
+    )
+    assert runner._collect_keep_manifests(no_manifest_step) == []
+    root_dir = folder.subdir(".")
+    root_path = root_dir.resolve()
+    root_path.mkdir(parents=True, exist_ok=True)
+    (root_path / ".keep_manifest.json").write_text(
+        json.dumps({"version": 1, "paths": []}), encoding="utf-8"
+    )
+    root_step = Step("root_manifest", {}, {"out": root_dir}, lambda out: None)
+    assert runner._collect_keep_manifests(root_step) == []
+    # duplicate keep manifests merge
+    runner._prune_keep_manifests(
+        [(folder, "output/dup", ["a.csv"]), (folder, "output/dup", ["b.csv"])]
+    )
+
+
+def test_workflow_not_consumable_and_failure_log_push(tmp_path):
+    pipe, _, _runner, _ = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table_a = ts.register_table("a", schema=[FieldSpec("id", "str", pk=True)])
+    ts.register_table("b", schema=[FieldSpec("id", "str", pk=True)])
+    pipe.register_workflow(
+        Workflow(
+            "partial",
+            [
+                Step(
+                    "write_a",
+                    {},
+                    {"a": table_a},
+                    lambda a: (a.replace_rows([{"id": "A"}]), None)[1],
+                )
+            ],
+        )
+    )
+    with pytest.raises(WorkflowError, match="not consumable"):
+        pipe.run_workflow("partial")
+
+    # Failure log push onto a registered cloud folder
+    pipe2, _, sync_runner, _ = _pipe(tmp_path / "p2", logs_dir="gdrive/logs")
+    pipe2.register_cloud_folder(
+        FakeProvider(sync_runner, "unused"),
+        "gdrive",
+        "prod",
+        dev_remote_id="dev",
+    )
+    report = pipe2.local_file("output/report.txt")
+
+    def boom(report: Path) -> None:
+        raise RuntimeError("push-logs")
+
+    pipe2.register_workflow(Workflow("boom", [Step("boom", {}, {"report": report}, boom)]))
+    with pytest.raises(RuntimeError, match="push-logs"):
+        pipe2.run_workflow("boom")
+    logs_dir = pipe2.log.logs_dir
+    assert any(
+        call[0] == "to" and call[1] == str(logs_dir) and call[2] == "prod"
+        for call in sync_runner.calls
+    )

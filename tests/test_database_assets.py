@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from eco_pipeline.config import SiteConfig
-from eco_pipeline.database import MediaReader, RawSlice, ReadTable, SheetTabSink, WriteTable
+from eco_pipeline.database import (
+    Database,
+    MediaReader,
+    MediaWriter,
+    RawSlice,
+    RawSliceHandle,
+    ReadTable,
+    SheetTabSink,
+    WriteTable,
+    _adapter_db_path,
+)
 from eco_pipeline.folders import LocalDir, LocalFile
 from eco_pipeline.interfaces import FieldSpec
 from eco_pipeline.pipeline import Pipeline
@@ -260,3 +272,133 @@ def test_database_deferred_write_and_publish_seam(tmp_path):
     db.publish()
     assert events == [("write", True), ("publish", None)]
     assert db.is_consumable() is False
+
+
+def test_database_and_handles_edge_paths(tmp_path):
+    assert _adapter_db_path(object()) is None
+    with pytest.raises(ValueError, match="non-empty name"):
+        Database("", "db", object(), clock=ManualClock(), log=object())
+    pipe, _factory, _, clock = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    assert db.db_id == "primary" and db.log is pipe.log and db.clock is clock
+    assert db.media_archive is None and db.tablesets["field"] is ts
+    with pytest.raises(ValueError, match="unknown tableset"):
+        db.tableset("nope")
+    with pytest.raises(ValueError, match="non-empty name"):
+        db.register_tableset("")
+    with db.read_path() as path:
+        assert isinstance(path, Path)
+    with db.write_path(defer_publish=False) as path:
+        assert isinstance(path, Path)
+    db.load_all()  # empty tablesets: no-op loop
+    assert db.is_consumable() is False
+    assert ts.db_id == "primary"
+    assert ts.tables == {} and ts.views == {}
+    assert "No tables registered" in ts.describe_markdown()
+
+    # TableSet view validation / selection / asset properties
+    table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    with pytest.raises(ValueError, match="already has view"):
+        ts.register_view("v", "SELECT 1")
+        ts.register_view("v", "SELECT 1")
+    with pytest.raises(ValueError, match="must match"):
+        ts.register_view("bad-name", "SELECT 1")
+    with pytest.raises(ValueError, match="needs SQL"):
+        ts.register_view("v2", "")
+    assert ts.tables["items"] is table and table.schema == table.spec
+    assert table.label == "Table: items"
+    assert ts._select_tables(None) == [table]
+    assert ts._select_tables(["items"]) == [table]
+    with pytest.raises(ValueError, match="unknown table"):
+        ts._select_tables(["nope"])
+    with pytest.raises(ValueError, match="unknown table"):
+        ts._select_tables([object()])
+
+    # RawSlice validation + handle fallback / connection without session callback
+    with pytest.raises(ValueError, match="non-empty name"):
+        RawSlice("")
+    raw = RawSlice("items", database=db)
+    handle = RawSliceHandle(raw)
+    assert handle._tableset() is ts
+    with handle.connection() as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+    raw_with_table = RawSlice("listed", tables=[table], database=db)
+    listed_handle = RawSliceHandle(raw_with_table)
+    assert listed_handle.stage_raw() == {"staged": 0}
+    assert listed_handle.load_standard_tables() == {"rows": 0}
+    # direct tables argument grouping path
+    assert handle.stage_raw([table], frozen_only=True) == {"staged": 0}
+    assert handle.load_standard_tables([table]) == {"rows": 0}
+
+    # ReadTable view/no-spec fallback + unresolved path
+    db_path = db.active_db_path()
+    assert db_path is not None
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE VIEW IF NOT EXISTS v_items AS SELECT id FROM items")
+    view_reader = ReadTable("v_items", db_path=db_path)
+    assert view_reader.fetch_dicts() == []
+    with pytest.raises(RuntimeError, match="cannot resolve database path"):
+        ReadTable(object())
+    table_reader = ReadTable(table)
+    assert table_reader.db_path == db_path
+    table_reader.close()
+
+    # WriteTable validation/media ref/no-pk/finalize empty/unresolved path
+    media_table = ts.register_table(
+        "media_items",
+        schema=[
+            FieldSpec("id", "str", nullable=False, pk=True),
+            FieldSpec("photo", "media_ref"),
+        ],
+    )
+    writer = WriteTable(media_table, db_path=db_path, clock=clock)
+    writer.upsert_rows([{"id": "A", "photo": "p.jpg"}])
+    media_id = writer.conn.execute("SELECT photo FROM media_items").fetchone()[0]
+    assert isinstance(media_id, int)
+    writer.upsert_rows([{"id": "B", "photo": media_id}])
+    writer.close()
+    with pytest.raises(ValueError, match="must be a mapping"):
+        WriteTable(media_table, db_path=db_path).replace_rows([[1]])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="duplicate primary key"):
+        WriteTable(media_table, db_path=db_path).replace_rows([{"id": "A"}, {"id": "A"}])
+    with pytest.raises(RuntimeError, match="cannot resolve database path"):
+        _ = WriteTable(SimpleNamespace(name="loose", spec=[])).conn
+    no_pk_table = ts.register_table("loose", schema=[FieldSpec("x", "str")])
+    no_pk_writer = WriteTable(no_pk_table, db_path=db_path)
+    no_pk_writer.upsert_rows([{"x": "a"}, {"x": "b"}])
+    no_pk_writer.close()
+    unused = WriteTable(no_pk_table, db_path=db_path)
+    assert unused.finalize("unused") is None
+    unused.close()
+
+    # ReadTable/MediaReader/MediaWriter/SheetTabSink small surfaces
+    class _Service:
+        def serve(self, ref: int | str):
+            return SimpleNamespace(blob_hash="fallback") if ref == "x" else None
+
+    reader = MediaReader(_Service())
+    assert reader.archive_id is None
+    assert reader.blob_hash("x") == "fallback"
+    assert reader.blob_hash("y") is None
+
+    calls: list[tuple[Any, ...]] = []
+
+    class _WriterService:
+        def backfill(self, **kwargs: Any):
+            calls.append(tuple(sorted(kwargs.items())))
+            return SimpleNamespace(inserted=0, updated=0)
+
+    writer_handle = MediaWriter(_WriterService())
+    writer_handle.retry()
+    assert calls
+
+    class _Tab:
+        tab_name = "Report"
+        spreadsheet_id = "sheet"
+
+        def write_rows(self, headers: list[Any], rows: list[Any]):
+            return None
+
+    sink = SheetTabSink(_Tab())
+    assert sink.tab_name == "Report"

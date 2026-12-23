@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from eco_pipeline import cli
-from eco_pipeline.config import ConfigField, SiteConfig
+from eco_pipeline.config import ConfigError, ConfigField, SiteConfig
+from eco_pipeline.describe import (
+    _asset_description,
+    _code_default,
+    _mermaid_id,
+    describe_database,
+    describe_pipeline_asset_method,
+)
+from eco_pipeline.interfaces import FieldSpec
 from eco_pipeline.pipeline import Pipeline
 from eco_pipeline.steps import Step, fetch_live_source
 from eco_pipeline.workflow import Workflow
@@ -179,3 +190,87 @@ def test_cli_show_marks_required_and_stale_rows(tmp_path):
     fetch_step = fetch_live_source("fetch", api=_Api(), target=src)
     assert fetch_step.config["refresh"].default is False
     assert json.loads(json.dumps({"ok": True}))["ok"] is True
+
+
+def test_describe_and_cli_helper_edges(tmp_path):
+    assert _mermaid_id("123") == "n_123"
+    assert _code_default(ConfigField("l", "str_list", default=("a", "b"))) == "a, b"
+
+    class _LegacyAsset:
+        asset_id = "legacy:1"
+        kind = "api"
+        label = "Legacy"
+
+        def describe_markdown(self):
+            return "legacy-markdown"
+
+    assert "legacy-markdown" in _asset_description(_LegacyAsset(), dev_mode=False)
+    assert "Asset ID" in _asset_description(object(), dev_mode=False)
+
+    empty_step = Step("empty", {}, {}, lambda: None)
+    md = empty_step.describe_markdown()
+    assert "_None_" in md and "_No config fields._" in md
+
+    pipe = _pipe(tmp_path)
+    db = pipe.register_database("records", db_id="primary")
+    ts = db.register_tableset("field")
+    table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+    pipe.register_media_archive("media")
+    pipe.register_google_auth("google", client_id="cid")
+    assert "### Database: `records`" in describe_database(db)
+    assert "no workflows" in pipe.describe().lower() or "No workflows" in pipe.describe()
+    assert "Database" in describe_pipeline_asset_method(pipe)
+
+    out = pipe.local_file("output/report.txt")
+    step_one = Step("one", {"items": table}, {"report": out}, lambda items, report: None)
+    step_two = Step("two", {"items": table}, {}, lambda items: None)
+    wf = pipe.register_workflow(Workflow("two", [step_one, step_two], description="dup assets"))
+    wf_md = wf.describe()
+    assert "Database records / TableSet field" in wf_md
+    assert "## Asset details" in wf_md
+    # table asset duplicate is emitted once
+    assert wf_md.count("#### items") == 1
+
+    # TableSet group label path
+    ts_step = Step("ts_step", {"field": ts}, {}, lambda field: None)
+    ts_wf = pipe.register_workflow(Workflow("ts_wf", [ts_step]))
+    assert "Database records" in ts_wf.describe()
+
+    # persisted store failure in describe is swallowed
+    class _BrokenStore:
+        def raw_values(self):
+            raise RuntimeError("broken")
+
+    pipeline_like = SimpleNamespace(
+        _store=lambda: _BrokenStore(),
+        cloud_folders=[],
+        databases={},
+        _archives={},
+        _google_auths={},
+        workflows={},
+        dev_mode=False,
+    )
+    wf_no_config = Workflow("plain", [Step("plain_step", {}, {}, lambda: None)])
+    assert "No config fields" in wf_no_config.describe() or "plain_step" in wf_no_config.describe()
+    from eco_pipeline.describe import describe_workflow
+
+    assert "plain_step" in describe_workflow(wf_no_config, pipeline=pipeline_like)
+
+    # CLI helper edge paths
+    from eco_pipeline import cli
+
+    with pytest.raises(ValueError, match=r"pkg\.mod:factory"):
+        cli._load_app_factory("no_colon")
+    with pytest.raises(ConfigError, match="expects"):
+        cli._parse_set_values([["=x"]])
+
+    import sys
+    import types
+
+    mod = types.ModuleType("cli_cov_fixture")
+    mod.make = lambda data_root, dev_mode: (data_root, dev_mode)  # type: ignore[attr-defined]
+    sys.modules["cli_cov_fixture"] = mod
+    assert cli._build_pipeline("cli_cov_fixture:make", tmp_path, True) == (tmp_path, True)
+    assert cli._format_value(("a", "b")) == "a,b"
+    assert cli._format_value(True) == "true"
+    assert cli._format_value(None) == "None"
