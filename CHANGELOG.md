@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [2026-12-23]
+## [Unreleased]
+
+## [2026-12-23] - v0.3.0
 
 ### Added
 - Composable core: `Database`/`TableSet`/`Table` hierarchy (legacy

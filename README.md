@@ -20,7 +20,7 @@ reports stay in the consuming project repository.
 Install from a pinned release tag:
 
 ```bash
-pip install git+https://github.com/uncountableuk/eco_pipeline.git@v0.2.1
+pip install git+https://github.com/uncountableuk/eco_pipeline.git@v0.3.0
 ```
 
 ## Quickstart
