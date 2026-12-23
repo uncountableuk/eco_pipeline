@@ -63,11 +63,11 @@ def test_engine_codes_are_bare_names():
 
 
 def test_project_codes_live_outside_registry():
-    assert is_project_code("GG_CORRECTION_APPLIED")
+    assert is_project_code("ACME_CORRECTION_APPLIED")
     assert is_project_code("ACME_FETCH_RETRYABLE")
     assert not is_project_code("BALLAST_SKIP")
     assert is_engine_code("BALLAST_SKIP")
-    assert not is_engine_code("GG_CORRECTION_APPLIED")
+    assert not is_engine_code("ACME_CORRECTION_APPLIED")
 
 
 def test_every_emitted_engine_code_is_registered():
@@ -75,13 +75,14 @@ def test_every_emitted_engine_code_is_registered():
 
     Catches unregistered emissions like the `PRUNE_REMOTE` gap at the source
     instead of at runtime (sinks never validate — the registry is the contract).
+    Scans subpackages recursively too.
     """
     import ast
     from pathlib import Path
 
     src = Path(__file__).resolve().parents[1] / "src" / "eco_pipeline"
     emitted: set[tuple[str, str]] = set()
-    for path in sorted(src.glob("*.py")):
+    for path in sorted(src.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
@@ -92,7 +93,7 @@ def test_every_emitted_engine_code_is_registered():
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 code = first.value
                 if code.isupper() and code.replace("_", "").isalnum():
-                    emitted.add((path.name, code))
+                    emitted.add((path.relative_to(src).as_posix(), code))
     unknown = sorted(
         f"{code} ({fname})"
         for fname, code in emitted

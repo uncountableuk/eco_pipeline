@@ -2,7 +2,7 @@
 
 Part of the ELT set: every engine-emitted code exists here with its
 documented severity. Renaming a code is a breaking change. Consumer
-projects emit ``<PROJECT>_*`` codes (e.g. ``GG_*``) — namespaced,
+projects emit ``<PROJECT>_*`` codes (e.g. ``ACME_*``) — namespaced,
 documented in the consumer's skills doc, outside the engine sync test.
 """
 
@@ -71,7 +71,7 @@ def is_engine_code(code: str) -> bool:
 
 
 def is_project_code(code: str) -> bool:
-    """True for consumer-namespaced codes (``<PROJECT>_*``, e.g. ``GG_*``)."""
+    """True for consumer-namespaced codes (``<PROJECT>_*``, e.g. ``ACME_*``)."""
     if is_engine_code(code):
         return False
     prefix, sep, _ = code.partition("_")

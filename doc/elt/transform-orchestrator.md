@@ -42,9 +42,21 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
 - `emit(code, level, message, data)` writes to the run's `RunLog`; engine codes are bare,
   client factories use `<PROJECT>_*`.
 - `map_fn` may do **whatever the table needs**: 1:1 rows, filtered subsets, fan-outs,
-  aggregations. There is no 1:1 raw→standard enforcement and no engine `corrections` /
-  `exclusions` — filtering, overrides and retirements are client factory logic, traceable
-  through versioned client code.
+  aggregations. There is no 1:1 raw→standard enforcement; filtering and retirements are
+  client factory logic, traceable through versioned client code. Frozen-record corrections
+  are declarative engine input via `CorrectionSet` (below), never raw mutations.
+- **Audited frozen corrections:** `Table.register_data_source(...,
+  corrections=CorrectionSet([...]), frozen=True)` accepts `PatchRecord(source_pk, patches,
+  reason, allow_new_keys=False)` and `DropRecord(source_pk, reason)`. A non-empty
+  `CorrectionSet` on `frozen=False` raises `ValueError` ("live sources must be corrected
+  upstream at source, not via frozen code patches"). After querying the staged raw slice,
+  every declared `source_pk` must exist there (`CorrectionTargetMissingError` otherwise).
+  Drops omit the input from `map_fn`; patches overlay a deserialized copy (unknown raw keys
+  rejected unless `allow_new_keys=True`). Each applied action emits
+  `RECORD_CORRECTION_APPLIED (INFO)` with table/version/source_pk/action/reason; the
+  transform receipt detail includes `"corrections": <count>`. Because output comparison
+  drives receipts, a changed `CorrectionSet` updates the standard table and writes a
+  transform receipt even with zero new ingest batches.
 - `__source_pk__` is injected into every input dict and **should** be preserved on outputs
   it derives from (lineage + error attribution). Where a mapping legitimately drops it,
   errors cite the input ordinal instead. It is stripped before writing in all cases.
@@ -63,10 +75,13 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
   raising) always fail loudly — quarantine covers bad values, never broken code.
 - **Receipt rule:** the orchestrator always computes the new table state and compares its
   canonical hash against the existing standard table. It writes a `transform` receipt when
-  a newer ingest was reconciled **or** the rows changed (code/mapping/config edits with no
-  new ingest); only true no-ops (nothing newer, identical output) skip. A schema evolution
-  inside `transform()` writes **both** a `kind='migration'` receipt and a `kind='transform'`
-  receipt in the same transaction.
+  a newer ingest was reconciled **or** the rows changed (code/mapping/config/correction
+  edits with no new ingest); only true no-ops (nothing newer, identical output) skip. A
+  schema evolution inside `transform()` writes **both** a `kind='migration'` receipt and a
+  `kind='transform'` receipt in the same transaction.
+- **Stale quarantine cleanup:** during `run_table_transform`, `TRANSFORM_VALIDATION_FAILED`
+  quarantine rows for the processed slice whose `source_pk` is no longer in `raw` or passed
+  validation on this run are deleted (NULL-source_pk rows and keys still failing are kept).
 - Schema evolution trigger: compare the registered `TableSpec` against the live table's
   normalized signature — `PRAGMA table_info` reduced to `{name: (type, notnull, pk)}` plus
   the `PRAGMA foreign_key_list` set, **ignoring column ordinal position**. Any other

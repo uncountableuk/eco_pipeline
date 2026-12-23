@@ -44,7 +44,7 @@ class TableBinding:
     source: "FileSource"     # ZippedCSV | CSVFile | JSONFile — exposes load_records()
     pk_rule: Callable[[Mapping[str, Any]], str]   # single key, \x1f-joined, or content-derived
     map_fn: Callable[..., list[dict[str, Any]]]    # (rows) or (rows, emit); free-form output
-    merge_policy: MergePolicy = "first_version_wins"  # GG default preserves ballast-skip
+    merge_policy: MergePolicy = "first_version_wins"  # engine default preserves ballast-skip
     on_error: OnError = "fail"                        # quarantine is opt-in per source
     hash_exclude: list[str] = field(default_factory=list)  # stored verbatim, omitted from hash only
     decoder: Callable[[Any], list[dict[str, Any]]] | None = None
@@ -56,6 +56,7 @@ class BatchReport:
     tables_affected: list[str]
     inserted: int = 0; updated: int = 0
     skipped_ballast: int = 0; skipped_identical: int = 0; rejected_frozen: int = 0
+    deleted: int = 0          # live-mirror pruned raw rows
 
 @dataclass(frozen=True)
 class MediaResult:
@@ -231,7 +232,11 @@ class Table:
                              on_error: OnError = "fail",
                              hash_exclude: Sequence[str] = (),
                              decoder: Callable | None = None,
+                             corrections: "CorrectionSet | None" = None,
+                             allow_empty: bool = False,
                              frozen: bool) -> "DataSource": ...
+        # corrections: frozen-only audited PatchRecord/DropRecord set (see transform-orchestrator.md)
+        # allow_empty: live-source opt-in to prune an empty upstream export (default breaker raises)
     def data_source_load_order(self, *sources: "DataSource") -> None:  # default: registration
     def load_all_data_sources(self) -> None: ...
 

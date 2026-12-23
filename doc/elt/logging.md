@@ -28,7 +28,7 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 - `emit(code, level, message, data)` — available inside `map_fn` as the optional second
   argument (`map_fn(rows)` or `map_fn(rows, emit)`), and to all client orchestration code
   via `pipe.log`. Engine codes are bare (`BALLAST_SKIP`, …); client factories and pipeline
-  scripts emit `<PROJECT>_*` codes (e.g. `GG_CORRECTION_APPLIED`) — namespaced, documented
+  scripts emit `<PROJECT>_*` codes (e.g. `ACME_CORRECTION_APPLIED`) — namespaced, documented
   in the consumer's skills doc, outside the engine sync test.
 - Secrets are redacted **centrally in `RunLog`** (key-name patterns plus the values passed
   via `secrets_to_redact` at `Pipeline` construction). Default patterns (case-insensitive):
@@ -48,6 +48,7 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 `FETCH_REUSED_TODAY (INFO)` · `FREEZE_COLLAPSE (INFO)` · `SCHEMA_MIGRATION (WARN)` ·
 `RUN_FAILED (ERROR)` · `ORPHAN_ROW_DROPPED (INFO)` ·
 `TRANSFORM_SCOPED (INFO)` · `LOG_PRUNED (INFO)` · `PRUNE_REMOTE (INFO)` ·
+`RAW_MIRROR_PRUNED (INFO)` · `RECORD_CORRECTION_APPLIED (INFO)` ·
 `RELEASE_UPLOADED (INFO)` · `RELEASE_DOWNLOADED (INFO)` · `RELEASE_RECOVERED (WARN)` ·
 `PUBLISH_DEFERRED (INFO)` · `GITHUB_RATE_LIMITED (WARN)` ·
 `EPICOLLECT_TOKEN_REFRESHED (INFO)` · `EPICOLLECT_PROJECT_FETCHED (INFO)` ·
@@ -56,6 +57,6 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 `EPICOLLECT_MEDIA_SKIPPED_STALE (INFO)` · `EPICOLLECT_RATE_LIMITED (WARN)`.
 Routine ballast skips log at INFO (thousands of normal skips must
 never train anyone to ignore warnings); `ERROR` always fails the run. Consumers map codes →
-actions (see GG `ecologist-skills.md`).
+actions in their own documentation.
 
 See also: `pipeline.md` (log ownership) · `consumer-guide.md` (skills contract).

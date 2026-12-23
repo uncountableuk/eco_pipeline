@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Wave 2 safety and storage primitives: `PipelineLock`/`PipelineLockedError` (`lock.py`) with non-blocking `flock` on `<data_root>/.pipeline.lock` + run metadata; `LocalReleaseAdapter` dev copy-on-write `.dev_sandbox` routing with `resync()`/`purge()` (and pipeline local-factory dev wiring); `RawStore` live-source deletion mirroring with prior ingest-quarantine clearing, empty-source `EmptyLiveSourceError` circuit breaker, unseen `source_pk` pruning (TEMP `_seen_pks` over bind limits), `RAW_MIRROR_PRUNED` audit code and `BatchReport.deleted`; audited frozen `CorrectionSet`/`PatchRecord`/`DropRecord`/`CorrectionTargetMissingError` with pre-map patch/drop application, `allow_new_keys` guard, `RECORD_CORRECTION_APPLIED` audit logs, transform receipt correction count, and stale `TRANSFORM_VALIDATION_FAILED` quarantine cleanup.
+- Top-level exports for the new safety/storage primitives and `Table.register_data_source` threading of frozen-only `corrections` and live `allow_empty` through full and scoped transforms.
+
+### Changed
+- Log-code registry AST scan now walks `src/eco_pipeline/**/*.py` recursively; added `RAW_MIRROR_PRUNED` and `RECORD_CORRECTION_APPLIED` to `codes.py` and `doc/elt/logging.md`; updated `raw-store.md`, `transform-orchestrator.md`, `tables.md`, `interfaces.md`, and `sqlite-release-adapter.md` contracts.
+
 ## [2026-12-23]
 
 ### Added
