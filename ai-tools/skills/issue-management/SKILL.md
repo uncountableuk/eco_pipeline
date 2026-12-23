@@ -77,16 +77,22 @@ on their own for any repo-touching task. Standard tooling only: `git`,
 6. **Which repo gets the issue.** Generic engine work (usable by any
    pipeline) belongs to the engine repo; consumer-specific consumption
    and wiring belongs to the consumer repo — the project profile names
-   both. Complementary work gets companion issues, one per repo, each
-   linked both ways in the body (`Relates to <owner>/<repo>#NNN`).
+   both. Complementary work gets companion issues, one per repo.
+   Cross-references are strictly one-way when either side is a public
+   upstream/engine repository: consumer issues/PRs may link to the
+   public engine issue/PR (e.g. `Relates to <owner>/<repo>#NNN` from
+   consumer to engine), while public engine issues, PRs, commits, code,
+   and docs remain standalone and must never reference or back-link to
+   private consumer repositories, names, identifiers, or history.
    Never file engine work as a consumer issue (or vice versa) for
    convenience — propose the split to the operator first (rule 4),
    then link the pair.
 7. **Tandem development.** When work spans the engine/consumer seam,
-   raise the companion issue on the other repo, link both ways
-   (rule 6), and develop in tandem — engine change on the engine
-   branch, integration plus verification on the consumer branch. Land
-   in lockstep: open PRs in both repos with cross-references, merge
-   the engine PR first, then the consumer PR, verifying integration
-   after each. Never merge a consumer PR that depends on unmerged
-   engine work.
+   raise the companion issue on the other repo, link per rule 6
+   (one-way from consumer to a public upstream engine; never back-link
+   from the public repo), and develop in tandem — engine change on the
+   engine branch, integration plus verification on the consumer branch.
+   Land in lockstep: open PRs in both repos with one-way
+   cross-references where applicable, merge the engine PR first, then
+   the consumer PR, verifying integration after each. Never merge a
+   consumer PR that depends on unmerged engine work.

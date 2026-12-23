@@ -13,7 +13,10 @@ Workflows drive via `workflows` (router) and `workflow-create` (builder).
 * **Standalone repo.** Repo root (`/app/eco_pipeline` in-container):
   generic pipeline engine (`src/eco_pipeline/`), skills, scripts, tests.
   Opened alone (`code .` in this root, local or Codespaces) it knows
-  nothing about glorious-grasslands by design.
+  nothing about any downstream consumer repository or its history by
+  design. All public artifacts (code, comments, tests, commits, issues,
+  PRs, docs, blueprints) must remain standalone with no consumer names,
+  identifiers, domain specifics, or backlinks.
 * **Terminal context:** all engine work runs in the container. The
   repository is public at `uncountableuk/eco_pipeline`, so clone and
   install need no token. Maintainer pushes and live GitHub calls use the
