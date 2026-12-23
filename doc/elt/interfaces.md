@@ -300,7 +300,7 @@ minted access tokens with the bound `RunLog` for central redaction. Tests inject
 an in-process opener/sleep/clock; no live Google calls run in `make test`.
 
 
-## Composable core additions (Wave 2)
+## Composable core additions
 
 ```python
 class AssetSpec(Protocol):

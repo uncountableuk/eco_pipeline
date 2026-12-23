@@ -67,7 +67,7 @@ and invariant tests from Slice 1 — never by mocking internals or subprocess.
 See also: `pipeline.md` (seams, stages) · `consumer-guide.md` (slice order).
 
 
-## Wave 2 verification additions
+## Composition, configuration and cache verification
 
 - Unit suites cover `SiteConfig`/`ConfigField`/`StepConfig` coercions, secret
   rejection, ConfigStore dev/prod isolation and stale rows, StepCache salting

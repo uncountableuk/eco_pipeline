@@ -1,7 +1,6 @@
 # Composition, configuration, cache and topology (engine)
 
-Part of the [ELT set](README.md). This document covers the Wave 2 composable
-core. Canonical signatures live in `interfaces.md` and the blueprint set under
+Part of the [ELT set](README.md). This document covers the composable core. Canonical signatures live in `interfaces.md` and the blueprint set under
 `doc/blueprints/`.
 
 ## Storage hierarchy and assets

@@ -69,7 +69,7 @@ See also: `interfaces.md` (canonical surface) · `tables.md` (TableSet/Table lif
 `.describe()`).
 
 
-## Wave 2 additions
+## Composable, configuration and workflow additions
 
 - Register physical databases with `pipe.register_database(name, db_id=...,
   ...)` and logical TableSets inside them (`database.register_tableset(...)`);

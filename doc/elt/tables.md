@@ -85,7 +85,7 @@ See also: `interfaces.md` · `raw-store.md` (landing rules) ·
 `transform-orchestrator.md` (mapping execution) · `pipeline.md` (ordering, publish).
 
 
-## Step-facing handles (Wave 2)
+## Step-facing handles
 
 `Table` assets implement `AssetSpec` (`asset_id`, `kind="table"`, `label`,
 `describe_markdown`). Steps receive a read-only `ReadTable` (`conn`, `db_path`,

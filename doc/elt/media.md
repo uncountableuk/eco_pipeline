@@ -130,7 +130,7 @@ publish rule) · `logging.md` (codes) · `composition.md` (MediaReader/MediaWrit
 handles and `archive_media`).
 
 
-## Wave 2 additions
+## Runtime media age and index lookup additions
 
 - `MediaService.backfill(..., max_age_days=..., export_new_dir=...)`:
   runtime `max_age_days` overrides a source adapter's construction-time age
