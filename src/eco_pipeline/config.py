@@ -163,6 +163,27 @@ def coerce_config_value(
     raise ConfigError(f"unknown config field type {kind!r}")
 
 
+def _check_choices(field_spec: ConfigField, value: Any) -> None:
+    if value is None or field_spec.choices is None:
+        return
+    if not any(value == choice for choice in field_spec.choices):
+        raise ConfigError(
+            f"config {field_spec.name!r} value {value!r} is not one of {list(field_spec.choices)}"
+        )
+
+
+def resolve_config_value(
+    field_spec: ConfigField,
+    value: Any,
+    *,
+    clock: Any | None = None,
+) -> Any:
+    """Coerce a runtime value and enforce choices."""
+    coerced = coerce_config_value(field_spec, value, clock=clock, resolve_today=True)
+    _check_choices(field_spec, coerced)
+    return coerced
+
+
 @dataclass(frozen=True)
 class ConfigField:
     """Schema & default for one operator-configurable runtime option owned by a Step."""
@@ -460,6 +481,24 @@ class ConfigStore:
             return int(conn.total_changes - before)
 
 
+def ensure_config_field_compatible(existing: ConfigField, incoming: ConfigField) -> None:
+    """Fail when two steps declare the same global config key incompatibly."""
+    if existing.type != incoming.type:
+        raise ConfigRegistrationError(
+            f"config key {existing.name!r} declared with conflicting types:"
+            f" {existing.type!r} vs {incoming.type!r}"
+        )
+    if (
+        existing.choices is not None
+        and incoming.choices is not None
+        and tuple(existing.choices) != tuple(incoming.choices)
+    ):
+        raise ConfigRegistrationError(
+            f"config key {existing.name!r} declared with conflicting choices:"
+            f" {existing.choices!r} vs {incoming.choices!r}"
+        )
+
+
 __all__ = [
     "CONFIG_TYPES",
     "ConfigError",
@@ -473,4 +512,6 @@ __all__ = [
     "StepConfig",
     "UnknownConfigKeyError",
     "coerce_config_value",
+    "ensure_config_field_compatible",
+    "resolve_config_value",
 ]

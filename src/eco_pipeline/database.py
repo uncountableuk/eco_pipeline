@@ -13,15 +13,31 @@ import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 from eco_pipeline import orchestrator
 from eco_pipeline.interfaces import BatchReport, FieldSpec
 from eco_pipeline.rawstore import ensure_schema
 
 
+@runtime_checkable
+class AssetSpec(Protocol):
+    """Protocol implemented by every asset passed to a Step."""
+
+    @property
+    def asset_id(self) -> str: ...
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def label(self) -> str: ...
+
+    def describe_markdown(self, *, dev_mode: bool = False) -> str: ...
+
+
 def _adapter_db_path(handle: Any) -> Path | None:
-    for attr in ("active_db_path", "db_path", "_path"):
+    for attr in ("active_db_path", "db_path", "_path", "path"):
         value = getattr(handle, attr, None)
         if value is not None:
             return Path(value)
@@ -554,6 +570,83 @@ class RawSliceHandle:
                 return self.database
         raise RuntimeError(f"raw slice {self.name!r} has no bound tableset/database")
 
+    @contextmanager
+    def connection(self) -> Any:
+        """Yield a SQLite connection to the active (optionally deferred) DB."""
+        if self._write_path is not None:
+            with self._write_path() as db_path:
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    conn.execute("PRAGMA foreign_keys = ON")
+                    yield conn
+                finally:
+                    conn.close()
+            return
+        tableset = self._tableset()
+        with tableset._handle.write_path() as db_path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA foreign_keys = ON")
+                yield conn
+            finally:
+                conn.close()
+
+    def _group_tables(self) -> list[tuple[Any, list[Any] | None]]:
+        if not self.tables:
+            return [(self._tableset(), None)]
+        groups: dict[int, tuple[Any, list[Any]]] = {}
+        order: list[int] = []
+        for table in self.tables:
+            tableset = getattr(table, "_tableset", None) or self._tableset()
+            key = id(tableset)
+            if key not in groups:
+                groups[key] = (tableset, [])
+                order.append(key)
+            groups[key][1].append(table)
+        return [groups[key] for key in order]
+
+    def _groups_for(self, tables: Sequence[Any] | None) -> list[tuple[Any, list[Any] | None]]:
+        if tables is None and self.tables:
+            return self._group_tables()
+        if tables is None:
+            return [(self._tableset(), None)]
+        groups: dict[int, tuple[Any, list[Any]]] = {}
+        order: list[int] = []
+        for table in tables:
+            tableset = getattr(table, "_tableset", None) or self._tableset()
+            key = id(tableset)
+            if key not in groups:
+                groups[key] = (tableset, [])
+                order.append(key)
+            groups[key][1].append(table)
+        return [groups[key] for key in order]
+
+    def stage_raw(
+        self,
+        tables: Sequence[Any] | None = None,
+        *,
+        frozen_only: bool | None = None,
+    ) -> dict[str, Any]:
+        """Stage raw rows from already-staged files (strictly network-free)."""
+        staged = 0
+        for tableset, selected in self._groups_for(tables):
+            with self.connection() as conn:
+                report = tableset._stage_raw_on_conn(conn, selected, frozen_only=frozen_only)
+                conn.commit()
+            staged += report.inserted + report.updated
+        return {"staged": staged}
+
+    def load_standard_tables(self, tables: Sequence[Any] | None = None) -> dict[str, Any]:
+        """Project staged raw rows into standard tables (network-free)."""
+        rows = 0
+        for tableset, selected in self._groups_for(tables):
+            with self.connection() as conn:
+                report = tableset._transform_staged_on_conn(conn, selected)
+                conn.commit()
+            if report is not None:
+                rows += report.inserted + report.updated
+        return {"rows": rows}
+
 
 class MediaReader:
     """Read-only media handle: serve blobs and query index-only blob hashes."""
@@ -649,6 +742,7 @@ class SheetTabSink:
 
 
 __all__ = [
+    "AssetSpec",
     "Database",
     "MediaReader",
     "MediaWriter",
