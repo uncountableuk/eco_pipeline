@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Wave 2 Google integrations (stdlib only): `GoogleOAuth` (`google_auth.py`) with lazy base64/raw-JSON authorized-user token parsing, client override precedence, `urllib.request` refresh-token exchange, expiry-aware in-memory access-token cache, `RunLog` secret registration, `.rclone_credentials()` bridge, and `Pipeline.register_google_auth`; `GoogleDrive(auth=...)` now consumes that handle lazily.
+- `GoogleSheetsWorkbook` + `BundledJSON` (`gsheets.py`) for one-round-trip `values:batchGet` reference extraction with quoted repeated A1 ranges, deterministic UTF-8 `ref_data.json` envelope, 0-based header rows, short-row padding, blank-row skipping, trailing-empty-header trimming, and offline replay.
+- `GoogleSheetTab` (`gsheets.py`) outbound Google Sheets v4 writer: cached `tab_name -> sheetId` lookup, non-destructive `values:update` from `A1` (`USER_ENTERED` default, `RAW` opt-in), combined `rowCount`/`columnCount` resize with empty-rows `A2` blanking, bounded 429/5xx retries, dev spreadsheet routing, and dev preview CSV + `SHEET_PUBLISH_SKIPPED_DEV`.
+- Registered `GSHEETS_WORKBOOK_FETCHED`, `GSHEETS_TAB_PUBLISHED`, and `SHEET_PUBLISH_SKIPPED_DEV` log codes; top-level exports for the new Google adapters.
+
 ## [2026-12-23]
 
 ### Added

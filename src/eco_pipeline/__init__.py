@@ -19,6 +19,8 @@ from .epicollect import (
     EpicollectPullSpec,
 )
 from .folders import GoogleDrive
+from .google_auth import GoogleOAuth
+from .gsheets import BundledJSON, GoogleSheetsWorkbook, GoogleSheetTab
 from .interfaces import (
     BatchReport,
     CSVFile,
@@ -51,6 +53,7 @@ from .sqlite_release import (
 __all__ = [
     "AdapterStatus",
     "BatchReport",
+    "BundledJSON",
     "CSVFile",
     "ChecksumMismatchError",
     "CorrectionSet",
@@ -69,6 +72,9 @@ __all__ = [
     "FieldSpec",
     "GitHubAPIError",
     "GoogleDrive",
+    "GoogleOAuth",
+    "GoogleSheetTab",
+    "GoogleSheetsWorkbook",
     "JSONFile",
     "MediaArchive",
     "MediaResult",

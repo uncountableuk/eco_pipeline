@@ -257,3 +257,42 @@ Conventions locked here: `db_id` charset `^[a-z0-9-]+$`; local-first publishing 
 tableset/archive; dev forces local); `__source_pk__` SHOULD (advisory, attributed by ordinal
 when absent); engine codes bare, clients `<PROJECT>_*`; `record_managed_write` =
 `kind='transform'` with `detail.origin='managed-api'`.
+
+## Google OAuth & Sheets adapters (stdlib)
+
+```python
+# OAuth refresh (google_auth.py): lazy, offline-safe construction; stdlib urllib.
+google_auth = GoogleOAuth(
+    client_id=..., client_secret=..., oauth_token_b64=...,  # base64 or raw JSON
+    log=pipe.log, clock=pipe.clock, opener=None,              # injectable seams
+)
+google_auth.access_token()            # cached bearer token until expiry
+google_auth.headers()                 # {"Authorization": "Bearer ..."}
+google_auth.rclone_credentials()      # GOOGLE_DRIVE_* dict for GoogleDrive(auth=...)
+google_auth.invalidate()              # force refresh on next access_token()
+
+# Inbound reference workbook (gsheets.py): one values:batchGet per fetch.
+wb = GoogleSheetsWorkbook(auth=google_auth, spreadsheet_id="<spreadsheet-id>",
+                          tabs=["Reference Species", "Site Registry"],
+                          log=pipe.log, clock=pipe.clock)
+ref_json = wb.fetch(drive.file("inputs/ref_data.json"))   # deterministic UTF-8 envelope
+# envelope: {"spreadsheet_id": ..., "fetched_at": ..., "tabs": {tab: [[...], ...]}}
+src = BundledJSON(file=ref_json, tab="Site Registry", header_row=0)  # FileSource
+# header_row is 0-based; short rows right-pad "", blank rows skip, trailing empty
+# header cells trim; trailing spaces and multiline cells survive replay.
+
+# Outbound tab writer (gsheets.py): AssetSpec-shaped, non-destructive A1 overwrite.
+tab = GoogleSheetTab(auth=google_auth, spreadsheet_id="<spreadsheet-id>",
+                     tab_name="Report", value_input_option="USER_ENTERED",
+                     dev_mode=pipe.dev_mode, dev_spreadsheet_id=None,
+                     log=pipe.log)
+tab.write_rows(headers, rows)         # values:update A1 -> batchUpdate grid resize
+# Resizes rowCount=max(2, len(rows)+1) and columnCount=max(1, len(headers)) together;
+# empty rows blank A2:<last_col>2 first; 429/5xx retry with bounded backoff.
+# dev_mode + no dev_spreadsheet_id -> SHEET_PUBLISH_SKIPPED_DEV + preview CSV under
+# <drive-dev>/output/_sheets_preview/<tab>.csv; production is never touched.
+```
+
+`GoogleOAuth` registers the client secret, encoded token, refresh token and
+minted access tokens with the bound `RunLog` for central redaction. Tests inject
+an in-process opener/sleep/clock; no live Google calls run in `make test`.

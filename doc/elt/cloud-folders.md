@@ -15,6 +15,15 @@ class CloudProvider(EmitsRunLog, ABC):
 GoogleDrive(credentials={"GOOGLE_DRIVE_CLIENT_ID": ...,      # user-OAuth only;
                           "GOOGLE_DRIVE_CLIENT_SECRET": ...,   # no service accounts
                           "GOOGLE_DRIVE_OAUTH_TOKEN_B64": ...})
+
+# Or share one GoogleOAuth handle (parses/refreshes the token lazily):
+google_auth = pipe.register_google_auth(
+    "google-default",
+    client_id=os.environ.get("GOOGLE_DRIVE_CLIENT_ID", ""),
+    client_secret=os.environ.get("GOOGLE_DRIVE_CLIENT_SECRET", ""),
+    oauth_token_b64=os.environ.get("GOOGLE_DRIVE_OAUTH_TOKEN_B64", ""),
+)
+GoogleDrive(auth=google_auth)
 ```
 
 `GoogleDrive.sync` shells to `rclone copy` (via the injectable `SyncRunner` seam —
