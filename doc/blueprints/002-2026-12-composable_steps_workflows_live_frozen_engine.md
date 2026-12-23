@@ -179,8 +179,8 @@ When `WorkflowRunner` executes a step it resolves each asset for the active
 | `Table` (`AssetSpec`) | output | `WriteTable` | `.conn` (transactional), `.table_name`, `.spec`, `.replace_rows(rows)`, `.upsert_rows(rows)`; validates `FieldSpec` and records a `batches(kind='transform')` receipt on step completion |
 | `TableSet` (`AssetSpec`) | input / output | `Mapping[str, ReadTable]` / `Mapping[str, WriteTable]` | Read-only mapping `table_name -> handle` for every table/view in that `TableSet` |
 | `RawSlice` (`AssetSpec`) | input / output | `RawSliceHandle` | Used by built-in `extract_*` / `load_*` engine step factories to stage into `RawStore` or project `raw` → standard tables |
-| `LocalFile` (`AssetSpec`) | input / output | `Path` | Resolved local file path (rooted in `drive/` in prod or `drive-dev/` in dev); parent directory auto-created for outputs |
-| `LocalDir` (`AssetSpec`) | input / output | `Path` | Resolved local directory path synced at workflow boundaries via root-level `CloudFolder` pull/push |
+| `LocalFile` (`AssetSpec`) | input / output | `Path` | Resolved local file path (rooted in `drive/` in prod or `drive-dev/` in dev); parent directory auto-created for outputs. With `repo_static=...`, resolves read-only to `Path(repo_static)` in **both** prod and dev modes |
+| `LocalDir` (`AssetSpec`) | input / output | `Path` | Resolved local directory path synced at workflow boundaries via root-level `CloudFolder` pull/push. With `repo_static=...`, resolves read-only to `Path(repo_static)` in **both** prod and dev modes |
 | `MediaArchive` (`AssetSpec`) | input | `MediaReader` | `.serve(ref) -> MediaResult`, `.blob_hash(ref) -> str | None`; zero write/backfill methods |
 | `MediaArchive` (`AssetSpec`) | output | `MediaWriter` | `.backfill(...)`, `.retry()` for media archive steps with single-publish-per-shard semantics |
 | `EpicollectProject` / `GoogleSheetsWorkbook` | input | Source client | Configured pull client bound to `pipe.log` and `pipe.clock` for `get_live_*` steps |
