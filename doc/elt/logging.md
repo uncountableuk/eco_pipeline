@@ -34,7 +34,8 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
   via `secrets_to_redact` at `Pipeline` construction). Default patterns (case-insensitive):
   `secret`, `token`, `passwd`/`password`, `api[_-]?key`, `auth`, `bearer`, `session`;
   replacement token `"[REDACTED]"`; scrubbing is recursive over dicts, lists, and strings —
-  including exception messages and tracebacks. Call-site discipline is not relied upon —
+  including exception messages and tracebacks. `log.add_secrets(...)` registers
+  late-discovered values (e.g. refreshed Google OAuth bearer tokens). Call-site discipline is not relied upon —
   one forgotten `data=cfg` must not survive the Drive sync.
 
 ## Code registry (stable API — renaming is a breaking change)
@@ -49,6 +50,8 @@ log.path  # this run's JSONL file — the AI reads this, never the DB
 `RUN_FAILED (ERROR)` · `ORPHAN_ROW_DROPPED (INFO)` ·
 `TRANSFORM_SCOPED (INFO)` · `LOG_PRUNED (INFO)` · `PRUNE_REMOTE (INFO)` ·
 `RAW_MIRROR_PRUNED (INFO)` · `RECORD_CORRECTION_APPLIED (INFO)` ·
+`GSHEETS_WORKBOOK_FETCHED (INFO)` · `GSHEETS_TAB_PUBLISHED (INFO)` ·
+`SHEET_PUBLISH_SKIPPED_DEV (INFO)` ·
 `RELEASE_UPLOADED (INFO)` · `RELEASE_DOWNLOADED (INFO)` · `RELEASE_RECOVERED (WARN)` ·
 `PUBLISH_DEFERRED (INFO)` · `GITHUB_RATE_LIMITED (WARN)` ·
 `EPICOLLECT_TOKEN_REFRESHED (INFO)` · `EPICOLLECT_PROJECT_FETCHED (INFO)` ·

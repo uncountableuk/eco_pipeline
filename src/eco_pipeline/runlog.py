@@ -95,6 +95,12 @@ class RunLog(_ContractRunLog):
             return self._clock.utcnow()
         return datetime.now(UTC)
 
+    def add_secrets(self, *values: str) -> None:
+        """Register late-discovered secret values for central redaction."""
+        for value in values:
+            if isinstance(value, str) and value and value not in self.secrets:
+                self.secrets.append(value)
+
     # -- redaction ------------------------------------------------------
 
     def _redact(self, value: Any) -> Any:

@@ -20,6 +20,7 @@ from typing import Any
 
 from eco_pipeline import media as _media
 from eco_pipeline.folders import CloudFolder
+from eco_pipeline.google_auth import GoogleOAuth
 from eco_pipeline.interfaces import (
     Clock,
     CloudProvider,
@@ -260,6 +261,7 @@ class Pipeline(_Pipeline):
         self._order: list[str] | None = None
         self._folders: list[CloudFolder] = []
         self._archives: dict[str, _media.MediaArchive] = {}
+        self._google_auths: dict[str, GoogleOAuth] = {}
 
     @property
     def log(self) -> RunLog:
@@ -485,6 +487,44 @@ class Pipeline(_Pipeline):
             binder(self._sync_runner)
         self._folders.append(folder)
         return folder
+
+    def register_google_auth(
+        self,
+        name: str,
+        *,
+        client_id: str = "",
+        client_secret: str = "",
+        oauth_token_b64: str = "",
+        oauth_token: str = "",
+    ) -> GoogleOAuth:
+        """Register a named GoogleOAuth handle bound to this run's log/clock."""
+        if not name:
+            raise ValueError("register_google_auth needs a non-empty name")
+        if name in self._google_auths:
+            raise ValueError(f"google auth {name!r} already registered")
+        auth = GoogleOAuth(
+            client_id=client_id,
+            client_secret=client_secret,
+            oauth_token_b64=oauth_token_b64,
+            oauth_token=oauth_token,
+            log=self._log,
+            clock=self._clock,
+        )
+        self._google_auths[name] = auth
+        return auth
+
+    def google_auth(self, name: str) -> GoogleOAuth:
+        """Public lookup for a registered GoogleOAuth handle (fail-loud)."""
+        try:
+            return self._google_auths[name]
+        except KeyError:
+            known = sorted(self._google_auths) or ["<none registered>"]
+            raise ValueError(f"unknown google auth {name!r}: registered: {known}") from None
+
+    @property
+    def google_auths(self) -> dict[str, GoogleOAuth]:
+        """Registered GoogleOAuth handles keyed by registration name."""
+        return dict(self._google_auths)
 
     def set_tableset_order(self, *names: str) -> None:
         """Pin execution order; default is registration order."""
