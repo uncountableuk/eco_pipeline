@@ -105,6 +105,7 @@ class SQLiteReleaseAdapter:
         self._synced_etag: str | None = None
         self._hash_cache: dict[tuple[str, int, int], str] = {}
         self._gh_client: _GitHubReleaseClient | None = None
+        self._deferred_pre_sha: str | None = None
 
     @property
     def rolling_tag(self) -> str:
@@ -726,8 +727,23 @@ class SQLiteReleaseAdapter:
         self._publish_rolling(client, remote, gz_tmp, metadata)
         self._maybe_snapshot(client, gz_tmp, metadata)
 
-    def publish(self) -> ReleaseMetadata:
-        """Explicit publish seam used by the workflow guarded publish phase."""
+    def publish(self) -> ReleaseMetadata | None:
+        """Explicit publish seam used by the workflow guarded publish phase.
+
+        A deferred write session records its pre-write SHA; publishing skips
+        the upload when the checkpointed file bytes are unchanged.
+        """
+        if self._deferred_pre_sha is not None:
+            pre_sha = self._deferred_pre_sha
+            self._deferred_pre_sha = None
+            if not self.db_path.exists():
+                return None
+            self.files.wal_checkpoint(self.db_path)
+            post_sha = self._sha_cached(self.db_path)
+            sidecar = self.state.read(self.sidecar_path)
+            base_sha = sidecar.get("base_sha256_uncompressed") if sidecar else None
+            if post_sha == pre_sha and (base_sha is None or post_sha == base_sha):
+                return None
         return self.save()
 
     # -- path layers (tool-agnostic) --------------------------------------
@@ -772,7 +788,14 @@ class SQLiteReleaseAdapter:
                     f"refusing to open write path from {self.code_repo_path}: dirty tree"
                 )
             self.sync()
-            yield self.db_path
+            self._deferred_pre_sha = (
+                self._sha_cached(self.db_path) if self.db_path.exists() else None
+            )
+            try:
+                yield self.db_path
+            except Exception:
+                self._deferred_pre_sha = None
+                raise
             self.files.wal_checkpoint(self.db_path)
             return
         if not self.git.is_clean():

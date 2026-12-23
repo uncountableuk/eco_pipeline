@@ -347,3 +347,28 @@ def test_package_exports_real_api():
 
     assert eco_pipeline.SQLiteReleaseAdapter is SQLiteReleaseAdapter
     assert "hello_world" not in dir(eco_pipeline)
+
+
+def test_deferred_publish_no_change_no_upload(tmp_path, fake, code_repo):
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    adapter = _make(tmp_path, fake, code_repo)
+    with adapter.write_path(defer_publish=True):
+        pass
+    assert adapter.publish() is None
+    assert "POST" not in _methods(fake)
+
+
+def test_deferred_publish_with_change_uploads_once(tmp_path, fake, code_repo):
+    _write_db(tmp_path / "data" / "master.sqlite", ["a"])
+    adapter = _make(tmp_path, fake, code_repo)
+    with adapter.write_path(defer_publish=True) as path:
+        conn = sqlite3.connect(str(path))
+        try:
+            conn.execute("INSERT INTO t VALUES ('b')")
+            conn.commit()
+        finally:
+            conn.close()
+    result = adapter.publish()
+    assert result is not None
+    assert f"{DB_ID}-latest" in fake.releases
+    assert _read_db(adapter.db_path) == ["a", "b"]

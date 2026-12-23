@@ -1393,3 +1393,89 @@ def test_workflow_reads_database_media_index_system_table(tmp_path):
     result = pipe.run_workflow("inspect")
     assert result["steps"][0]["metrics"] == {"rows": 0}
     assert report.resolve().read_text(encoding="utf-8") == "0"
+
+
+def test_read_only_input_database_not_opened_for_write_or_published(tmp_path):
+    events: list[tuple[str, Any]] = []
+
+    class _Adapter:
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        @contextmanager
+        def read_path(self):
+            yield self.path
+
+        @contextmanager
+        def write_path(self, *, defer_publish: bool = False):
+            events.append(("write", defer_publish))
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            yield self.path
+
+        def publish(self):
+            events.append(("publish", None))
+
+    class _Factory:
+        def __init__(self) -> None:
+            self.handles: dict[str, _Adapter] = {}
+
+        def __call__(self, db_id: str):
+            if db_id not in self.handles:
+                self.handles[db_id] = _Adapter(tmp_path / "releases" / f"{db_id}.sqlite")
+            return self.handles[db_id]
+
+        def exists(self, db_id: str) -> bool:
+            return (tmp_path / "releases" / f"{db_id}.sqlite").exists()
+
+        def remote_exists(self, db_id: str) -> bool:
+            return False
+
+    pipe = Pipeline(
+        tmp_path / "data",
+        run_label="read-only",
+        release_adapter_factory=_Factory(),
+        sync_runner=FakeSyncRunner(),
+        clock=ManualClock(),
+    )
+    db = pipe.register_database(
+        "records",
+        db_id="primary",
+        publish_to_github=True,
+        github_repo="o/r",
+        github_token="tok",  # noqa: S106 - fake credential
+    )
+    ts = db.register_tableset("field")
+    table = ts.register_table(
+        "items",
+        schema=[FieldSpec("id", "str", nullable=False, pk=True)],
+    )
+    table.register_data_source(
+        version="v1",
+        source=DictSource([{"id": "A"}]),
+        pk_rule=lambda row: row["id"],
+        map_fn=lambda rows: [
+            {"id": row["id"], "__source_pk__": row["__source_pk__"]} for row in rows
+        ],
+        frozen=True,
+    )
+    ts.load_all()
+    events.clear()
+    report = pipe.local_file("output/report.txt")
+
+    def summarize(items: ReadTable, report: Path) -> dict[str, int]:
+        rows = items.fetch_dicts()
+        report.write_text(",".join(row["id"] for row in rows), encoding="utf-8")
+        return {"rows": len(rows)}
+
+    pipe.register_workflow(
+        Workflow(
+            "read_only",
+            [Step("summarize", {"items": table}, {"report": report}, summarize)],
+        )
+    )
+    pipe.run_workflow("read_only")
+    assert events == []
+    assert report.resolve().read_text(encoding="utf-8") == "A"
+    db_path = db.active_db_path()
+    assert db_path is not None
+    assert not Path(str(db_path) + ".wf-bak").exists()

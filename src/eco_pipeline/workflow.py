@@ -157,7 +157,9 @@ def _find_archive_tableset(pipeline: Any, archive: Any) -> Any:
     return None
 
 
-def _collect_touched_databases(pipeline: Any, workflow: Workflow) -> list[Any]:
+def _collect_touched_databases(
+    pipeline: Any, workflow: Workflow, *, outputs_only: bool = False
+) -> list[Any]:
     found: dict[int, Any] = {}
     order: list[int] = []
 
@@ -193,8 +195,9 @@ def _collect_touched_databases(pipeline: Any, workflow: Workflow) -> list[Any]:
             add(getattr(asset, "_archive_database", None))
 
     for step in workflow.steps:
-        for asset in step.inputs.values():
-            visit(asset)
+        if not outputs_only:
+            for asset in step.inputs.values():
+                visit(asset)
         for asset in step.outputs.values():
             visit(asset)
     return [found[key] for key in order]
@@ -1002,7 +1005,9 @@ class WorkflowRunner:
                     "steps": [step.name for step in self.workflow.steps],
                 },
             )
-            for database in _collect_touched_databases(self.pipeline, self.workflow):
+            for database in _collect_touched_databases(
+                self.pipeline, self.workflow, outputs_only=True
+            ):
                 session = _DbSession(database)
                 session.enter()
                 sessions.append(session)

@@ -1,8 +1,7 @@
 """eco_pipeline — generic engine for ecologist workflow pipelines.
 
-Concrete entry points are re-exported here so clients never import the
-contract stubs in ``eco_pipeline.interfaces`` (whose ``Pipeline``,
-``TableSet`` … raise ``NotImplementedError`` by design).
+Concrete entry points are re-exported here; ``eco_pipeline.interfaces``
+holds shared value objects, protocols and ABCs.
 """
 
 from .cache import StepCache
