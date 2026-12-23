@@ -190,19 +190,26 @@ class _ConnectFactory:
 
 
 class _LocalFactory:
-    """Local-only factory: plain files under the data root."""
+    """Local-only factory: plain files under the data root (dev-sandbox aware)."""
 
-    def __init__(self, data_root: Path) -> None:
+    def __init__(self, data_root: Path, *, dev_mode: bool = False) -> None:
         self._data_root = data_root
+        self._dev_mode = dev_mode
 
     def _db_path(self, db_id: str) -> Path:
         return self._data_root / _DEFAULT_DB_SUBDIR / f"{db_id}.sqlite"
 
+    def _sandbox_path(self, db_id: str, db_path: Path) -> Path:
+        return db_path.parent / ".dev_sandbox" / f"{db_id}.dev.sqlite"
+
     def __call__(self, db_id: str) -> ReleaseAdapter:
-        return LocalReleaseAdapter(self._db_path(db_id), db_id=db_id)
+        return LocalReleaseAdapter(self._db_path(db_id), db_id=db_id, dev_mode=self._dev_mode)
 
     def exists(self, db_id: str) -> bool:
-        return self._db_path(db_id).exists()
+        db_path = self._db_path(db_id)
+        if self._dev_mode:
+            return self._sandbox_path(db_id, db_path).exists() or db_path.exists()
+        return db_path.exists()
 
     def remote_exists(self, db_id: str) -> bool:
         """Local-only factory: nothing is ever published, so nothing is remote."""
@@ -339,7 +346,7 @@ class Pipeline(_Pipeline):
                 else default_can_publish,
                 snapshot_cadence_days=snapshot_cadence_days,
             )
-        return _LocalFactory(self._data_root)
+        return _LocalFactory(self._data_root, dev_mode=self._dev_mode)
 
     def _build_handle(
         self,
