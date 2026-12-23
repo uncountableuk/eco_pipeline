@@ -4,17 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2026-12-23]
 
 ### Added
 - Wave 2 Google integrations (stdlib only): `GoogleOAuth` (`google_auth.py`) with lazy base64/raw-JSON authorized-user token parsing, client override precedence, `urllib.request` refresh-token exchange, expiry-aware in-memory access-token cache, `RunLog` secret registration, `.rclone_credentials()` bridge, and `Pipeline.register_google_auth`; `GoogleDrive(auth=...)` now consumes that handle lazily.
 - `GoogleSheetsWorkbook` + `BundledJSON` (`gsheets.py`) for one-round-trip `values:batchGet` reference extraction with quoted repeated A1 ranges, deterministic UTF-8 `ref_data.json` envelope, 0-based header rows, short-row padding, blank-row skipping, trailing-empty-header trimming, and offline replay.
 - `GoogleSheetTab` (`gsheets.py`) outbound Google Sheets v4 writer: cached `tab_name -> sheetId` lookup, non-destructive `values:update` from `A1` (`USER_ENTERED` default, `RAW` opt-in), combined `rowCount`/`columnCount` resize with empty-rows `A2` blanking, bounded 429/5xx retries, dev spreadsheet routing, and dev preview CSV + `SHEET_PUBLISH_SKIPPED_DEV`.
 - Registered `GSHEETS_WORKBOOK_FETCHED`, `GSHEETS_TAB_PUBLISHED`, and `SHEET_PUBLISH_SKIPPED_DEV` log codes; top-level exports for the new Google adapters.
-
-## [2026-12-23]
-
-### Added
 - Standalone public blueprint set under `doc/blueprints/`: `README.md`, `001` state of the union/roadmap, `002` composable steps/workflows & live/frozen engine evolution, `003` configuration & StepCache, `004` built-in web dashboard & client tabs, `005` ephemeral runner primitives & directional sync.
 - Public-standalone boundary, milestone routing and blueprint checks codified in `ai-tools/` profile/skills (`issue-management` one-way cross-reference rules, `project-issue`, `project-release`, `eco-run-and-triage`), plus a `tests/test_public_readiness.py` blueprint/docs privacy guard.
 - Wave 2 safety and storage primitives: `PipelineLock`/`PipelineLockedError` (`lock.py`) with non-blocking `flock` on `<data_root>/.pipeline.lock` + run metadata; `LocalReleaseAdapter` dev copy-on-write `.dev_sandbox` routing with `resync()`/`purge()` (and pipeline local-factory dev wiring); `RawStore` live-source deletion mirroring with prior ingest-quarantine clearing, empty-source `EmptyLiveSourceError` circuit breaker, unseen `source_pk` pruning (TEMP `_seen_pks` over bind limits), `RAW_MIRROR_PRUNED` audit code and `BatchReport.deleted`; audited frozen `CorrectionSet`/`PatchRecord`/`DropRecord`/`CorrectionTargetMissingError` with pre-map patch/drop application, `allow_new_keys` guard, `RECORD_CORRECTION_APPLIED` audit logs, transform receipt correction count, and stale `TRANSFORM_VALIDATION_FAILED` quarantine cleanup.
