@@ -14,7 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -111,11 +111,13 @@ class GoogleDrive(_CloudProvider):
         self,
         credentials: dict | None = None,
         *,
+        auth: Any = None,
         runner: Any = None,
         config_path: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.credentials = dict(credentials or {})
+        self._auth = auth
         self._runner = runner
         self._config_path = Path(config_path) if config_path else None
 
@@ -132,16 +134,28 @@ class GoogleDrive(_CloudProvider):
         runner_path = getattr(self._runner, "config_path", None)
         return Path(runner_path) if runner_path else DEFAULT_CONFIG_PATH
 
-    def _env_str(self, key: str) -> str | None:
-        value = self.credentials.get(key)
+    def _resolved_credentials(self) -> dict[str, Any]:
+        """Explicit credentials win; otherwise lazily pull from a GoogleOAuth handle."""
+        resolved: dict[str, Any] = dict(self.credentials)
+        if self._auth is not None:
+            provider_creds = self._auth.rclone_credentials()
+            if isinstance(provider_creds, Mapping):
+                for key, value in provider_creds.items():
+                    resolved.setdefault(key, value)
+        return resolved
+
+    def _env_str(self, key: str, credentials: Mapping[str, Any] | None = None) -> str | None:
+        source = self.credentials if credentials is None else credentials
+        value = source.get(key)
         return value if isinstance(value, str) and value else None
 
     def _render_config(self) -> str | None:
         """Desired rclone.conf text from current credentials (None when incomplete)."""
-        cid = self._env_str("GOOGLE_DRIVE_CLIENT_ID")
-        secret = self._env_str("GOOGLE_DRIVE_CLIENT_SECRET")
-        token_b64 = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN_B64")
-        token_raw = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN")
+        creds = self._resolved_credentials()
+        cid = self._env_str("GOOGLE_DRIVE_CLIENT_ID", creds)
+        secret = self._env_str("GOOGLE_DRIVE_CLIENT_SECRET", creds)
+        token_b64 = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN_B64", creds)
+        token_raw = self._env_str("GOOGLE_DRIVE_OAUTH_TOKEN", creds)
         if not (cid and secret and (token_b64 or token_raw)):
             return None
         token_json = token_raw or base64.b64decode(token_b64 or "").decode("utf-8")
