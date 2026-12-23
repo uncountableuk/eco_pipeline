@@ -19,13 +19,13 @@ CREATE TABLE IF NOT EXISTS media_index (
     media_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT NOT NULL UNIQUE,   -- source filename
     status          TEXT NOT NULL CHECK (status IN ('pending','present','placeholder','missing')),
-    archive_name    TEXT,                   -- e.g. 'media-current.sqlite' / 'media-0001.sqlite'
+    archive_name    TEXT,                   -- e.g. 'media-0001.sqlite'
     blob_hash       TEXT,                   -- SHA-256 hex (archive blob or placeholder ref)
     last_attempt_at TEXT,
     captured_at     TEXT                    -- ISO capture date from the registering table's media_date_field (NULL when unknown)
 );
 
--- Inside each archive (media-current.sqlite, media-000N.sqlite; db_ids use dashes to
+-- Inside each archive (media-0001.sqlite, media-000N.sqlite; db_ids use dashes to
 -- satisfy the adapter's ^[a-z0-9-]+$ rule, e.g. db_id 'media-0001'):
 CREATE TABLE IF NOT EXISTS blobs (
     blob_hash  TEXT PRIMARY KEY,   -- SHA-256 hex
@@ -43,15 +43,15 @@ CREATE TABLE IF NOT EXISTS blob_names (
 
 ## Model
 
-- **Archives:** one open `media-current.sqlite`; when it exceeds `max_archive_bytes`
-  (default 1 GB, set at `Media` init) it is sealed (immutable, published once) and a new
-  current opens. No calendar sharding, no migration/`VACUUM`. File/archive/db_id names use
-  dashes (`media-current`, `media-0001`) to satisfy the adapter's `^[a-z0-9-]+$` rule.
+- **Archives:** sequential numbered shards `media-0001.sqlite`, `media-0002.sqlite`, …;
+  when the active shard exceeds `max_archive_bytes` (default 1 GB, set at `Media` init)
+  it is sealed (immutable, published once) and a new numbered shard opens. No calendar
+  sharding, no migration/`VACUUM`. File/archive/db_id names use dashes
+  (`media-0001`, `media-0002`) to satisfy the adapter's `^[a-z0-9-]+$` rule.
   Each archive publishes through its own factory-supplied `ReleaseAdapter` handle
-  (`factory("main")`, `factory("media-current")`, `factory("media-0001")`, … — Slice 1
-  needs only `"main"`); reads route **directly to the archive named in
-  `media_index`** (no blanket `ATTACH`; `ATTACH` views stay available for ad-hoc work
-  within the 10-database limit).
+  (`factory("main")`, `factory("media-0001")`, `factory("media-0002")`, …); reads route
+  **directly to the archive named in `media_index`** (no blanket `ATTACH`; `ATTACH` views
+  stay available for ad-hoc work within the 10-database limit).
 - **Scratch:** a local ephemeral directory (outside the synced tree) used during download
   only. The archives *are* the durable blob store — no synced blob cache anywhere.
 - **Batched publishing:** one backfill holds one open write handle per touched
@@ -102,15 +102,15 @@ media.retry(names=None)              # client-paced re-request of missing/placeh
   uploader may have caught up); cadence is the client's policy.
 - **Archive discovery on a fresh machine:** `media_index` names its archive, but a blank
   main DB knows no archives — so discovery probes `factory("media-0001")`,
-  `factory("media-0002")`, … plus `"media-current"`, stopping at the first handle whose
-  release does not exist (documented sequential probing; no registry needed). Rebuild then
-  re-attaches via each archive's `blob_names` — zero downloads for known blobs.
+  `factory("media-0002")`, …, stopping at the first handle whose release does not exist
+  (documented sequential probing; no registry needed). Rebuild then re-attaches via each
+  archive's `blob_names` — zero downloads for known blobs.
 
 ## Configuration (via `pipe.register_media_archive` — declarative, factory-built)
 
 ```python
 archive = pipe.register_media_archive(
-    "survey-media",                            # db_id stem; handles: "survey-media-current", -0001, …
+    "survey-media",                            # db_id stem; shard handles: survey-media-0001, …
     publish_to_github=True,                    # archives publish like any release asset
     github_repo=..., github_token=...,          # (or ECO_* env fallback)
     source_adapter=...,                        # client MediaSourceAdapter (download fn)

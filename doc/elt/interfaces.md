@@ -1,8 +1,9 @@
 # Canonical interface surface (engine) — production-code ready
 
-Part of the [ELT set](README.md). The complete external + internal contract. Slice 1
-encodes this file as `src/eco_pipeline/interfaces.py` plus `schema.sql` (see `raw-store.md`,
-`media.md` for DDL). No logic here, only contracts.
+Part of the [ELT set](README.md). The complete external + internal contract.
+`src/eco_pipeline/interfaces.py` holds the vocabulary and `schema.sql` carries the DDL
+(see `raw-store.md`, `media.md`). Concrete services live in their own modules and are
+re-exported through `eco_pipeline`.
 
 Implementation placement: `interfaces.py` holds the
 importable vocabulary (value objects, protocols, ABCs, the `FileSource`
@@ -113,7 +114,7 @@ class MediaSourceAdapter(Protocol):
     # photos without fetching; runtime max_age_days overrides construction defaults;
     # adapters without a gate ignore it (legacy adapters without the kwarg still work).
 
-# --- Framework-owned Epicollect transport (epicollect.py; Slice 5) ---
+# --- Framework-owned Epicollect transport (epicollect.py) ---
 # One shared object per run implements both seams above off one injected session
 # + one token cache. Consumers supply credentials + a declarative pull spec —
 # no consumer domain (no windows, filenames, ref discovery) lives here.
@@ -147,7 +148,7 @@ class ReleaseAdapterFactory(Protocol):
     def __call__(self, db_id: str) -> ReleaseAdapter: ...
     def exists(self, db_id: str) -> bool: ...   # side-effect-free local presence;
         # probing uses this — never file creation, never network
-# factory("main"), factory("media-current"), factory("media-0001"), ...
+# factory("main"), factory("media-0001"), factory("media-0002"), ...
 
 class Clock(Protocol):
     def utcnow(self) -> datetime: ...                     # tz-aware UTC, never naive

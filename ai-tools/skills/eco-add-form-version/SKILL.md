@@ -24,9 +24,10 @@ cumulative or windowed.
 
 **[eco-add-form-version · Step 1: header diff]** Diff the new export's headers
 against the previous version's column map, column by column:
-renamed (map, never guess) · added (extend the `FieldSpec` — Slice-2 migration
-if the standard table gains a column) · removed (map_fn fills `""`, never drops
-the spec) · retyped (dates, numbers — update the golden, not the engine).
+renamed (map, never guess) · added (extend the `FieldSpec` — opt into additive
+schema migration when the standard table gains a column) · removed (map_fn fills
+`""`, never drops the spec) · retyped (dates, numbers — update the golden, not
+the engine).
 Unmapped columns fail loudly — the factory map is the contract.
 
 **[eco-add-form-version · Step 2: register + golden]** Register the new
@@ -36,7 +37,7 @@ Add the golden fixture (small anonymised CSV in → expected JSON out) and run
 the suite: new version green, old versions untouched.
 
 **[eco-add-form-version · Step 3: freeze ceremony]** Retire the previous live
-package with `tableset.freeze_collapse(version)` (Slice 4): the standard
+package with `tableset.freeze_collapse(version)`: the standard
 ceremony promotes the single static `source_packages/<version>.zip`,
 logs/removes superseded dated zips, flips `versions.frozen = 1`, and
 requires updating the Python `DataSource` registration from

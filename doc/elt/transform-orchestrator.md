@@ -69,7 +69,7 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
   fast and atomic at our scale). **Scoped runs** (`version=…`, `pks=…` as an *input*-row
   filter) are `INSERT OR REPLACE` upserts by target PK for local inspection only — they
   never delete unmapped rows. Violations fail the run with version + PK (or ordinal) —
-  unless the source opted into `on_error="quarantine"` (Slice-1 trap (c)): then the bad
+  unless the source opted into `on_error="quarantine"`: then the bad
   row lands in `raw_quarantine` with the staged payload, `TRANSFORM_VALIDATION_FAILED`
   and a `QUARANTINE_ROW` count while valid rows proceed. Mapping crashes (`map_fn`
   raising) always fail loudly — quarantine covers bad values, never broken code.

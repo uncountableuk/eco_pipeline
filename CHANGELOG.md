@@ -37,6 +37,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   wired into CI as `make sync-check`.
 
 ### Changed
+- Hardened the composable core: fast non-committing `ensure_schema` guard,
+  bulk `WriteTable` writes with atomic views/receipts, deferred media-shard
+  publishing, lazy `RunLog` file opening, propagated workflow dev mode and
+  data-root previews for `GoogleSheetTab`, dated-directory/single-file live
+  fetch freshness, `LocalFile` `BundledJSON` support, `Database.media_index_table`,
+  nested keep-manifest discovery/cleanup, full-tab `GoogleSheetsWorkbook`
+  ranges, and removed legacy `NotImplementedError` interface stubs.
 - `MediaSourceAdapter.download` accepts optional runtime `max_age_days`,
   `MediaService.backfill` accepts `max_age_days`/`export_new_dir`, and
   `MediaReader.blob_hash` provides index-only hash lookup.

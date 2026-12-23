@@ -1,10 +1,11 @@
 # Tables, tablesets, data sources (engine)
 
-Part of the [ELT set](README.md). The execution model: a `TableSet` owns one database and
-its tables; each `Table` owns versioned `DataSource`s plus optional managed writes.
-Canonical signatures: `interfaces.md`.
+Part of the [ELT set](README.md). The execution model: a `Database` owns one physical
+SQLite lifecycle; `TableSet` is a logical namespace inside it; each `Table` owns versioned
+`DataSource`s plus optional managed writes and step-facing `ReadTable`/`WriteTable` handles.
+Canonical signatures: `interfaces.md` and `composition.md`.
 
-## TableSet — one database, one lifecycle
+## TableSet — a logical namespace inside one Database
 
 ```python
 ts = pipe.register_tableset("survey_data", db_id="survey-data", publish_to_github=True,
@@ -71,15 +72,17 @@ ts.record_managed_write(table_id, inserted=.., updated=.., deleted=..)  # kind='
                                            # detail.origin='managed-api'; required after every escape-hatch write
 ```
 
-No mini-ORM: deliberately no `insert_many`/`upsert_many`/`delete_where` in v1 (clients
-already own SQLAlchemy/pandas; engine SQL-generation would duplicate it badly). Managed
-writes land through the client's own SQL; what the framework owns is the receipt
-(`record_managed_write`, mandatory — a direct `write_connection` marks the tableset
-unreceipted and `is_consumable()` stays `False` until the receipt lands) and schema
-mechanics: `write_connection` auto-creates sourceless (managed-only) tables from the
-registered spec (drift-guarded, idempotent — never hand-duplicate DDL), and
-`record_managed_write` validates row shapes against the spec first
-(Gold tables keep schema + lineage + receipts without a DAG engine).
+Step outputs use `WriteTable.replace_rows(rows)` / `upsert_rows(rows)` for validated,
+bulk transactional writes with automatic transform receipts. For ad-hoc SQL inside a step
+or engine escape hatch, `write_connection()` remains the raw managed-write path; clients
+already own SQLAlchemy/pandas, so the framework exposes only these narrow write surfaces
+rather than a general query builder. Managed writes land through the client's own SQL; what
+the framework owns is the receipt (`record_managed_write`, mandatory — a direct
+`write_connection` marks the tableset unreceipted and `is_consumable()` stays `False` until
+the receipt lands) and schema mechanics: `write_connection` auto-creates sourceless
+(managed-only) tables from the registered spec (drift-guarded, idempotent — never
+hand-duplicate DDL), and `record_managed_write` validates row shapes against the spec first
+(gold tables keep schema + lineage + receipts without a DAG engine).
 
 See also: `interfaces.md` · `raw-store.md` (landing rules) ·
 `transform-orchestrator.md` (mapping execution) · `pipeline.md` (ordering, publish).

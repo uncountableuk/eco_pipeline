@@ -46,9 +46,10 @@ gdrive = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
 
 - `local_dir` is resolved under `data_root` and **cannot address `db/`** (path escapes and
   `..` fail loudly). `sync_type`: `twoway` (pull at run start, push at run end),
-  `push` / `pull` (one direction only — reserved names, no current requirements).
-  `deferred_subdirs` (e.g. `("output",)`) are excluded from routine syncs and pushed only
-  by `publish_outputs()` — the mechanism behind output deferral.
+  `push` / `pull` (one direction only: `pull` skips push, `push` skips pull).
+  `deferred_subdirs` (e.g. `("output",)`) are excluded from routine explicit syncs and
+  pushed by `publish_outputs()`; workflow completion always pushes every folder with
+  `include_deferred=True`.
 - One `rclone` invocation per `sync()` call; crash-safe by idempotent re-run (convergence),
   **not** by transactions — "atomic" here means a single converged command, and callers sync
   again after interruptions. Exit-syncs run in a `finally` (best-effort, logged, never
@@ -56,8 +57,8 @@ gdrive = pipe.register_cloud_folder(GoogleDrive(credentials={...}),
 - `dev_mode` reroutes to the sibling dev tree + `dev_remote_id` (required in dev mode;
   fail-loud on prod/dev remote equality). `delete_remote()` in dev targets dev only.
 - `output/` deferral is ordering, not a folder role: reports generate from published DBs,
-  then `publish_outputs()` pushes up (guarded). No bare paths in client code — all file IO
-  goes through `pipe`'s registered folders.
+  then guarded publishing pushes outputs. No bare paths in client code — all file IO goes
+  through `pipe`'s registered folders or declared local assets.
 
 - `LocalFile` / `LocalDir` assets declared with `pipe.local_file(...)` /
   `pipe.local_dir(...)`, or `folder.file(...)` / `folder.subdir(...)`, resolve

@@ -23,7 +23,9 @@ Part of the [ELT set](README.md). Project-neutral rules every consumer inherits.
    and changed fields go in the row's detail. No-op runs log to file only.
 6. **Atomic handoff.** Raw upserts, standard writes and batch rows share one transaction in
    one database per run. The pipeline never observes a torn pair.
-7. **Single writer.** One operator, one environment at a time — enforced by skills, not locks.
+7. **Single writer.** One operator, one environment at a time — enforced by the
+   OS-level `PipelineLock` (`<data_root>/.pipeline.lock`), with remote
+   `SQLiteReleaseAdapter` optimistic concurrency guarding cross-machine writes.
 8. **Fail loudly (with one audited escape hatch).** Violations raise and fail the run with
    stable machine-readable codes. Silent quarantine is banned; filtering, overrides and
    retirements live in versioned client mapping code (replays stay deterministic). The sole
@@ -32,6 +34,11 @@ Part of the [ELT set](README.md). Project-neutral rules every consumer inherits.
    quarantine is a triage queue the AI inspects, never a silent drop.
 9. **Ballast-only reuse (default policy).** Old keys reappearing in later packages are skipped,
    never merged — unless the source opts into `latest_version_wins` / `append_only`.
+10. **Handle-based, declarative composition.** Steps receive explicit asset
+    handles (`ReadTable`/`WriteTable`, `Path`, media/sheet handles, `StepConfig`,
+    `SiteConfig`, `StepCache`) and are executed only through registered
+    `Workflow`s. Configuration is code-registered `SiteConfig` plus per-machine
+    `StepConfig`/`ConfigStore`; cache salting is automatic.
 
 ## Non-goals
 
@@ -52,11 +59,5 @@ Engine runtime is stdlib-only (no third-party imports in `src/`). The waiver pat
 a consumer may prove an ORM/frame dependency earns its keep — but the decision is recorded
 on that consumer's issue, never assumed. External transports (`rclone` binary) are invoked,
 never reimplemented, behind injectable seams for tests.
-
-10. **Handle-based, declarative composition.** Steps receive explicit asset
-    handles (`ReadTable`/`WriteTable`, `Path`, media/sheet handles, `StepConfig`,
-    `SiteConfig`, `StepCache`) and are executed only through registered
-    `Workflow`s. Configuration is code-registered `SiteConfig` plus per-machine
-    `StepConfig`/`ConfigStore`; cache salting is automatic.
 
 See also: `pipeline.md` (how the principles are executed) · `raw-store.md` · `composition.md`.

@@ -88,7 +88,7 @@ strict, full suite green, coverage at the profile bar — per `testing` and
 
 ## Rules
 
-- No ORM, no mini-ORM, no engine `corrections` — factory code generates `map_fn`s.
+- No ORM or mini-ORM — factory code generates `map_fn`s. Keep domain normalization in `map_fn`; rare defects in frozen archives use an audited `CorrectionSet` (`PatchRecord` / `DropRecord`) instead of editing raw.
 - Frozen-first: historic packages register `frozen=True` static zips; exactly one
   live version (`one_per_day`) until the freeze ceremony (`eco-add-form-version`).
 - Logs are read from `pipe.log.path` (JSONL), never the DB (`eco-run-and-triage`).
