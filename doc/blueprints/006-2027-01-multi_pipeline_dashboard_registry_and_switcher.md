@@ -25,9 +25,10 @@ exist is a safe way to serve several of them from one browser control plane:
 - The planned dashboard CLI accepts one `--app pkg.mod:factory` returning one `Pipeline`.
 - There is no pipeline identity (`pipeline_id`) or display title, no registry, and no switcher.
 - Engine control-state paths are rooted directly at `<data_root>` (`config/pipeline_config[.dev].sqlite`,
-  `cache/step_cache[.dev].sqlite`, `logs[-dev]/`, `.pipeline.lock`, `db/.dev_sandbox/`). Two
-  pipelines sharing a data root would overwrite or contend on each other's operator configuration,
-  cache, run logs and dev sandbox.
+  `cache/step_cache[.dev].sqlite`, `logs[-dev]/`). Two pipelines sharing a data root would overwrite
+  each other's operator configuration, cache and run logs. Physical databases and their
+  `.dev_sandbox` (`<data_root>/db/<db_id>.sqlite`, `<data_root>/db/.dev_sandbox/<db_id>.dev.sqlite`)
+  and `.pipeline.lock` are intentionally shared per data root (see §3.3).
 - All dashboard routes are unqualified, so custom tabs, charts, workflow actions, config forms,
   run panels and downloads have no pipeline scope.
 
@@ -87,6 +88,13 @@ def build_app(data_root: str | Path, *, dev_mode: bool = False) -> DashboardApp:
   module, so adding a pipeline does not require editing the HTTP server.
 - `pipeline_id` must be unique, non-empty and match `^[a-z0-9][a-z0-9_-]*$`. Duplicate IDs,
   multiple defaults or invalid slugs fail fast at app construction.
+- **Pipeline identity belongs in the pipeline definition, not only in the dashboard.** A
+  pipeline factory whose pipeline is registered under an ID (for example
+  `build_example_pipeline`) must pass that same `pipeline_id` to `Pipeline(..., pipeline_id=...)`
+  itself. Construction/registration validates `built_pipeline.pipeline_id == registration.pipeline_id`
+  (or propagates the registered ID when the factory has no explicit identity), so CLI, notebook
+  and dashboard invocations of the same pipeline resolve the same config/cache/log directories.
+  A dashboard-only injected ID would split CLI and UI state and is forbidden.
 - **Legacy compatibility:** if the `--app` factory returns a `Pipeline` instead of a
   `DashboardApp`, the dashboard wraps it as a one-pipeline registry with
   `pipeline_id="default"` and title taken from `SiteConfig.pipeline_title` (or fallback
@@ -105,19 +113,26 @@ def build_app(data_root: str | Path, *, dev_mode: bool = False) -> DashboardApp:
   - `pipelines/<pipeline_id>/config/pipeline_config[.dev].sqlite`
   - `pipelines/<pipeline_id>/cache/step_cache[.dev].sqlite`
   - `pipelines/<pipeline_id>/logs[-dev]/`
-  - per-pipeline dev sandbox state where the engine owns it
 - When `pipeline_id` is `None`, existing paths (`config/...`, `cache/...`, `logs[-dev]/`) remain
   unchanged; no migration is forced for existing single-pipeline consumers.
 - **Data assets are not hidden or auto-duplicated.** Each pipeline declares the `Database`,
   `TableSet`, `CloudFolder`, `LocalFile`/`LocalDir` and media handles it reads/writes. Two
   pipelines may intentionally share a database or cloud folder (for example a downstream pipeline
   consuming an upstream pipeline's output), and that sharing is visible in code and topology.
+- **Dev sandbox stays shared with the database it belongs to.** Physical SQLite databases and
+  their dev sandboxes remain at `<data_root>/db/<db_id>.sqlite` and
+  `<data_root>/db/.dev_sandbox/<db_id>.dev.sqlite` and are **not** namespaced per `pipeline_id`.
+  A downstream pipeline in `DEV SANDBOX` mode that intentionally consumes an upstream pipeline's
+  database must resolve the same `.dev_sandbox` file (otherwise dev-mode cross-pipeline inputs
+  would be impossible).
 - **Single-writer safety:** `PipelineLock` remains rooted at the shared data root
   (`<data_root>/.pipeline.lock`) so pipelines sharing mutable data assets cannot write
   concurrently; independent data roots have independent locks. Lock metadata records the owning
-  `pipeline_id`/workflow for observability.
-- **DEV/PROD mode is per pipeline** in the dashboard session/cookies; toggling mode for one
-  pipeline does not silently switch another pipeline's mode.
+  `pipeline_id` and workflow for observability.
+- **DEV/PROD mode is per pipeline** in the dashboard cookies:
+  `Set-Cookie: eco_mode_<pipeline_id>=dev|prod; Path=/p/<pipeline_id>; HttpOnly; SameSite=Strict`
+  (or equivalent path-scoped cookie). `eco_mode_<A>`/`eco_mode_<B>` are independent; toggling mode
+  for one pipeline never flips another pipeline's mode.
 
 ### 3.4 Routing, Switcher & Browser Context
 
@@ -171,8 +186,11 @@ Additional requirements:
   no selector.
 - The child process uses the same `PipelineRegistration` factory and pipeline-scoped state paths
   as the server, and contends on the shared `<data_root>/.pipeline.lock` when applicable.
-- The lock pill/live panel is pipeline-aware (shows that pipeline's active run; lock contention is
-  reported as `409 Conflict` without disturbing other pipelines' configuration or logs).
+- The lock pill/live panel is shared-lock-aware: any pipeline view inspects the shared
+  `<data_root>/.pipeline.lock`, renders busy with the owning `pipeline_id`/workflow (e.g.
+  "Running `botanical-survey` / `daily-survey-sync`") and disables Run buttons up front for
+  pipelines on that data root; lock contention still falls back to `409 Conflict` without
+  disturbing other pipelines' configuration or logs.
 
 ### 3.6 Relationship to Blueprint `004`
 

@@ -69,12 +69,17 @@ development environment or block external adopters:
 - `fcntl` must not be imported unconditionally at package import time; isolate platform-specific
   calls behind a private backend seam testable by injecting/faking the OS backend. Release is
   deterministic on context exit/release and falls back to OS cleanup on process death.
-- Lock metadata (`pid`, `workflow`, optionally `pipeline_id`, `started_at`) and file naming remain
-  compatible with existing single-pipeline consumers.
+- Lock metadata (`pid`, `workflow`, `pipeline_id` when the pipeline has one, `started_at`) and
+  file naming remain compatible with existing single-pipeline consumers; dashboard lock
+  indicators use this metadata to report the owning pipeline/workflow (blueprint `006` §3.5).
 
 ### 3.2 Python `>=3.12` Compatibility
 
 - Set `requires-python = ">=3.12"`, update classifiers and tooling configuration accordingly.
+- Update every hardcoded Python-version assumption with it: `tests/test_public_readiness.py`
+  (`requires-python` assertion and `"Python 3.14" in contributing` check),
+  `mypy.ini` (`python_version = 3.12`), `README.md`, and `CONTRIBUTING.md`. The container image
+  may remain on Python 3.14.
 - Replace every unparenthesized multi-exception handler with standard `except (A, B):` syntax.
 - Avoid any 3.14-only language/stdlib feature in `src/`; CI runs the full offline suite on Python
   3.12, 3.13 and 3.14. The project container image may remain on 3.14 while library consumers on
@@ -134,6 +139,9 @@ development environment or block external adopters:
 - Google Drive command lines and behaviour remain byte-for-byte equivalent to `v0.3.0`; a
   synthetic non-Drive provider test proves no `--drive-*` flags or Drive-only address rules leak
   into the generic runner.
+- **Sequencing with blueprint `005`:** land this provider-neutral contract before (or together
+  with) blueprint `005`'s `remote_subdir`; provider-owned `(remote_id, remote_subdir)` addressing
+  replaces any Drive-specific `remote_subdir` logic inside `RcloneSyncRunner`.
 
 ### 3.6 Built-In Step DAG Lineage & 0-Row Receipts
 
@@ -178,6 +186,17 @@ development environment or block external adopters:
     standard tables) and remains logical-only on `WriteTable` outputs, with delete/order
     responsibilities on the consumer step.
 
+### 3.8 Symbolic `start_of_year` Date Token (Prevents Frozen Dynamic Defaults)
+
+- `eco_pipeline.config` accepts the symbolic `date` token `start_of_year` alongside `today`,
+  persisted literally in `ConfigStore` and resolved through the injected `clock`
+  (`YYYY-01-01` of the clock's calendar year). `ConfigField` default validation accepts it, and
+  `config show`/dashboard forms display the effective date while retaining the symbolic value.
+- This prevents a dashboard **Save Defaults** action from freezing a concrete pre-populated date
+  (e.g. `2027-01-01`) into SQLite so it would remain stale in 2028. Blueprint `004`'s config
+  handler also persists only values differing from code defaults, covering any concrete dynamic
+  default.
+
 ## 4. Consequences
 
 ### Easier
@@ -203,8 +222,10 @@ development environment or block external adopters:
 
 | Module / File | Change | Scope |
 | --- | --- | --- |
-| `src/eco_pipeline/lock.py` | **Modify** | Platform lock backend (`fcntl`/`msvcrt`), metadata compatibility, backend tests. |
+| `src/eco_pipeline/lock.py` | **Modify** | Platform lock backend (`fcntl`/`msvcrt`), metadata compatibility including `pipeline_id`, backend tests. |
 | `src/eco_pipeline/pyproject.toml`, `.github/workflows/ci.yml` | **Modify** | Python `>=3.12`, classifiers, 3.12/3.13/3.14 CI matrix. |
+| `tests/test_public_readiness.py`, `mypy.ini`, `README.md`, `CONTRIBUTING.md` | **Modify** | Update hardcoded Python 3.14 assertions/config (`mypy python_version = 3.12`, readiness assertions, docs). |
+| `src/eco_pipeline/config.py` + config tests | **Modify** | Add symbolic `start_of_year` date token resolved via clock (persisted literally like `today`). |
 | `src/eco_pipeline/{cli,describe,google_auth,media,orchestrator,steps,workflow}.py` | **Modify** | Parenthesized exception tuples; public protocol dispatch; resolver calls; step lineage; streaming validation/chunked mapping. |
 | `src/eco_pipeline/interfaces.py`, `pipeline.py`, `rclone.py`, `folders.py` | **Modify** | Export `LiveFetchable`, `AssetResolver`/hooks, provider-neutral sync contract. |
 | `src/eco_pipeline/{database,tables,orchestrator}.py` | **Modify** | `WriteTable` schema-drift policy implementation (`fail`/`migrate`/`recreate`). |
@@ -224,8 +245,10 @@ development environment or block external adopters:
 ## 7. Roadmap Implications
 
 - Engine hardening issues should be implemented in phases (portability baseline; public extension
-  seams; provider-neutral sync; DAG lineage/receipts; streaming/chunked + schema evolution + docs)
-  either before or alongside Wave 3 dashboard work; see blueprint `006` for the dashboard.
+  seams; provider-neutral sync; DAG lineage/receipts; streaming/chunked + schema evolution +
+  `start_of_year` + docs) **before** Wave 3 dashboard work (`006` + `004`); all three blueprints
+  can ship together as `eco_pipeline v0.4.0`.
 - The Wave 3 dashboard must use the public extension seams only; consumer-side custom tabs live on
   their registered `Pipeline` (blueprint `006`).
-- Wave 4 (`005`) remains independent; `remote_subdir` work is unaffected by this revision.
+- Blueprint `005` (`remote_subdir`) should follow §3.5's provider-neutral sync contract so
+  subpath addressing is written once on the provider contract, not in the generic runner.

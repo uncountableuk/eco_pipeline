@@ -72,10 +72,16 @@ pipe.register_cloud_folder(
 )
 ```
 
-- **`remote_subdir: str = ""`:** `RcloneSyncRunner._address(remote_id, sub)`
-  addresses `drive:<sub>` combined with `--drive-root-folder-id <remote_id>`,
-  so no new Drive folder IDs are required. Scopes `pull()`, `push()`, and
-  `prune_remote_dir()` to the subpath.
+- **`remote_subdir: str = ""`:** scopes `pull()`, `push()`, and
+  `prune_remote_dir()` to a subpath beneath the registered `remote_id`, so no
+  new Drive folder IDs are required. Addressing is expressed through the
+  provider-owned `(remote_id, remote_subdir)` contract described in blueprint
+  `007` §3.5 (`GoogleDrive` owns the Drive-specific `drive:<sub>` +
+  `--drive-root-folder-id <remote_id>` rules; `RcloneSyncRunner` stays
+  backend-neutral). **Sequencing:** land blueprint `007` §3.5 first (or
+  implement it together with this change) instead of writing Drive-specific
+  `remote_subdir` logic into the generic runner and immediately refactoring it
+  out.
 - **`sync_type: "twoway" | "pull" | "push"` (default `"twoway"`):**
   - `"twoway"`: `pull()` and `push()` both run additive copy.
   - `"pull"`: `push()` is a no-op.
@@ -191,7 +197,7 @@ Local `fcntl.flock` protects processes inside one container; across machines:
 
 | Module / File | Change | Scope |
 | --- | --- | --- |
-| `src/eco_pipeline/folders.py` & `rclone.py` | **Modify** | Add `remote_subdir: str = ""` and `sync_type: str = "twoway"` to `register_cloud_folder` / `CloudFolder`, scoping `pull()`, `push()`, and `prune_remote_dir()` to the subpath and direction. |
+| `src/eco_pipeline/folders.py` & provider sync contract (`rclone.py` only after blueprint `007` §3.5) | **Modify** | Add `remote_subdir: str = ""` and `sync_type: str = "twoway"` to `register_cloud_folder` / `CloudFolder`, scoping `pull()`, `push()`, and `prune_remote_dir()` to the subpath and direction through the provider-owned `(remote_id, remote_subdir)` contract. |
 | `src/eco_pipeline/media.py` & `steps.py` | **Modify** | Add `MediaReader.blob_hash(ref)` (index-only) and `export_new_dir: LocalDir | None = None` on `archive_media` / `MediaService.backfill()`. |
 | `src/eco_pipeline/cache.py` & `cli.py` | **Modify** | Add `--ephemeral-outputs` (`verify_output_paths=False`), keep-manifest-aware pruning support, and `--summary-out` Markdown writer. |
 | `src/eco_pipeline/workflow.py` | **Modify** | Pass keep manifests from Phase 4 to Phase 5 `prune_remote_dir`; emit summary metrics. |

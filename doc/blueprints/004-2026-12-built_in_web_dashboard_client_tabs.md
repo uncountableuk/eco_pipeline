@@ -65,8 +65,12 @@ Seven decisions govern this subsystem:
    `<select>` when `choices` is set), marking `required=True` fields with `*`
    and HTML validation. Users can Save Configuration (persist to the active
    mode's SQLite `ConfigStore`), Run with One-Shot Overrides (`--set
-   step.key=value`), or Reset to Defaults. Read-only `SiteConfig.rules` are
-   displayed for transparency and never editable in the UI.
+   step.key=value`), or Reset to Defaults. Saving only writes keys whose
+   submitted values differ from the step's code default; unchanged
+   pre-populated dynamic defaults (e.g. a clock-derived `records_start`) are
+   not persisted, so they continue to follow the calendar and "modified from
+   default" badges stay accurate. Read-only `SiteConfig.rules` are displayed
+   for transparency and never editable in the UI.
 6. **Four Standard Engine Tabs + Client Custom Tabs:**
    - Standard: **`Workflows & Runs`**, **`Data Health`**, **`Tables & Files`**,
      **`Topology`**.
@@ -140,8 +144,9 @@ Complete endpoint-family list (pipeline-facing routes are scoped under
    (`--set step.key=value`, `--no-cache`, `--strict-quarantine`), returns
    `409 Conflict` toast if `.pipeline.lock` is held.
 8. `POST /config` → validates submitted `[step.]key=value` fields and persists
-   to active mode's `ConfigStore` (`pipe.set_config(...)`), returning an HTMX
-   confirmation toast.
+   only values differing from their `ConfigField.default` to the active mode's
+   `ConfigStore` (`pipe.set_config(...)`; unchanged pre-filled values are not
+   written), returning an HTMX confirmation toast.
 9. `POST /config/reset` → resets specified keys (or all keys) to code defaults
    (`pipe.reset_config(...)`).
 10. `GET /runs/live-panel` → HTMX partial (`hx-trigger="every 2s"` while
@@ -151,8 +156,9 @@ Complete endpoint-family list (pipeline-facing routes are scoped under
 13. `GET /files/download` → traversal-guarded file download
     (`?root=<asset_id>&path=<rel_path>`).
 14. `GET /topology` → standard **Topology** tab.
-15. `POST /mode` → toggles active mode (`dev` ↔ `prod`) via
-    `Set-Cookie: eco_mode=dev|prod; HttpOnly; SameSite=Strict` and triggers
+15. `POST /mode` → toggles the active pipeline's mode (`dev` ↔ `prod`) via
+    `Set-Cookie: eco_mode_<pipeline_id>=dev|prod; Path=/p/<pipeline_id>; HttpOnly; SameSite=Strict`
+    (per blueprint `006`; never a global unscoped `eco_mode` cookie) and triggers
     `HX-Refresh: true`.
 16. `GET /static/<filename>` → serves allowlisted files from
     `dashboard/static/`.

@@ -15,6 +15,8 @@ STATUS_RE = re.compile(
 IMPLEMENTED_IN_RE = re.compile(r"^\*\*Implemented in:\*\*\s+`?v\d+\.\d+\.\d+`?\s*$", re.MULTILINE)
 SUPERSEDED_BY_RE = re.compile(r"^\*\*Superseded by:\*\*\s+\S", re.MULTILINE)
 DEPENDS_ON_RE = re.compile(r"^\*\*Depends on:\*\*\s+\S", re.MULTILINE)
+BLUEPRINT_REF_RE = re.compile(r"`(\d{3}-\d{4}-\d{2}-[A-Za-z0-9_.-]+\.md)`")
+CROSS_REPO_RE = re.compile(r"`[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+`")
 
 
 def _blueprint_files() -> list[Path]:
@@ -47,3 +49,17 @@ def test_depends_on_lines_are_non_empty() -> None:
             assert DEPENDS_ON_RE.match(match.group(0)), (
                 f"{path.name}: **Depends on:** must name the dependency"
             )
+
+
+def test_referenced_same_repo_blueprints_exist() -> None:
+    for path in _blueprint_files():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not (line.startswith("**Depends on:**") or line.startswith("**Superseded by:**")):
+                continue
+            for segment in line.split(";"):
+                if CROSS_REPO_RE.search(segment):
+                    continue  # cross-repo blueprint references are validated by the owning repo
+                for ref in BLUEPRINT_REF_RE.findall(segment):
+                    assert (BLUEPRINT_DIR / ref).is_file(), (
+                        f"{path.name}: references missing blueprint {ref!r}"
+                    )
