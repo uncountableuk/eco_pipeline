@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlencode
@@ -27,6 +28,21 @@ def _first(query: Mapping[str, Sequence[str]], key: str) -> str:
     return values[0] if values else ""
 
 
+def _dom_slug(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-") or "field"
+
+
+def _page_head(title: str, lead: str, badges: str = "") -> str:
+    badge_html = f'<div class="eco-page-badges">{badges}</div>' if badges else ""
+    return (
+        '<section class="eco-page-head"><div>'
+        '<p class="eco-eyebrow">Control plane</p>'
+        f"<h1>{esc(title)}</h1>"
+        f'<p class="eco-lead">{esc(lead)}</p>'
+        f"</div>{badge_html}</section>"
+    )
+
+
 def _missing_prerequisites(pipeline: Any, workflow: Any) -> list[str]:
     runner = WorkflowRunner(pipeline, workflow)
     missing: list[str] = []
@@ -50,6 +66,7 @@ def _effective_config_badge(
     stored: Mapping[tuple[str, str], Any],
     clock: Any,
 ) -> tuple[Any, bool]:
+    del workflow_name
     owner = owners[0]
     default_value = resolve_config_value(field, field.default, clock=clock)
     value = effective.get(owner, {}).get(key, default_value)
@@ -88,7 +105,9 @@ def _render_log_history(pipeline: Any) -> str:
         body = esc("\n".join(lines))
         sections.append(
             f"<details class='eco-log-file'{open_attr}>"
-            f"<summary>{esc(source)}</summary><div class='eco-log'>{body}</div></details>"
+            f"<summary>{esc(source)} <span class='eco-muted'>"
+            f"({len(grouped[source])} records)</span></summary>"
+            f"<div class='eco-log'>{body}</div></details>"
         )
     return "".join(sections)
 
@@ -102,8 +121,17 @@ def render_workflows(
     pipeline = ctx.pipeline
     dev_mode = ctx.dev_mode
     lock_busy = bool(lock_meta)
-    parts: list[str] = []
     workflows = list(pipeline.workflows.values())
+    parts: list[str] = [
+        _page_head(
+            "Workflows & Runs",
+            "Run registered workflows, edit default configuration and follow active runs "
+            "in the selected environment.",
+            f'<span class="eco-pill">{len(workflows)} workflows</span>'
+            f'<span class="eco-pill {"warn" if lock_busy else "ok"}">'
+            f"{'Pipeline busy' if lock_busy else 'Pipeline idle'}</span>",
+        )
+    ]
     if not workflows:
         parts.append(
             render_blocks(
@@ -115,17 +143,31 @@ def render_workflows(
         )
     stored = pipeline._store().raw_values()
     clock = pipeline._clock or SystemClock()
+    if workflows:
+        parts.append(
+            '<section class="eco-card eco-activity-card" aria-labelledby="live-activity-title">'
+            '<div class="eco-card-head"><div><p class="eco-eyebrow">Run activity</p>'
+            '<h2 id="live-activity-title">Live activity</h2></div></div>'
+            f'<div id="live-panel-placeholder" hx-get="/p/{esc(pipeline_id)}/runs/live-panel"'
+            ' hx-trigger="load" hx-swap="outerHTML">'
+            '<p class="eco-muted">Loading live activity…</p></div></section>'
+        )
+    cards: list[str] = []
     for workflow in workflows:
         schema = workflow.config_schema()
         effective = pipeline.get_config(workflow.name)
         missing = _missing_prerequisites(pipeline, workflow)
         if missing:
-            status_html = (
+            missing_items = "".join(f"<li>{esc(item)}</li>" for item in missing)
+            status_html = '<span class="eco-pill error">Missing Prerequisite</span>'
+            status_detail = (
                 '<div class="eco-callout warn"><strong>Missing Prerequisite</strong>'
-                f"<p>{esc('; '.join(missing))}</p></div>"
+                f'<ul class="eco-list">{missing_items}</ul></div>'
             )
         else:
-            status_html = '<span class="eco-pill">Ready</span>'
+            status_html = '<span class="eco-pill ok">Ready</span>'
+            status_detail = ""
+        prefix = f"wf-{_dom_slug(workflow.name)}"
         fields_html: list[str] = []
         reset_hidden: list[str] = []
         for key, (field_spec, owners) in schema.items():
@@ -140,8 +182,15 @@ def render_workflows(
                 clock,
             )
             badge = '<span class="eco-badge">modified from default</span>' if differs else ""
+            owner_names = ", ".join(f"<code>{esc(owner)}</code>" for owner in owners)
+            owner_html = (
+                f'<div class="eco-field-meta">Used by {owner_names}</div>' if owner_names else ""
+            )
+            dom_id = f"{prefix}-{_dom_slug(key)}"
             fields_html.append(
-                f'<div class="eco-config-field">{render_config_field(field_spec, value)}'
+                f'<div class="eco-config-field">'
+                f"{render_config_field(field_spec, value, dom_id=dom_id)}"
+                f"{owner_html}"
                 f"{badge}</div>"
             )
             reset_hidden.append(f'<input type="hidden" name="key" value="{esc(key)}">')
@@ -157,38 +206,53 @@ def render_workflows(
         save_confirm = ""
         reset_confirm = ""
         if not dev_mode:
-            save_confirm = f' data-confirm="Save {esc(workflow.name)} defaults in PRODUCTION?"'
-            reset_confirm = f' data-confirm="Reset {esc(workflow.name)} defaults in PRODUCTION?"'
-        description = f"<p>{esc(workflow.description)}</p>" if workflow.description else ""
+            save_msg = f"Save {workflow.name} defaults in PRODUCTION?"
+            save_confirm = f' data-confirm="{esc(save_msg)}" hx-confirm="{esc(save_msg)}"'
+            reset_msg = f"Reset {workflow.name} defaults in PRODUCTION?"
+            reset_confirm = f' data-confirm="{esc(reset_msg)}"'
+        description = (
+            f'<p class="eco-lead">{esc(workflow.description)}</p>' if workflow.description else ""
+        )
         workflow_markdown = workflow.describe(dev_mode=dev_mode)
         workflow_html = (
-            f'<section class="eco-workflow" id="workflow-{esc(workflow.name)}">'
-            f"<h2>{esc(workflow.name)}</h2>{description}"
-            f"<p>Status: {status_html}</p>"
-            f'<form method="post" action="{run_action}"{production_confirm}>'
-            f"{fields_block}"
-            '<div class="eco-actions">'
-            '<label><input type="checkbox" name="no_cache" value="true">'
-            " Regenerate all (--no-cache)</label>"
-            '<label><input type="checkbox" name="strict_quarantine" value="true">'
-            " Strict quarantine (--strict-quarantine)</label>"
-            f'<button type="submit"{disabled}>Run Now</button></div></form>'
-            f'<form method="post" action="{config_action}"{save_confirm}>'
-            f"{fields_block}"
-            '<button type="submit">Save Defaults</button></form>'
-            f'<form method="post" action="{reset_action}"{reset_confirm}>'
+            f'<article class="eco-card eco-workflow" id="workflow-{esc(workflow.name)}">'
+            '<header class="eco-card-head"><div>'
+            '<p class="eco-eyebrow">Workflow</p>'
+            f"<h2>{esc(workflow.name)}</h2>{description}</div>"
+            f'<div class="eco-card-badges">{status_html}</div></header>'
+            f"{status_detail}"
+            f'<form method="post" action="{run_action}" class="eco-form eco-workflow-form"'
+            f' id="{esc(prefix)}-form">'
+            f'<div class="eco-form-grid">{fields_block}</div>'
+            '<div class="eco-workflow-options">'
+            '<label class="eco-check-option"><input type="checkbox" name="no_cache" value="true">'
+            "<span>Regenerate all <code>--no-cache</code></span></label>"
+            '<label class="eco-check-option"><input type="checkbox" name="strict_quarantine"'
+            ' value="true"><span>Strict quarantine <code>--strict-quarantine</code></span></label>'
+            "</div>"
+            '<div class="eco-form-actions">'
+            f'<button type="submit" class="eco-btn primary"{production_confirm}'
+            f"{disabled}>Run Now</button>"
+            f'<button type="submit" class="eco-btn secondary" formaction="{config_action}"'
+            f"{save_confirm}{disabled}>Save Defaults</button>"
+            "</div></form>"
+            f'<form method="post" action="{reset_action}"'
+            f' class="eco-inline-form eco-reset-form"{reset_confirm}>'
             f"{''.join(reset_hidden)}"
-            '<button type="submit" class="secondary">Reset Defaults</button></form>'
-            f"<details><summary>Workflow topology &amp; notes</summary>"
-            f"{render_markdown(workflow_markdown)}</details>"
-            "</section>"
+            '<button type="submit" class="eco-btn ghost"'
+            f"{disabled}>Reset Defaults</button></form>"
+            '<details class="eco-disclosure"><summary>Workflow topology &amp; notes</summary>'
+            f'<div class="eco-markdown">{render_markdown(workflow_markdown)}</div></details>'
+            "</article>"
         )
-        parts.append(workflow_html)
-    parts.append("<h2>Run log history</h2>")
-    parts.append(_render_log_history(pipeline))
+        cards.append(workflow_html)
+    if cards:
+        parts.append('<div class="eco-workflow-list">' + "\n".join(cards) + "</div>")
     parts.append(
-        f'<div id="live-panel-placeholder" hx-get="/p/{esc(pipeline_id)}/runs/live-panel"'
-        ' hx-trigger="load" hx-swap="outerHTML"></div>'
+        '<section class="eco-card eco-log-history" aria-labelledby="run-log-title">'
+        '<div class="eco-card-head"><div><p class="eco-eyebrow">History</p>'
+        '<h2 id="run-log-title">Run log history</h2></div></div>'
+        f"{_render_log_history(pipeline)}</section>"
     )
     return "\n".join(parts)
 
@@ -226,7 +290,13 @@ def render_health(
             pipeline_id=pipeline_id,
             lock_meta=lock_meta,
         )
-    parts: list[str] = []
+    parts: list[str] = [
+        _page_head(
+            "Data Health",
+            "Inspect database consumability, batch receipts, quarantine rows and media "
+            "index coverage for the active environment.",
+        )
+    ]
     for database in pipeline.databases.values():
         try:
             path = ctx.database_path(database.name)
@@ -300,15 +370,22 @@ def render_health(
                     empty_message="No media index rows.",
                 )
             )
-        parts.append(render_blocks(blocks, ctx, pipeline_id=pipeline_id, lock_meta=lock_meta))
+        resync_html = ""
         if ctx.dev_mode:
             disabled = " disabled" if lock_busy else ""
-            parts.append(
-                f'<form method="post" action="/p/{esc(pipeline_id)}/health/resync">'
+            resync_html = (
+                f'<form method="post" action="/p/{esc(pipeline_id)}/health/resync"'
+                ' class="eco-inline-form eco-resync-form">'
                 f'<input type="hidden" name="db" value="{esc(database.name)}">'
-                f'<button type="submit" class="secondary"{disabled}>'
+                f'<button type="submit" class="eco-btn secondary"{disabled}>'
                 "Reset Sandbox from Production (resync)</button></form>"
             )
+        parts.append(
+            '<article class="eco-card eco-health-card">'
+            + render_blocks(blocks, ctx, pipeline_id=pipeline_id, lock_meta=lock_meta)
+            + resync_html
+            + "</article>"
+        )
     return "\n".join(parts)
 
 
@@ -333,7 +410,13 @@ def render_data(
     query: Mapping[str, Sequence[str]],
 ) -> str:
     pipeline = ctx.pipeline
-    parts: list[str] = []
+    parts: list[str] = [
+        _page_head(
+            "Tables & Files",
+            "Browse read-only SQLite tables and download registered deliverables for the "
+            "active environment.",
+        )
+    ]
     databases = list(pipeline.databases.values())
     if databases:
         selected_db = _first(query, "db") or databases[0].name
@@ -354,28 +437,31 @@ def render_data(
                 if table.name not in table_names:
                     tables.append((table.name, "table"))
                     table_names.add(table.name)
-            db_links = " ".join(
-                f'<a href="/p/{esc(pipeline_id)}/data?{urlencode({"db": db.name})}">'
+            selected_table = _first(query, "table")
+            search = _first(query, "q")
+            db_links = "".join(
+                f'<a class="eco-pill {"active" if db.name == selected_db else ""}"'
+                f' href="/p/{esc(pipeline_id)}/data?{urlencode({"db": db.name})}">'
                 f"{esc(db.name)}</a>"
                 for db in databases
             )
-            parts.append(f"<p><strong>Databases:</strong> {db_links}</p>")
-            table_links = (
-                " ".join(
-                    f'<a href="/p/{esc(pipeline_id)}/data?'
-                    f'{urlencode({"db": selected_db, "table": name})}">{esc(name)}</a>'
-                    f" <span class='eco-muted'>({esc(kind)})</span>"
-                    for name, kind in tables
-                )
-                or '<span class="eco-muted">No tables.</span>'
+            table_links = "".join(
+                f'<li><a class="{"active" if name == selected_table else ""}"'
+                f' href="/p/{esc(pipeline_id)}/data?'
+                f'{urlencode({"db": selected_db, "table": name})}">{esc(name)}</a>'
+                f'<span class="eco-kind">{esc(kind)}</span></li>'
+                for name, kind in tables
             )
-            parts.append(f"<h2>Database: {esc(selected_db)}</h2><p>{table_links}</p>")
-            selected_table = _first(query, "table")
-            search = _first(query, "q")
+            if not table_links:
+                table_links = '<li class="eco-muted">No tables.</li>'
+            main_parts: list[str] = [
+                f'<div class="eco-card-head"><div>'
+                f'<p class="eco-eyebrow">Database</p>'
+                f"<h2>Database: {esc(selected_db)}</h2></div></div>"
+            ]
             if selected_table:
-                known_tables = {name for name, _kind in tables}
-                if selected_table not in known_tables:
-                    parts.append(
+                if selected_table not in table_names:
+                    main_parts.append(
                         render_blocks(
                             [
                                 Callout(
@@ -400,9 +486,11 @@ def render_data(
                         if registered is not None
                         else f"### `{selected_table}`"
                     )
-                    parts.append(
-                        f"<details><summary>Schema: {esc(selected_table)}</summary>"
-                        f"{render_markdown(schema_md)}</details>"
+                    main_parts.append(
+                        f'<details class="eco-disclosure"><summary>Schema: '
+                        f"{esc(selected_table)}</summary>"
+                        f'<div class="eco-markdown">{render_markdown(schema_md)}</div>'
+                        "</details>"
                     )
                     columns_rows = _safe_query(
                         ctx,
@@ -423,15 +511,21 @@ def render_data(
                             params.extend([f"%{search}%"] * len(columns))
                         select_sql += " LIMIT 200"
                         rows = _safe_query(ctx, selected_db, select_sql, params)
-                    parts.append(
-                        f'<form method="get" action="/p/{esc(pipeline_id)}/data">'
+                    main_parts.append(
+                        f'<form method="get" action="/p/{esc(pipeline_id)}/data"'
+                        ' class="eco-search-form">'
                         f'<input type="hidden" name="db" value="{esc(selected_db)}">'
                         f'<input type="hidden" name="table" value="{esc(selected_table)}">'
                         f'<input type="search" name="q" value="{esc(search)}"'
-                        ' placeholder="Search rows"> <button type="submit">Search</button>'
+                        ' placeholder="Search rows" aria-label="Search rows">'
+                        '<button type="submit" class="eco-btn secondary">Search</button>'
                         "</form>"
                     )
-                    parts.append(
+                    main_parts.append(
+                        '<p class="eco-muted eco-row-hint">'
+                        f"{len(rows)} row(s) shown (limit 200).</p>"
+                    )
+                    main_parts.append(
                         render_blocks(
                             [
                                 DataTable(
@@ -445,6 +539,21 @@ def render_data(
                             lock_meta=lock_meta,
                         )
                     )
+            else:
+                main_parts.append(
+                    '<div class="eco-empty-state"><h3>Select a table</h3>'
+                    '<p class="eco-muted">Choose a table or view from the list to browse '
+                    "its schema and rows.</p></div>"
+                )
+            parts.append(
+                '<div class="eco-db-pills"><span class="eco-muted">Databases</span>'
+                f"{db_links}</div>"
+                '<div class="eco-data-layout">'
+                '<aside class="eco-card eco-table-list"><h2>Tables &amp; views</h2>'
+                f"<ul>{table_links}</ul></aside>"
+                f'<section class="eco-card eco-table-view">{"".join(main_parts)}</section>'
+                "</div>"
+            )
     else:
         parts.append(
             render_blocks(
@@ -454,22 +563,48 @@ def render_data(
                 lock_meta=lock_meta,
             )
         )
-    downloads = []
+    downloads_by_asset: dict[str, list[Any]] = {}
     for asset_id, asset in iter_pipeline_assets(pipeline).items():
         if isinstance(asset, (LocalFile, LocalDir)):
-            downloads.extend(ctx.list_downloads(asset_id))
-    parts.append("<h2>Files &amp; downloads</h2>")
+            items = ctx.list_downloads(asset_id)
+            if items:
+                downloads_by_asset[asset_id] = items
+    downloads = [item for items in downloads_by_asset.values() for item in items]
+    parts.append('<section class="eco-card eco-downloads-card"><h2>Files &amp; downloads</h2>')
     if downloads:
-        parts.append(
-            render_blocks(
-                [FileDownloadList(downloads)],
-                ctx,
-                pipeline_id=pipeline_id,
-                lock_meta=lock_meta,
+        if len(downloads) <= 8:
+            parts.append(
+                render_blocks(
+                    [FileDownloadList(downloads)],
+                    ctx,
+                    pipeline_id=pipeline_id,
+                    lock_meta=lock_meta,
+                )
             )
-        )
+        else:
+            groups: list[str] = []
+            parts.append(
+                f'<p class="eco-muted">{len(downloads)} files across '
+                f"{len(downloads_by_asset)} assets. Expand an asset to download files.</p>"
+            )
+            for asset_id, items in downloads_by_asset.items():
+                body = render_blocks(
+                    [FileDownloadList(items)],
+                    ctx,
+                    pipeline_id=pipeline_id,
+                    lock_meta=lock_meta,
+                )
+                open_attr = " open" if len(items) <= 4 else ""
+                groups.append(
+                    f'<details class="eco-disclosure eco-download-group"{open_attr}>'
+                    f"<summary>{esc(asset_id)}"
+                    f' <span class="eco-muted">({len(items)} files)</span></summary>'
+                    f"{body}</details>"
+                )
+            parts.append("".join(groups))
     else:
         parts.append('<p class="eco-muted">No downloadable LocalFile/LocalDir assets.</p>')
+    parts.append("</section>")
     return "\n".join(parts)
 
 
@@ -481,20 +616,51 @@ def render_topology(
 ) -> str:
     pipeline = ctx.pipeline
     site = ctx.site_config
-    blocks: list[Any] = [
-        Callout(
-            "info",
-            "Identity",
-            f"Organisation: {site.org_name}\nClient repo: {site.client_repo}\n"
-            f"Engine repo: {site.eco_pipeline_repo}",
+    parts: list[str] = [
+        _page_head(
+            "Topology",
+            "Live architecture documentation generated from the registered pipeline, "
+            "databases, steps and workflows.",
         )
     ]
+    identity = (
+        f"Organisation: {site.org_name}\nClient repo: {site.client_repo}\n"
+        f"Engine repo: {site.eco_pipeline_repo}"
+    )
+    parts.append(
+        '<section class="eco-card">'
+        + render_blocks(
+            [Callout("info", "Identity", identity)],
+            ctx,
+            pipeline_id=pipeline_id,
+            lock_meta=lock_meta,
+        )
+        + "</section>"
+    )
     if site.rules:
         rules_rows = [(key, site.rules[key]) for key in sorted(site.rules)]
-        blocks.append(MarkdownBlock("## Site rules"))
-        blocks.append(DataTable(columns=["Rule", "Value"], rows=rules_rows))
-    blocks.append(MarkdownBlock(pipeline.describe(dev_mode=ctx.dev_mode)))
-    return render_blocks(blocks, ctx, pipeline_id=pipeline_id, lock_meta=lock_meta)
+        parts.append(
+            '<section class="eco-card"><h2>Site rules</h2>'
+            + render_blocks(
+                [DataTable(columns=["Rule", "Value"], rows=rules_rows)],
+                ctx,
+                pipeline_id=pipeline_id,
+                lock_meta=lock_meta,
+            )
+            + "</section>"
+        )
+    parts.append(
+        '<section class="eco-card eco-topology-doc">'
+        "<h2>Architecture &amp; workflow diagrams</h2>"
+        + render_blocks(
+            [MarkdownBlock(pipeline.describe(dev_mode=ctx.dev_mode))],
+            ctx,
+            pipeline_id=pipeline_id,
+            lock_meta=lock_meta,
+        )
+        + "</section>"
+    )
+    return "\n".join(parts)
 
 
 def render_live_panel(
@@ -527,12 +693,16 @@ def render_live_panel(
         f'<div id="live-panel" class="eco-live-panel"'
         f' hx-get="/p/{esc(pipeline_id)}/runs/live-panel"'
         f' hx-trigger="every 2s" hx-swap="outerHTML">'
-        f'<p class="eco-lock {lock_class}">{esc(status)}</p>'
-        f"<p><strong>Step progress</strong></p>"
-        f'<div class="eco-log">{esc(progress_lines or "No active progress.")}</div>'
-        f"<p><strong>Recent RunLog lines</strong></p>"
-        f'<div class="eco-log">{esc(recent or "No run log records yet.")}</div>'
-        "</div>"
+        '<div class="eco-live-head">'
+        f'<span class="eco-live-dot {lock_class}" aria-hidden="true"></span>'
+        f'<span class="eco-lock {lock_class}">{esc(status)}</span>'
+        '<span class="eco-muted">Auto-refreshes every 2s</span></div>'
+        '<div class="eco-live-grid">'
+        "<div><h3>Step progress</h3>"
+        f'<div class="eco-log">{esc(progress_lines or "No active progress.")}</div></div>'
+        "<div><h3>Recent RunLog lines</h3>"
+        f'<div class="eco-log">{esc(recent or "No run log records yet.")}</div></div>'
+        "</div></div>"
     )
 
 
