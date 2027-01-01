@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- Polished, accessible dashboard UI built on the existing vendored assets: branded topbar/footer with repo links, skip link, pipeline switcher pills, clearer DEV/PRODUCTION banner and lock pill, responsive card-based layouts, styled forms/tables/callouts/logs, and improved clipboard/confirm/submit-feedback behaviour.
+- Dashboard workflow cards with status badges, prerequisite callouts, field owner hints and one shared configuration form per workflow (`Save Defaults` posts via `formaction`; run-only flags are ignored by `/config`); unique DOM ids across workflows/forms.
+- `DataTable` supports mapping rows in addition to sequences/SQLite rows; `ImageCard` adds a download link beside click-to-zoom; `render_config_field` accepts a DOM id prefix.
+- Tables & Files groups large download sets by asset behind collapsible disclosures; Data Health and Topology use card-based layouts while preserving contract headings.
+
+### Changed
+- `doc/elt/dashboard.md` documents the UI layout/accessibility behaviour and updated UIBlock notes; blueprint `004` marked `IMPLEMENTED` in `v0.4.0`; package version `0.4.0`.
+
+### Fixed
+- Workflows tab no longer duplicates config inputs/ids for Run Now and Save Defaults; updating a workflow form now posts a single coherent field set.
+
 ## [2027-01-01]
 
 ### Added

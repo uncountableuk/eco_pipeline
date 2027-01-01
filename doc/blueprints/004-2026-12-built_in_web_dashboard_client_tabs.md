@@ -1,6 +1,7 @@
 # Architectural Blueprint: Built-In Web Dashboard & Client Custom Tabs
 
-**Status:** DRAFT
+**Status:** IMPLEMENTED
+**Implemented in:** `v0.4.0`
 **Depends on:** `006-2027-01-multi_pipeline_dashboard_registry_and_switcher.md` (engine multi-pipeline dashboard contract, implemented in this repository)
 
 **Target Repository:** `uncountableuk/eco_pipeline` (generic, stdlib-only Python ELT engine — target `v0.4.0`)
