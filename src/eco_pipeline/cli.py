@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import inspect
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from eco_pipeline.config import ConfigError, resolve_config_value
+from eco_pipeline.dashboard.registry import (
+    DashboardApp,
+    call_factory,
+    select_pipeline_id,
+)
+from eco_pipeline.pipeline import Pipeline
 from eco_pipeline.rawstore import SystemClock
 from eco_pipeline.workflow import WorkflowError
 
@@ -26,25 +31,27 @@ def _load_app_factory(spec: str) -> Any:
     return target
 
 
-def _build_pipeline(app: str, data_root: str | Path, dev_mode: bool) -> Any:
+def _build_pipeline(
+    app: str,
+    data_root: str | Path,
+    dev_mode: bool,
+    pipeline_id: str | None = None,
+) -> Any:
+    """Build the selected Pipeline from an app factory (shared CLI/test helper)."""
     factory = _load_app_factory(app)
-    try:
-        signature = inspect.signature(factory)
-    except (TypeError, ValueError):
-        signature = None
-    if signature is not None:
-        params = signature.parameters
-        accepts_kwargs = any(
-            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-        )
-        kwargs: dict[str, Any] = {}
-        if "data_root" in params or accepts_kwargs:
-            kwargs["data_root"] = data_root
-        if "dev_mode" in params or accepts_kwargs:
-            kwargs["dev_mode"] = dev_mode
-        if kwargs:
-            return factory(**kwargs)
-    return factory(data_root, dev_mode)
+    result = call_factory(factory, data_root, dev_mode)
+    if isinstance(result, DashboardApp):
+        dashboard_app = result.bind_cli_context(data_root, dev_mode)
+        selected = select_pipeline_id(dashboard_app, pipeline_id)
+        return dashboard_app.resolve_pipeline(selected, dev_mode=dev_mode, data_root=data_root)
+    if isinstance(result, Pipeline):
+        if pipeline_id not in (None, "default"):
+            raise ValueError(
+                "legacy single-Pipeline --app has no pipeline registry;"
+                f" unknown --pipeline {pipeline_id!r}"
+            )
+        return result
+    return result
 
 
 def _parse_set_values(raw_groups: Sequence[Sequence[str]] | None) -> dict[str, str]:
@@ -109,6 +116,11 @@ def _add_mode_flags(parser: argparse.ArgumentParser, *, dest: str, default: bool
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="eco_pipeline.cli")
     parser.add_argument("--app", required=True, help="application factory pkg.mod:factory")
+    parser.add_argument(
+        "--pipeline",
+        default=None,
+        help="registered pipeline id (required for multi-pipeline DashboardApp factories)",
+    )
     parser.add_argument("--data-root", default=".", help="pipeline data root")
     _add_mode_flags(parser, dest="dev_mode", default=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -156,7 +168,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if sub_mode is not None:
         dev_mode = bool(sub_mode)
     try:
-        pipeline = _build_pipeline(args.app, args.data_root, dev_mode)
+        pipeline = _build_pipeline(args.app, args.data_root, dev_mode, args.pipeline)
+        if not isinstance(pipeline, Pipeline):
+            raise TypeError(
+                f"--app factory must return Pipeline or DashboardApp, got {type(pipeline).__name__}"
+            )
         if args.command == "run":
             overrides = _parse_set_values(args.sets)
             pipeline.run_workflow(
@@ -188,7 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(pipeline.describe(dev_mode=dev_mode))
             return 0
-    except (ConfigError, WorkflowError, ValueError, RuntimeError) as exc:
+    except (ConfigError, WorkflowError, ValueError, RuntimeError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 1
