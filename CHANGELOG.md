@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2027-01-01]
 
 ### Added
 - Portability baseline: cross-platform `PipelineLock` backend seam (`fcntl.flock` POSIX / `msvcrt.locking` Windows) with pipeline-id metadata, Python `>=3.12` metadata/docs and a 3.12/3.13/3.14 CI matrix.
