@@ -1,8 +1,8 @@
 # State of the Union & Master Roadmap: `eco_pipeline`
 
-**Date:** December 2026
+**Status:** INFORMATIONAL
 
-**Status:** Architecture locked (`002`–`005`) — Ready for Wave 2–4 planning and implementation
+**Date:** December 2026
 
 **Target Repository:** `uncountableuk/eco_pipeline` (public, MIT-licensed, generic ecological ELT engine)
 

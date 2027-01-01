@@ -1,6 +1,8 @@
 # Architectural Blueprint: Engine Portability, Public Extension Seams, DAG Lineage & Schema Evolution Hardening
 
-**Supersedes / amends:**
+**Status:** DRAFT
+
+**Amends (affected decisions in implemented blueprints):**
 - `002-2026-12-composable_steps_workflows_live_frozen_engine.md` — the `fcntl`-only lock decision,
   private duck-typed asset dispatch, built-in step input/output declarations, full-table change
   comparison, and fail-only schema drift.

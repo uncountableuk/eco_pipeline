@@ -1,6 +1,6 @@
 # Architectural Blueprint: Multi-Pipeline Web Dashboard, Registry & Switcher
 
-**Supersedes:** `004-2026-12-built_in_web_dashboard_client_tabs.md` where it assumes one `Pipeline` per dashboard process and one unqualified route namespace. The server, security, branding, Markdown/Mermaid, dependency-governance and `DashboardTab`/`UIBlock` contracts from `004` are retained unless revised below.
+**Status:** DRAFT
 
 **Target Repository:** `uncountableuk/eco_pipeline` (generic, stdlib-first Python ELT engine — target `v0.4.0`)
 
@@ -31,8 +31,11 @@ exist is a safe way to serve several of them from one browser control plane:
 - All dashboard routes are unqualified, so custom tabs, charts, workflow actions, config forms,
   run panels and downloads have no pipeline scope.
 
-This blueprint defines a multi-pipeline dashboard from the outset (Wave 3 is not yet implemented),
-while keeping the single-pipeline usage compatible.
+This blueprint is the **separate multi-pipeline dashboard capability** that blueprint
+`004-2026-12-built_in_web_dashboard_client_tabs.md` (still `DRAFT`) depends on. Blueprint `004`
+owns the dashboard server, route-security, branding, `DashboardTab`/`UIBlock` and
+Markdown/dependency-governance contracts; this blueprint owns pipeline identity, registry,
+switching, pipeline-scoped routing and state isolation. It does not supersede `004`.
 
 ## 2. Options Considered
 
@@ -118,8 +121,8 @@ def build_app(data_root: str | Path, *, dev_mode: bool = False) -> DashboardApp:
 
 ### 3.4 Routing, Switcher & Browser Context
 
-All pipeline-facing routes are scoped under `/p/<pipeline_id>/...`. The retained route families
-from `004` become:
+All pipeline-facing route families defined in blueprint `004` are scoped under
+`/p/<pipeline_id>/...` as follows:
 
 1. `GET /` — redirect to the default pipeline's default tab (or `/p/<id>/workflows`).
 2. `GET /p/<id>` — redirect to that pipeline's default tab/`workflows`.
@@ -171,9 +174,11 @@ Additional requirements:
 - The lock pill/live panel is pipeline-aware (shows that pipeline's active run; lock contention is
   reported as `409 Conflict` without disturbing other pipelines' configuration or logs).
 
-### 3.6 Retained Contracts from `004`
+### 3.6 Relationship to Blueprint `004`
 
-Unless explicitly changed above, everything in `004` remains binding:
+Blueprint `004` depends on this blueprint and remains binding for the dashboard UI/server
+contracts listed below; where `004`'s single-pipeline wording conflicts with multi-pipeline scope,
+this blueprint governs:
 
 - governed `markdown-it-py>=3.0,<4.0` (allowlisted only in the Markdown renderer) and
   SHA-256-verified vendored HTMX/PicoCSS/Mermaid assets with `scripts/vendor_dashboard_assets.sh`;
@@ -232,8 +237,9 @@ Unless explicitly changed above, everything in `004` remains binding:
 
 ## 7. Roadmap Implications
 
-- **Unblocks Wave 3 (`v0.4.0`)**: dependency governance + renderer/assets, server + extension API,
-  and multi-pipeline registry/switcher implemented as one coherent release.
+- **Unblocks Wave 3 (`v0.4.0`)**: this blueprint and dashboard blueprint `004` are implemented
+  together as one coherent release (`004` depends on this one): dependency governance +
+  renderer/assets, server + extension API, and multi-pipeline registry/switcher.
 - **Consumer integration**: a consumer dashboard app factory can register any number of pipeline
   definitions; custom tabs remain owned by the pipeline they are registered on; future pipelines
   can consume another pipeline's outputs by declaring the shared handles explicitly.

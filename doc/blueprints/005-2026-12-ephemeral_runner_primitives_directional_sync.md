@@ -1,5 +1,8 @@
 # Architectural Blueprint: Ephemeral CI Runner Primitives & Directional Sync Flow
 
+**Status:** DRAFT
+**Note:** Most primitives shipped in `v0.3.0`; `remote_subdir` remains pending before this blueprint is complete.
+
 **Target Repository:** `uncountableuk/eco_pipeline` (generic, stdlib-only Python ELT engine — target `v0.5.0`)
 
 **Companion Documents:**

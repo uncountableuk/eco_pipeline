@@ -1,5 +1,8 @@
 # Architectural Blueprint: Built-In Web Dashboard & Client Custom Tabs
 
+**Status:** DRAFT
+**Depends on:** `006-2027-01-multi_pipeline_dashboard_registry_and_switcher.md` (engine multi-pipeline dashboard contract, implemented in this repository)
+
 **Target Repository:** `uncountableuk/eco_pipeline` (generic, stdlib-only Python ELT engine — target `v0.4.0`)
 
 **Companion Documents:**
@@ -22,12 +25,22 @@ assets, `MediaArchive`s, `CloudFolder`s, quarantine queues, `StepCache`, and
 The web control plane therefore belongs inside the engine rather than being
 hand-built by every consumer project.
 
+**Multi-pipeline scope:** blueprint `006` is a separate DRAFT blueprint that this one
+depends on. It defines `DashboardApp`/pipeline registration, the top-right pipeline
+switcher, pipeline-scoped routes (`/p/<pipeline_id>/...`), per-pipeline custom tabs
+and state/mode isolation. The route list below is the logical route-family set; every
+pipeline-facing route is scoped under `/p/<pipeline_id>/...` per `006`. Where this
+document says "a Pipeline" or shows unqualified paths, read that in the multi-pipeline
+context of `006` (a legacy single-`Pipeline` `--app` factory is auto-wrapped as one
+registered pipeline).
+
 Seven decisions govern this subsystem:
 
 1. **Branded Web UI Out of the Box:** launching
-   `python3 -m eco_pipeline.dashboard` against any registered `Pipeline`
-   factory serves a visual control plane branded automatically from
-   `pipe.site_config` (`org_name`, `pipeline_title`, `logo_path`, optional
+   `python3 -m eco_pipeline.dashboard` against a registered `DashboardApp`
+   (or legacy single `Pipeline` factory, per blueprint `006`) serves a visual
+   control plane branded automatically from the active pipeline's
+   `site_config` (`org_name`, `pipeline_title`, `logo_path`, optional
    `primary_color`/`accent_color`, and GitHub repo links).
 2. **Pragmatic Dependency Posture:** HTTP serving uses Python's standard
    `http.server.ThreadingHTTPServer` and `urllib.parse` with a fixed route
@@ -57,10 +70,11 @@ Seven decisions govern this subsystem:
 6. **Four Standard Engine Tabs + Client Custom Tabs:**
    - Standard: **`Workflows & Runs`**, **`Data Health`**, **`Tables & Files`**,
      **`Topology`**.
-   - Extension: consumers register custom tabs via
+   - Extension: consumers register custom tabs per `Pipeline` via
      `pipe.register_dashboard_tab(...)` using declarative `UIBlock`s
      (`MarkdownBlock`, `ImageGallery`, `MetricGrid`, `CopyableText`,
-     `DataTable`, `WorkflowActionBar`, `ActionForm`, etc.).
+     `DataTable`, `WorkflowActionBar`, `ActionForm`, etc.). Only the active
+     pipeline's registered custom tabs appear in its navigation (blueprint `006`).
 7. **Subprocess Workflow Execution Under `PipelineLock`:** clicking **Run
    Workflow** spawns an isolated child Python process
    (`sys.executable -m eco_pipeline.cli run ...`) synchronized via
@@ -108,7 +122,8 @@ src/eco_pipeline/dashboard/
 - **CSP:** `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src
   'self' data:` (no external requests).
 
-Complete endpoint list:
+Complete endpoint-family list (pipeline-facing routes are scoped under
+`/p/<pipeline_id>/...` per blueprint `006`; process-health/static routes remain global):
 
 1. `GET /` → redirects to the default client tab (if registered) or
    `/workflows`.
@@ -335,15 +350,17 @@ def register_example_tab(pipe: Pipeline) -> None:
 
 ## 7. Container & Developer Integration
 
-- **CLI launch:**
+- **CLI launch (multi-pipeline app per blueprint `006`):**
   ```bash
   python3 -m eco_pipeline.dashboard \
-    --app my_project.pipeline:build_pipeline \
+    --app my_project.dashboard:build_app \
     --data-root /path/to/data \
     --host 0.0.0.0 \
     --port 8050 \
     --default-mode dev
   ```
+  A legacy factory returning a single `Pipeline` remains accepted and is auto-wrapped
+  as a one-pipeline registry (blueprint `006`).
 - **Process control:** consumers may wrap the CLI with a small idempotent
   start/stop/restart/status/log script and expose port `8050` in their
   development container; the engine itself requires no container boot hooks.
@@ -381,6 +398,7 @@ def register_example_tab(pipe: Pipeline) -> None:
   standard test; `doc/elt` and generic skills must explain pinned dashboard
   assets and `markdown-it-py` governance.
 - **Unblocks:** token governance and asset vendoring (W3-1), dashboard server
-  and client API (W3-2, tag `v0.4.0`), and consumer-side custom tab
+  and client API (W3-2, tag `v0.4.0`) together with its dependency blueprint
+  `006` (multi-pipeline registry/switcher), and consumer-side custom tab
   registrations in a parallel consumer release (blueprint `005` remains
   independent).
