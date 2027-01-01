@@ -75,6 +75,7 @@ from .interfaces import (
     AssetResolver,
     BatchReport,
     CSVFile,
+    ExternalLinkResolver,
     FieldSpec,
     JSONFile,
     LiveFetchable,
@@ -83,6 +84,11 @@ from .interfaces import (
     SchemaDriftPolicy,
     TableSpec,
     ZippedCSV,
+)
+from .links import (
+    GoogleSheetsLinkResolver,
+    is_safe_external_url,
+    resolve_external_url,
 )
 from .lock import PipelineLock, PipelineLockedError
 from .media import MediaArchive
@@ -165,12 +171,14 @@ __all__ = [
     "EpicollectPullAdapter",
     "EpicollectPullSpec",
     "ExternalLinkBar",
+    "ExternalLinkResolver",
     "FieldSpec",
     "FileDownloadList",
     "GitHubAPIError",
     "GoogleDrive",
     "GoogleOAuth",
     "GoogleSheetTab",
+    "GoogleSheetsLinkResolver",
     "GoogleSheetsWorkbook",
     "ImageCard",
     "ImageGallery",
@@ -232,6 +240,8 @@ __all__ = [
     "describe_workflow",
     "external_inputs",
     "fetch_live_source",
+    "is_safe_external_url",
     "load_standard_tables",
+    "resolve_external_url",
     "stage_raw",
 ]
