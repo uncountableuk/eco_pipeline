@@ -14,8 +14,10 @@ from types import MappingProxyType
 from typing import Any
 
 from eco_pipeline.config import ConfigField, ConfigSpec, StepConfig
-from eco_pipeline.database import RawSlice, RawSliceHandle
+from eco_pipeline.database import Database, RawSlice, RawSliceHandle
 from eco_pipeline.folders import LocalDir
+from eco_pipeline.interfaces import LiveFetchable
+from eco_pipeline.tables import TableSet
 
 StepMetrics = Mapping[str, int | float | str | bool]
 StepCallable = Callable[..., StepMetrics | None]
@@ -123,7 +125,8 @@ def _callable_accepts(method: Callable[..., Any], name: str) -> bool:
     )
 
 
-def _invoke_live_api(api: Any, target: Path, refresh: bool) -> Any:
+def _invoke_legacy_live_api(api: Any, target: Path, refresh: bool) -> Any:
+    """Legacy adapter probing kept behind the compatibility shim."""
     for method_name in (
         "get_live_sheets_ref_data",
         "get_live_epicollect",
@@ -147,6 +150,74 @@ def _invoke_live_api(api: Any, target: Path, refresh: bool) -> Any:
             return api(target, refresh=refresh)
         return api(target)
     raise RuntimeError(f"source client {api!r} has no supported live fetch method")
+
+
+class _LegacyLiveFetchAdapter:
+    """Compatibility adapter preserving legacy method-name probing."""
+
+    def __init__(self, api: Any) -> None:
+        self._api = api
+
+    def validate(self, dest: Path, *, refresh: bool) -> None:
+        return None
+
+    def fetch(self, dest: Path, *, refresh: bool) -> Path:
+        _invoke_legacy_live_api(self._api, dest, refresh)
+        return dest
+
+
+class _ProtocolLiveFetchAdapter:
+    """Adapter for the public :class:`LiveFetchable` protocol."""
+
+    def __init__(self, api: Any, fetch_live: Any) -> None:
+        self._api = api
+        self._fetch_live = fetch_live
+
+    def _check(self, dest: Path, *, refresh: bool) -> Any:
+        if not callable(self._fetch_live):
+            raise RuntimeError(
+                f"source client {self._api!r} has a non-callable fetch_live attribute"
+            )
+        try:
+            signature = inspect.signature(self._fetch_live)
+        except (TypeError, ValueError):
+            return self._fetch_live
+        try:
+            signature.bind(dest, refresh=refresh)
+        except TypeError as exc:
+            raise RuntimeError(
+                f"LiveFetchable.fetch_live on {self._api!r} must accept"
+                f" (dest: Path, *, refresh: bool = False): {exc}"
+            ) from None
+        return self._fetch_live
+
+    def validate(self, dest: Path, *, refresh: bool) -> None:
+        self._check(dest, refresh=refresh)
+
+    def fetch(self, dest: Path, *, refresh: bool) -> Path:
+        method = self._check(dest, refresh=refresh)
+        result = method(dest, refresh=refresh)
+        if not isinstance(result, Path):
+            raise RuntimeError(
+                f"LiveFetchable.fetch_live on {self._api!r} must return a Path,"
+                f" got {type(result).__name__}"
+            )
+        try:
+            same_path = result.resolve() == dest.resolve()
+        except OSError:
+            same_path = False
+        if not same_path:
+            raise RuntimeError(
+                f"LiveFetchable.fetch_live on {self._api!r} returned {result},"
+                f" expected destination {dest}"
+            )
+        return result
+
+
+def _live_fetch_adapter(api: Any) -> Any:
+    if isinstance(api, LiveFetchable):
+        return _ProtocolLiveFetchAdapter(api, api.fetch_live)
+    return _LegacyLiveFetchAdapter(api)
 
 
 def _file_fetched_today(path: Path, today: str) -> bool:
@@ -192,11 +263,14 @@ def fetch_live_source(
     }
     directory_target = isinstance(target, LocalDir) or getattr(target, "kind", None) == "local_dir"
 
+    adapter = _live_fetch_adapter(api)
+
     def _run(api: Any, target: Path, config: StepConfig, cache: Any) -> StepMetrics:
         refresh = bool(config["refresh"])
         today = cache.today()
         if directory_target:
             dest = target / f"{today}.zip"
+            adapter.validate(dest, refresh=refresh)
             if dest.exists() and not refresh:
                 _emit_cache_log(
                     cache,
@@ -208,6 +282,7 @@ def fetch_live_source(
             target.mkdir(parents=True, exist_ok=True)
         else:
             dest = target
+            adapter.validate(dest, refresh=refresh)
             if target.is_file() and not refresh and _file_fetched_today(target, today):
                 _emit_cache_log(
                     cache,
@@ -217,8 +292,8 @@ def fetch_live_source(
                 )
                 return {"skipped": 1, "path": str(dest)}
             target.parent.mkdir(parents=True, exist_ok=True)
-        _invoke_live_api(api, dest, refresh)
-        return {"fetched": 1, "path": str(dest)}
+        returned = adapter.fetch(dest, refresh=refresh)
+        return {"fetched": 1, "path": str(returned)}
 
     return Step(
         name=name,
@@ -236,10 +311,14 @@ def _normalize_table_selection(tables: Any) -> tuple[list[Any], Any]:
         items = list(tables.values())
     elif isinstance(tables, (str, bytes)):
         raise ValueError("tables must be a Table/TableSet/Database or sequence of tables")
-    elif hasattr(tables, "tablesets") and hasattr(tables, "all_tables"):
+    elif isinstance(tables, Database) or (
+        hasattr(tables, "tablesets") and hasattr(tables, "all_tables")
+    ):
         return list(tables.all_tables()), tables
-    elif hasattr(tables, "_tables") and hasattr(tables, "_name"):
-        table_list = list(tables._tables.values())
+    elif isinstance(tables, TableSet) or (
+        hasattr(tables, "tables") and hasattr(tables, "database")
+    ):
+        table_list = list(tables.tables.values())
         return table_list, getattr(tables, "database", None)
     elif isinstance(tables, Sequence):
         items = list(tables)
@@ -284,11 +363,15 @@ def stage_raw(
 
 
 def _select_database_tables(database: Any, tables: Sequence[Any] | None) -> tuple[list[Any], Any]:
-    if hasattr(database, "tablesets") and hasattr(database, "all_tables"):
+    if isinstance(database, Database) or (
+        hasattr(database, "tablesets") and hasattr(database, "all_tables")
+    ):
         all_tables = list(database.all_tables())
         db = database
-    elif hasattr(database, "_tables"):
-        all_tables = list(database._tables.values())
+    elif isinstance(database, TableSet) or (
+        hasattr(database, "tables") and hasattr(database, "database")
+    ):
+        all_tables = list(database.tables.values())
         db = getattr(database, "database", None)
     else:
         raise ValueError("database must be a Database or TableSet")

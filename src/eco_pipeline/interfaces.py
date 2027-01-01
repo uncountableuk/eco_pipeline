@@ -22,7 +22,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 FieldType = Literal["int", "float", "str", "bool", "date", "datetime", "media_ref", "json"]
 MediaStatus = Literal["pending", "present", "placeholder", "missing"]
@@ -323,6 +323,47 @@ class MediaSourceAdapter(Protocol):
     ) -> bool: ...
 
 
+@runtime_checkable
+class LiveFetchable(Protocol):
+    """Public live-source contract: fetch into ``dest`` and return that path."""
+
+    def fetch_live(self, dest: Path, *, refresh: bool = False) -> Path: ...
+
+
+@dataclass
+class AssetResolutionContext:
+    """Runtime context passed to :class:`AssetResolver` handle resolution.
+
+    Public fields describe the pipeline and step binding; the remaining fields
+    are engine plumbing used by the built-in resolvers and are safe to ignore
+    in consumer resolvers.
+    """
+
+    pipeline: Any
+    name: str
+    is_output: bool
+    dev_mode: bool
+    clock: Any = None
+    log: Any = None
+    sessions: Mapping[int, Any] = field(default_factory=dict)
+    read_resources: list[Any] = field(default_factory=list)
+    write_tables: list[Any] = field(default_factory=list)
+    deferred_shards: list[tuple[Any, Any]] = field(default_factory=list)
+
+
+@runtime_checkable
+class AssetResolver(Protocol):
+    """Public asset-resolution extension seam registered on ``Pipeline``."""
+
+    def handles(self, asset: Any) -> bool: ...
+
+    def resolve_handle(self, asset: Any, context: AssetResolutionContext) -> Any: ...
+
+    def missing_reason(self, asset: Any) -> str | None: ...
+
+    def touched_databases(self, asset: Any) -> Sequence[Any]: ...
+
+
 class SyncRunner(Protocol):
     """Injectable ``rclone`` seam: temp-dir copies in tests."""
 
@@ -398,6 +439,8 @@ class CloudProvider(EmitsRunLog, ABC):
 
 
 __all__ = [
+    "AssetResolutionContext",
+    "AssetResolver",
     "BatchKind",
     "BatchReport",
     "CSVFile",
@@ -408,6 +451,7 @@ __all__ = [
     "FieldType",
     "FileSource",
     "JSONFile",
+    "LiveFetchable",
     "LiveFileSource",
     "LiveSourceAdapter",
     "MediaResult",

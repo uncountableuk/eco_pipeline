@@ -197,6 +197,11 @@ class TableSet:
         return self._handle
 
     @property
+    def media_archive(self) -> Any:
+        """Media archive bound to this TableSet, if any."""
+        return self._media_archive
+
+    @property
     def tables(self) -> dict[str, Table]:
         """Registered tables by name (snapshot)."""
         return dict(self._tables)

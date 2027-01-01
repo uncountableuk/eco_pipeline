@@ -46,10 +46,13 @@ from .folders import CloudFolder, GoogleDrive, LocalDir, LocalFile
 from .google_auth import GoogleOAuth
 from .gsheets import BundledJSON, GoogleSheetsWorkbook, GoogleSheetTab
 from .interfaces import (
+    AssetResolutionContext,
+    AssetResolver,
     BatchReport,
     CSVFile,
     FieldSpec,
     JSONFile,
+    LiveFetchable,
     MediaResult,
     TableSpec,
     ZippedCSV,
@@ -96,6 +99,8 @@ from .workflow import (
 __all__ = [
     "RESERVED_SERVICE_KWARGS",
     "AdapterStatus",
+    "AssetResolutionContext",
+    "AssetResolver",
     "AssetSpec",
     "BatchReport",
     "BundledJSON",
@@ -130,6 +135,7 @@ __all__ = [
     "GoogleSheetTab",
     "GoogleSheetsWorkbook",
     "JSONFile",
+    "LiveFetchable",
     "LocalDir",
     "LocalFile",
     "MediaArchive",

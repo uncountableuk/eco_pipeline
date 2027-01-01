@@ -389,6 +389,11 @@ class WriteTable:
         self._schema_conn_id: int | None = None
 
     @property
+    def table(self) -> Any:
+        """Source asset bound to this write handle."""
+        return self._table
+
+    @property
     def conn(self) -> sqlite3.Connection:
         """Transactional SQLite connection for this output table."""
         if self._external_conn is not None:

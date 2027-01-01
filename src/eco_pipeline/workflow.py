@@ -10,10 +10,10 @@ import sqlite3
 import time
 import traceback
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from eco_pipeline.config import (
     ConfigField,
@@ -21,17 +21,16 @@ from eco_pipeline.config import (
     StepConfig,
     ensure_config_field_compatible,
 )
-from eco_pipeline.database import (
-    MediaReader,
-    MediaWriter,
-    RawSlice,
-    RawSliceHandle,
-    ReadTable,
-    SheetTabSink,
-    WriteTable,
-)
-from eco_pipeline.folders import LocalDir, LocalFile
+from eco_pipeline.database import WriteTable
+from eco_pipeline.folders import LocalDir
+from eco_pipeline.interfaces import AssetResolutionContext
 from eco_pipeline.lock import PipelineLock
+from eco_pipeline.resolvers import (
+    find_archive_service,
+    find_archive_tableset,
+    normalize_database,
+    resolve_database_path,
+)
 from eco_pipeline.steps import Step, StepMetrics
 
 _STEP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -140,21 +139,11 @@ def external_inputs(workflow: Workflow) -> list[tuple[Step, str, Any]]:
 
 
 def _normalize_database(value: Any) -> Any:
-    if value is None:
-        return None
-    if hasattr(value, "write_path") and hasattr(value, "publish"):
-        return value
-    database = getattr(value, "database", None)
-    if database is not None and hasattr(database, "write_path"):
-        return database
-    return None
+    return normalize_database(value)
 
 
 def _find_archive_tableset(pipeline: Any, archive: Any) -> Any:
-    for tableset in getattr(pipeline, "_tablesets", {}).values():
-        if getattr(tableset, "_media_archive", None) is archive:
-            return tableset
-    return None
+    return find_archive_tableset(pipeline, archive)
 
 
 def _collect_touched_databases(
@@ -164,7 +153,7 @@ def _collect_touched_databases(
     order: list[int] = []
 
     def add(candidate: Any) -> None:
-        db = _normalize_database(candidate)
+        db = normalize_database(candidate)
         if db is None:
             return
         key = id(db)
@@ -173,26 +162,12 @@ def _collect_touched_databases(
             order.append(key)
 
     def visit(asset: Any) -> None:
-        if hasattr(asset, "_tables"):
-            visit_tableset = asset
-            add(getattr(visit_tableset, "database", None) or visit_tableset)
-            for table in getattr(visit_tableset, "_tables", {}).values():
-                add(getattr(table, "database", None))
+        resolver_for = getattr(pipeline, "asset_resolver_for", None)
+        resolver = resolver_for(asset) if callable(resolver_for) else None
+        if resolver is None:
             return
-        if hasattr(asset, "_tableset") and hasattr(asset, "spec"):
-            add(getattr(asset, "database", None) or getattr(asset._tableset, "database", None))
-            return
-        if isinstance(asset, RawSlice):
-            add(asset.database)
-            for table in asset.tables:
-                add(getattr(table, "database", None))
-            return
-        archive_id = getattr(asset, "archive_id", None)
-        if archive_id is not None:
-            tableset = _find_archive_tableset(pipeline, asset)
-            if tableset is not None:
-                add(getattr(tableset, "database", None))
-            add(getattr(asset, "_archive_database", None))
+        for candidate in resolver.touched_databases(asset):
+            add(candidate)
 
     for step in workflow.steps:
         if not outputs_only:
@@ -399,59 +374,10 @@ class WorkflowRunner:
                 syncer()
 
     def _asset_missing(self, asset: Any) -> str | None:
-        dev_mode = self.pipeline.dev_mode
-        if isinstance(asset, LocalFile):
-            path = asset.resolve(dev_mode=dev_mode)
-            if not path.is_file():
-                return f"missing file {asset.asset_id} at {path}"
+        resolver = self.pipeline.asset_resolver_for(asset)
+        if resolver is None:
             return None
-        if isinstance(asset, LocalDir):
-            path = asset.resolve(dev_mode=dev_mode)
-            if not path.is_dir():
-                return f"missing directory {asset.asset_id} at {path}"
-            return None
-        if getattr(asset, "is_system_table", False):
-            database = _normalize_database(getattr(asset, "database", None))
-            if database is None:
-                return f"system table {asset.asset_id} has no database"
-            try:
-                with database.read_path() as db_path:
-                    path = Path(db_path)
-                    if not path.exists():
-                        return f"system table {asset.asset_id}: database file not found"
-                    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-                    try:
-                        exists = conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                            (asset.name,),
-                        ).fetchone()
-                    finally:
-                        conn.close()
-                    if exists is None:
-                        return f"system table {asset.asset_id} is not initialized"
-            except Exception as exc:
-                return f"system table {asset.asset_id} is not consumable: {exc}"
-            return None
-        if hasattr(asset, "_tableset") and hasattr(asset, "spec"):
-            tableset = asset._tableset
-            try:
-                if not tableset.is_consumable():
-                    return f"table {asset.asset_id} is not consumable"
-            except Exception as exc:
-                return f"table {asset.asset_id} is not consumable: {exc}"
-            return None
-        if hasattr(asset, "_tables") and hasattr(asset, "is_consumable"):
-            try:
-                if not asset.is_consumable():
-                    return f"tableset {getattr(asset, 'asset_id', asset)} is not consumable"
-            except Exception as exc:
-                return f"tableset {getattr(asset, 'asset_id', asset)} is not consumable: {exc}"
-            return None
-        if isinstance(asset, RawSlice):
-            return None
-        if getattr(asset, "archive_id", None) is not None:
-            return None
-        return None
+        return cast(str | None, resolver.missing_reason(asset))
 
     def _check_prerequisites(self) -> None:
         missing: list[str] = []
@@ -480,37 +406,10 @@ class WorkflowRunner:
         sessions: Mapping[int, _DbSession],
         read_resources: list[Any],
     ) -> Path:
-        db = _normalize_database(database)
-        if db is not None and id(db) in sessions:
-            path = sessions[id(db)].path
-            if path is not None:
-                return path
-        if db is not None:
-            ctx = db.read_path()
-            path = Path(ctx.__enter__())
-            read_resources.append(ctx)
-            return path
-        path = getattr(database, "active_db_path", None)
-        if callable(path):
-            resolved = path()
-            if resolved is not None:
-                return Path(resolved)
-        raise RuntimeError("cannot resolve database read path for step asset")
+        return resolve_database_path(database, sessions, read_resources)
 
     def _archive_service(self, archive: Any, sessions: Mapping[int, _DbSession]) -> tuple[Any, Any]:
-        tableset = _find_archive_tableset(self.pipeline, archive)
-        if tableset is None:
-            database = getattr(archive, "_archive_database", None)
-            if database is not None:
-                tablesets = getattr(database, "tablesets", None)
-                if isinstance(tablesets, Mapping):
-                    for candidate in tablesets.values():
-                        if getattr(candidate, "_media_archive", None) is archive:
-                            tableset = candidate
-                            break
-        if tableset is None:
-            raise RuntimeError(f"media archive {archive!r} is not linked to a TableSet")
-        return tableset, tableset.media
+        return find_archive_service(self.pipeline, archive)
 
     def _resolve_asset_handle(
         self,
@@ -523,115 +422,24 @@ class WorkflowRunner:
         write_tables: list[WriteTable],
         config: StepConfig,
     ) -> Any:
-        if isinstance(asset, LocalFile):
-            path = asset.resolve(dev_mode=self.pipeline.dev_mode)
-            if is_output and not asset.read_only:
-                path.parent.mkdir(parents=True, exist_ok=True)
-            return path
-        if isinstance(asset, LocalDir):
-            path = asset.resolve(dev_mode=self.pipeline.dev_mode)
-            if is_output and not asset.read_only:
-                path.mkdir(parents=True, exist_ok=True)
-            return path
-        if isinstance(asset, RawSlice):
-            db = _normalize_database(asset.database)
-            write_path = None
-            if db is not None and id(db) in sessions:
-                session_path = sessions[id(db)].path
-                if session_path is not None:
-                    write_path = lambda p=session_path: nullcontext(p)  # noqa: E731
-            connection = None
-            if db is not None and id(db) in sessions:
-                connection = sessions[id(db)].conn
-            return RawSliceHandle(asset, write_path=write_path, connection=connection)
-        archive_id = getattr(asset, "archive_id", None)
-        if archive_id is not None:
-            _, service = self._archive_service(asset, sessions)
-            if is_output:
-                db = _normalize_database(getattr(asset, "_archive_database", None))
-                if db is None:
-                    tableset = _find_archive_tableset(self.pipeline, asset)
-                    db = _normalize_database(getattr(tableset, "database", None))
-                write_path = None
-                connection = None
-                if db is not None and id(db) in sessions:
-                    session = sessions[id(db)]
-                    connection = session.conn
-                    session_path = session.path
-                    if session_path is not None:
-                        write_path = lambda p=session_path: nullcontext(p)  # noqa: E731
-                return MediaWriter(
-                    service,
-                    write_path=write_path,
-                    connection=connection,
-                    deferred_shard_sessions=self._deferred_shards,
-                    archive=asset,
-                )
-            return MediaReader(service, archive=asset)
-        if hasattr(asset, "_tables"):
-            db = _normalize_database(getattr(asset, "database", None) or asset)
-            path = self._step_path(db or asset, sessions, read_resources)
-            mapping: dict[str, Any] = {}
-            if is_output:
-                db_session = sessions.get(id(db)) if db is not None else None
-                for table_name, table in getattr(asset, "_tables", {}).items():
-                    writer = WriteTable(
-                        table,
-                        conn=db_session.conn if db_session is not None else None,
-                        db_path=path,
-                        clock=getattr(self.pipeline, "_clock", None),
-                        log=self.log,
-                        code_commit=getattr(table.database, "code_commit", None)
-                        if table.database is not None
-                        else None,
-                    )
-                    mapping[table_name] = writer
-                    write_tables.append(writer)
-            else:
-                for table_name, table in getattr(asset, "_tables", {}).items():
-                    mapping[table_name] = ReadTable(table, db_path=path)
-                for view_name in getattr(asset, "_views", {}):
-                    mapping[view_name] = ReadTable(view_name, db_path=path)
-            return mapping
-        if hasattr(asset, "_tableset") and hasattr(asset, "spec"):
-            db = getattr(asset, "database", None) or getattr(asset._tableset, "database", None)
-            path = self._step_path(db or asset._tableset, sessions, read_resources)
-            if is_output:
-                db_session = sessions.get(id(_normalize_database(db))) if db is not None else None
-                writer = WriteTable(
-                    asset,
-                    conn=db_session.conn if db_session is not None else None,
-                    db_path=path,
-                    clock=getattr(self.pipeline, "_clock", None),
-                    log=self.log,
-                    code_commit=getattr(db, "code_commit", None) if db is not None else None,
-                )
-                write_tables.append(writer)
-                return writer
-            return ReadTable(asset, db_path=path)
-        if isinstance(asset, (Step,)):
+        if isinstance(asset, Step):
             raise TypeError("steps cannot be passed as assets")
-        # GoogleSheetTab / source clients / generic AssetSpec handles.
-        if hasattr(asset, "write_rows") and hasattr(asset, "tab_name"):
-            for method_name, value in (
-                ("bind_log", self.log),
-                ("bind_clock", getattr(self.pipeline, "_clock", None)),
-            ):
-                method = getattr(asset, method_name, None)
-                if callable(method):
-                    method(value)
-            bind_runtime = getattr(asset, "bind_runtime", None)
-            if callable(bind_runtime):
-                effective_dev = bool(getattr(asset, "dev_mode", False) or self.pipeline.dev_mode)
-                folders = self.pipeline.cloud_folders
-                preview_root = (
-                    Path(folders[0].local_dir)
-                    if folders
-                    else self.pipeline._data_root / ("drive-dev" if effective_dev else "drive")
-                )
-                bind_runtime(dev_mode=effective_dev, preview_root=preview_root)
-            return SheetTabSink(asset)
-        return self._bind_source_client(asset)
+        resolver = self.pipeline.asset_resolver_for(asset)
+        if resolver is None:
+            raise RuntimeError(f"no asset resolver registered for {asset!r}")
+        context = AssetResolutionContext(
+            pipeline=self.pipeline,
+            name=name,
+            is_output=is_output,
+            dev_mode=self.pipeline.dev_mode,
+            clock=getattr(self.pipeline, "_clock", None),
+            log=self.log,
+            sessions=sessions,
+            read_resources=read_resources,
+            write_tables=write_tables,
+            deferred_shards=self._deferred_shards,
+        )
+        return resolver.resolve_handle(asset, context)
 
     def _build_kwargs(
         self,
@@ -789,8 +597,8 @@ class WorkflowRunner:
             recreated_views: set[tuple[int, int]] = set()
             for writer in write_tables:
                 writer.finalize(step.name, commit=False)
-                table = getattr(writer, "_table", None)
-                tableset = getattr(table, "_tableset", None)
+                table = writer.table
+                tableset = getattr(table, "tableset", None)
                 if tableset is not None and hasattr(tableset, "_recreate_views_on_conn"):
                     key = (id(tableset), id(writer.conn))
                     if key not in recreated_views:

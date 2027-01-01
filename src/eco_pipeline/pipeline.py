@@ -35,6 +35,7 @@ from eco_pipeline.database import Database
 from eco_pipeline.folders import CloudFolder, LocalDir, LocalFile
 from eco_pipeline.google_auth import GoogleOAuth
 from eco_pipeline.interfaces import (
+    AssetResolver,
     Clock,
     CloudProvider,
     MediaSourceAdapter,
@@ -45,6 +46,7 @@ from eco_pipeline.interfaces import (
 )
 from eco_pipeline.local_adapter import LocalReleaseAdapter
 from eco_pipeline.rawstore import SystemClock
+from eco_pipeline.resolvers import default_asset_resolvers
 from eco_pipeline.runlog import RunLog, retention_split
 from eco_pipeline.tables import TableSet
 
@@ -242,8 +244,10 @@ class Pipeline:
         sync_runner: SyncRunner | None = None,
         clock: Clock | None = None,
         logs_dir: str | Path | None = None,
+        pipeline_id: str | None = None,
     ) -> None:
         self._data_root = Path(data_root)
+        self.pipeline_id = pipeline_id
         self._dev_mode = dev_mode
         self._factory = release_adapter_factory
         self._sync_runner = sync_runner
@@ -279,11 +283,42 @@ class Pipeline:
         self._steps: dict[str, Any] = {}
         self._step_fields: dict[str, Any] = {}
         self._config_store: ConfigStore | None = None
+        self._asset_resolvers: list[AssetResolver] = default_asset_resolvers(self)
 
     @property
     def log(self) -> RunLog:
         """This run's log (the AI reads its JSONL, never the DB)."""
         return self._log
+
+    @property
+    def data_root(self) -> Path:
+        """Resolved local data root for this pipeline."""
+        return self._data_root
+
+    @property
+    def tablesets(self) -> dict[str, TableSet]:
+        """Registered TableSets keyed by name (snapshot)."""
+        return dict(self._tablesets)
+
+    def register_asset_resolver(self, resolver: AssetResolver) -> AssetResolver:
+        """Register a custom asset resolver (newest resolver takes precedence)."""
+        for method_name in ("handles", "resolve_handle", "missing_reason", "touched_databases"):
+            if not callable(getattr(resolver, method_name, None)):
+                raise TypeError(f"asset resolver must implement {method_name}()")
+        self._asset_resolvers.insert(0, resolver)
+        return resolver
+
+    def asset_resolver_for(self, asset: Any) -> AssetResolver | None:
+        """Return the first resolver that handles ``asset`` (or None)."""
+        for resolver in self._asset_resolvers:
+            if resolver.handles(asset):
+                return resolver
+        return None
+
+    @property
+    def asset_resolvers(self) -> tuple[AssetResolver, ...]:
+        """Registered resolver chain (snapshot, highest precedence first)."""
+        return tuple(self._asset_resolvers)
 
     def tableset(self, name: str) -> TableSet:
         """Public lookup: the registered tableset (fail-loud on unknown)."""
