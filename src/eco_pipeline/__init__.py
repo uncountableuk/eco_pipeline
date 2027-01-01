@@ -54,6 +54,7 @@ from .interfaces import (
     JSONFile,
     LiveFetchable,
     MediaResult,
+    RcloneAddress,
     TableSpec,
     ZippedCSV,
 )
@@ -151,6 +152,7 @@ __all__ = [
     "QuarantineNotEmptyError",
     "RawSlice",
     "RawSliceHandle",
+    "RcloneAddress",
     "ReadTable",
     "ReleaseInfo",
     "ReleaseMetadata",

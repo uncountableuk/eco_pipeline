@@ -364,8 +364,16 @@ class AssetResolver(Protocol):
     def touched_databases(self, asset: Any) -> Sequence[Any]: ...
 
 
+@dataclass(frozen=True)
+class RcloneAddress:
+    """Provider-supplied rclone destination and address-scoped flags."""
+
+    target: str
+    flags: tuple[str, ...] = ()
+
+
 class SyncRunner(Protocol):
-    """Injectable ``rclone`` seam: temp-dir copies in tests."""
+    """Injectable backend-neutral ``rclone`` seam (fakes in tests)."""
 
     def copy_from_remote(
         self,
@@ -373,6 +381,8 @@ class SyncRunner(Protocol):
         local_root: Path,
         excludes: Sequence[str] = ...,
         subdirs: Sequence[str] = ...,
+        *,
+        provider: Any = None,
     ) -> None: ...
     def copy_to_remote(
         self,
@@ -380,9 +390,13 @@ class SyncRunner(Protocol):
         remote_id: str,
         excludes: Sequence[str] = ...,
         subdirs: Sequence[str] = ...,
+        *,
+        provider: Any = None,
     ) -> None: ...
-    def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
-    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]: ...
+    def delete_remote(self, remote_id: str, rel_path: str, *, provider: Any = None) -> None: ...
+    def list_remote_files(
+        self, remote_id: str, rel_dir: str, *, provider: Any = None
+    ) -> list[str]: ...
 
 
 class ReleaseAdapter(Protocol):
@@ -460,6 +474,7 @@ __all__ = [
     "MergePolicy",
     "OnError",
     "OnOrphan",
+    "RcloneAddress",
     "ReleaseAdapter",
     "ReleaseAdapterFactory",
     "SyncDirection",

@@ -340,3 +340,44 @@ def test_folders_google_drive_and_local_asset_edges(tmp_path):
     live.delete_remote("remote", "x/y")
     assert live.list_remote_files("remote", "x") == ["a.csv", "sub/b.csv"]
     assert len(calls) == 2
+
+
+def test_rclone_runner_is_provider_neutral_for_non_drive_backend(tmp_path):
+    from eco_pipeline.interfaces import RcloneAddress
+
+    class _NonDriveProvider:
+        def rclone_address(self, remote_id: str, relative_subdir: str) -> RcloneAddress:
+            suffix = f"/{relative_subdir}" if relative_subdir else ""
+            return RcloneAddress(
+                target=f"objects:{remote_id}{suffix}",
+                flags=("--s3-no-check-bucket",),
+            )
+
+        def rclone_flags(self, operation: str) -> tuple[str, ...]:
+            return ("--s3-chunk-size", "8M")
+
+    rec = _Recorder()
+    runner = RcloneSyncRunner(run=rec)
+    provider = _NonDriveProvider()
+    runner.copy_from_remote("bucket-1", tmp_path / "local", provider=provider)
+    runner.copy_to_remote(tmp_path / "local", "bucket-1", provider=provider)
+    runner.delete_remote("bucket-1", "dir/file.csv", provider=provider)
+    runner.list_remote_files("bucket-1", "dir", provider=provider)
+    assert len(rec.calls) == 4
+    for cmd, _timeout in rec.calls:
+        joined = " ".join(cmd)
+        assert "--drive-" not in joined
+        assert "gdrive:" not in joined
+        assert "objects:bucket-1" in joined
+        assert "--s3-no-check-bucket" in cmd
+        assert "--s3-chunk-size" in cmd
+        assert "--drive-root-folder-id" not in cmd
+
+
+def test_rclone_source_has_no_drive_specific_option_literals():
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "src" / "eco_pipeline" / "rclone.py"
+    text = source.read_text(encoding="utf-8")
+    assert "--drive-" not in text
+    assert "gdrive" not in text
