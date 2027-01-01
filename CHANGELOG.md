@@ -4,21 +4,6 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
-
-### Added
-- Polished, accessible dashboard UI built on the existing vendored assets: branded topbar/footer with repo links, skip link, pipeline switcher pills, clearer DEV/PRODUCTION banner and lock pill, responsive card-based layouts, styled forms/tables/callouts/logs, and improved clipboard/confirm/submit-feedback behaviour.
-- Dashboard workflow cards with status badges, prerequisite callouts, field owner hints and one shared configuration form per workflow (`Save Defaults` posts via `formaction`; run-only flags are ignored by `/config`); unique DOM ids across workflows/forms.
-- `DataTable` supports mapping rows in addition to sequences/SQLite rows; `ImageCard` adds a download link beside click-to-zoom; `render_config_field` accepts a DOM id prefix.
-- Tables & Files groups large download sets by asset behind collapsible disclosures; Data Health and Topology use card-based layouts while preserving contract headings.
-
-### Changed
-- `doc/elt/dashboard.md` documents the UI layout/accessibility behaviour and updated UIBlock notes; blueprint `004` marked `IMPLEMENTED` in `v0.4.0`; package version `0.4.0`.
-
-### Fixed
-- Workflows tab no longer duplicates config inputs/ids for Run Now and Save Defaults; updating a workflow form now posts a single coherent field set.
-- Topology/workflow introspection now resolves clickable external links through `ExternalLinkResolver` (`GoogleSheetsLinkResolver` built in for `*spreadsheet_id`/`*sheet_id` site rules) and provider `external_url` links for cloud folders (dev/prod aware); Site rules appear once under the architecture document, the database inventory is a table with linked tables, Mermaid edge labels avoid ordered-list markdown, workflow subsections are collapsed by default, configuration tables are condensed, and step descriptions sit next to step names.
-
 ## [2027-01-01]
 
 ### Added
@@ -37,9 +22,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Generic canonical `blueprints` skill defining blueprint lifecycle statuses (`DRAFT`, `INFORMATIONAL`, `IMPLEMENTED` with `**Implemented in:**`, `SUPERSEDED` with `**Superseded by:**`, `WITHDRAWN`), DRAFT-editability and `**Depends on:**` rules.
 - DRAFT blueprints `006-2027-01-multi_pipeline_dashboard_registry_and_switcher.md` (multi-pipeline dashboard registry/switcher/state isolation) and `007-2027-01-engine_portability_extensibility_and_lineage_hardening.md` (portability, extension seams, provider-neutral sync, DAG lineage, streaming/schema evolution and `start_of_year`); revised DRAFT `004` to depend on `006`; backfilled status headers across `001`–`005`.
 - `tests/test_blueprints.py` guards blueprint status/version/supersession/dependency metadata and same-repo blueprint filename references.
+- Polished, accessible dashboard UI built on the existing vendored assets: branded topbar/footer with repo links, skip link, pipeline switcher pills, clearer DEV/PRODUCTION banner and lock pill, responsive card-based layouts, styled forms/tables/callouts/logs, and improved clipboard/confirm/submit-feedback behaviour.
+- Dashboard workflow cards with status badges, prerequisite callouts, field owner hints and one shared configuration form per workflow (`Save Defaults` posts via `formaction`; run-only flags are ignored by `/config`); unique DOM ids across workflows/forms.
+- `DataTable` supports mapping rows in addition to sequences/SQLite rows; `ImageCard` adds a download link beside click-to-zoom; `render_config_field` accepts a DOM id prefix.
+- Tables & Files groups large download sets by asset behind collapsible disclosures; Data Health and Topology use card-based layouts while preserving contract headings.
+- `ExternalLinkResolver` / `Pipeline.register_link_resolver` chain with built-in `GoogleSheetsLinkResolver` for `*spreadsheet_id` / `*sheet_id` site rules; `CloudProvider.external_url` and mode-aware `CloudFolder` links (prod/dev remote ids).
 
 ### Changed
 - `PipelineLock` metadata already carries the owning `pipeline_id`; dashboard lock probing surfaces it in the shared busy pill.
+- `doc/elt/dashboard.md`, `interfaces.md` and `pipeline.md` document the UI layout/accessibility behaviour, external-link seams and updated UIBlock notes; blueprint `004` marked `IMPLEMENTED` in `v0.4.0`; package version `0.4.0`.
+
+### Fixed
+- Workflows tab no longer duplicates config inputs/ids for Run Now and Save Defaults; updating a workflow form now posts a single coherent field set.
+- Topology/workflow introspection resolves clickable external links through `ExternalLinkResolver` and provider `external_url` links (dev/prod aware); Site rules appear once under the architecture document, the database inventory is a table with linked tables, Mermaid edge labels avoid ordered-list markdown, workflow subsections are collapsed by default, configuration tables are condensed, and step descriptions sit next to step names.
 
 ## [2026-12-23] - v0.3.0
 
