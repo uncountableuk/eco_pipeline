@@ -1,5 +1,8 @@
 # Architectural Blueprint: Composable Steps, Workflows, Live/Frozen Evolution & Reference Integrations
 
+**Status:** IMPLEMENTED
+**Implemented in:** `v0.3.0`
+
 **Target Repository:** `uncountableuk/eco_pipeline` (generic, stdlib-only Python ELT engine — target `v0.3.0`)
 
 **Companion Documents:**

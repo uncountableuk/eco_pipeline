@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- Generic canonical `blueprints` skill defining blueprint lifecycle statuses (`DRAFT`, `INFORMATIONAL`, `IMPLEMENTED` with `**Implemented in:**`, `SUPERSEDED` with `**Superseded by:**`, `WITHDRAWN`), DRAFT-editability and `**Depends on:**` rules.
+- DRAFT blueprints `006-2027-01-multi_pipeline_dashboard_registry_and_switcher.md` (multi-pipeline dashboard registry/switcher/state isolation) and `007-2027-01-engine_portability_extensibility_and_lineage_hardening.md` (portability, extension seams, provider-neutral sync, DAG lineage, streaming/schema evolution and `start_of_year`); revised DRAFT `004` to depend on `006`; backfilled status headers across `001`–`005`.
+- `tests/test_blueprints.py` guards blueprint status/version/supersession/dependency metadata and same-repo blueprint filename references.
+
 ## [2026-12-23] - v0.3.0
 
 ### Added
