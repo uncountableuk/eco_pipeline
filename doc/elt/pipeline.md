@@ -10,10 +10,17 @@ and cloud folders, then orchestrates them. Canonical signatures: `interfaces.md`
 pipe = Pipeline(data_root, dev_mode=False,
                 run_label="pipeline", secrets_to_redact=(...),
                 release_adapter_factory=None, sync_runner=None, clock=None,
-                logs_dir=None)
+                logs_dir=None, pipeline_id=None)
 ```
 (dev remotes live on each `register_cloud_folder(..., dev_remote_id=...)` — there is
 deliberately no global dev folder on the pipeline.)
+
+Optional `pipeline_id` (`^[a-z0-9][a-z0-9_-]*$`) namespaces engine-owned
+mutable control state under `<data_root>/pipelines/<pipeline_id>/` (`config/`,
+`cache/`, `logs[-dev]/`) while keeping physical databases, `.dev_sandbox`
+and the shared `.pipeline.lock` rooted at `<data_root>`. With
+`pipeline_id=None` legacy paths are unchanged. `register_dashboard_tab(...)`
+attaches a per-pipeline custom tab (see `dashboard.md`).
 
 `data_root` is only the local base (e.g. `/app/data`) under which registered folders live;
 `dev_mode` reroutes every registered local dir to its dev counterpart (fail-loud if any

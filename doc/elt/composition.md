@@ -61,7 +61,9 @@ per-run workflow flags, and operator `ConfigField` values.
   `ConfigRegistrationError`. Pipeline API: `pipe.get_config`,
   `pipe.set_config`, `pipe.reset_config`.
 - CLI: `python3 -m eco_pipeline.cli --app pkg.mod:factory --data-root DIR
-  [--dev|--prod] config show|set|reset`.
+  [--pipeline <id>] [--dev|--prod] config show|set|reset`. `--app` may return
+  a `DashboardApp` (use `--pipeline` when it registers more than one
+  pipeline) or a legacy single `Pipeline`; see `dashboard.md`.
 
 ## StepCache
 
