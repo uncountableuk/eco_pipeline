@@ -111,12 +111,15 @@ class Workflow:
                     owners[key] = [step.name]
         return {key: (fields[key], tuple(owners[key])) for key in fields}
 
-    def describe(self, dev_mode: bool = False) -> str:
+    def describe(self, dev_mode: bool | None = None) -> str:
         """Deterministic Markdown + Mermaid topology description."""
         from eco_pipeline.describe import describe_workflow
 
         pipeline = self.pipeline
-        effective_dev = dev_mode if pipeline is None else pipeline.dev_mode
+        if dev_mode is None:
+            effective_dev = bool(getattr(pipeline, "dev_mode", False)) if pipeline else False
+        else:
+            effective_dev = bool(dev_mode)
         return describe_workflow(self, pipeline=pipeline, dev_mode=effective_dev)
 
 

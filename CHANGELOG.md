@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 - Workflows tab no longer duplicates config inputs/ids for Run Now and Save Defaults; updating a workflow form now posts a single coherent field set.
+- Topology/workflow introspection now resolves clickable external links through `ExternalLinkResolver` (`GoogleSheetsLinkResolver` built in for `*spreadsheet_id`/`*sheet_id` site rules) and provider `external_url` links for cloud folders (dev/prod aware); Site rules appear once under the architecture document, the database inventory is a table with linked tables, Mermaid edge labels avoid ordered-list markdown, workflow subsections are collapsed by default, configuration tables are condensed, and step descriptions sit next to step names.
 
 ## [2027-01-01]
 

@@ -111,10 +111,20 @@ class _LocalAsset:
         if self.repo_static is not None:
             lines.append("- **Source:** repository static (read-only in dev and prod)")
         elif self.folder is not None:
-            lines.append(
-                f"- **Cloud folder:** `{Path(self.folder.local_dir).name}`"
-                f" (remote `{self.folder.remote_id}`)"
+            folder = self.folder
+            local_dir_for = getattr(folder, "local_dir_for", None)
+            folder_path = local_dir_for(dev_mode) if callable(local_dir_for) else folder.local_dir
+            folder_name = Path(folder_path).name
+            external_url = getattr(folder, "external_url", None)
+            url = external_url(dev_mode=dev_mode) if callable(external_url) else None
+            link = f"[`{folder_name}`]({url})" if url else f"`{folder_name}`"
+            remote_id_for = getattr(folder, "remote_id_for", None)
+            remote_id = (
+                remote_id_for(dev_mode)
+                if callable(remote_id_for)
+                else getattr(folder, "remote_id", "")
             )
+            lines.append(f"- **Cloud folder:** {link} (remote `{remote_id}`)")
         return "\n".join(lines)
 
 
@@ -173,14 +183,48 @@ class CloudFolder:
         self.sync_type = sync_type
         self.deferred_subdirs = tuple(deferred_subdirs)
         self.dev_mode = dev_mode
+        self.prod_local_dir = resolved
+        self.dev_local_dir = resolved.parent / f"{resolved.name}-dev"
+        self.prod_remote_id = remote_id
+        self.dev_remote_id = dev_remote_id
         if dev_mode:
+            self.local_dir = self.dev_local_dir
             if dev_remote_id is None:
                 raise RuntimeError("dev_remote_id vanished after validation")
-            self.local_dir = resolved.parent / f"{resolved.name}-dev"
             self.remote_id = dev_remote_id
         else:
-            self.local_dir = resolved
-            self.remote_id = remote_id
+            self.local_dir = self.prod_local_dir
+            self.remote_id = self.prod_remote_id
+
+    def local_dir_for(self, dev_mode: bool | None = None) -> Path:
+        """Local directory for the requested mode (defaults to the folder's mode)."""
+        effective_dev = self.dev_mode if dev_mode is None else bool(dev_mode)
+        if effective_dev and self.dev_remote_id is not None:
+            return self.dev_local_dir
+        return self.prod_local_dir
+
+    def remote_id_for(self, dev_mode: bool | None = None) -> str | None:
+        """Remote folder id for the requested mode (None if no dev remote exists)."""
+        effective_dev = self.dev_mode if dev_mode is None else bool(dev_mode)
+        if effective_dev:
+            return self.dev_remote_id
+        return self.prod_remote_id
+
+    def external_url(self, *, dev_mode: bool | None = None) -> str | None:
+        """Provider-owned public link for this folder's active/requested mode."""
+        remote_id = self.remote_id_for(dev_mode)
+        if not remote_id:
+            return None
+        resolver = getattr(self.provider, "external_url", None)
+        if not callable(resolver):
+            return None
+        try:
+            url = resolver(remote_id)
+        except Exception:
+            return None
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            return url
+        return None
 
     def subdir(self, rel_path: str | Path) -> LocalDir:
         """Create a LocalDir asset rooted inside this synced folder."""
@@ -352,6 +396,12 @@ class GoogleDrive(_CloudProvider):
             runner_name = getattr(self._runner, "remote_name", None)
             remote_name = runner_name if isinstance(runner_name, str) else DEFAULT_REMOTE_NAME
         return GoogleDriveRcloneSpec(remote_name)
+
+    def external_url(self, remote_id: str) -> str | None:
+        """Public Google Drive folder URL for a remote folder id."""
+        if not isinstance(remote_id, str) or not remote_id.strip():
+            return None
+        return f"https://drive.google.com/drive/folders/{remote_id.strip()}"
 
     def rclone_address(self, remote_id: str, relative_subdir: str) -> RcloneAddress:
         """Google Drive-owned rclone target address and address flags."""

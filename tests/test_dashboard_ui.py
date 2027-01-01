@@ -89,6 +89,10 @@ def test_markdown_renderer_gfm_mermaid_and_escaping():
     assert "<script>" not in rendered
     assert "&lt;script&gt;" in rendered
     assert render_markdown("") == ""
+    links = render_markdown("[Docs](https://example.test/x) and a<br>b")
+    assert 'href="https://example.test/x"' in links
+    assert 'target="_blank"' in links and 'rel="noopener noreferrer"' in links
+    assert "a<br>b" in links and "&lt;br&gt;" not in links
 
 
 def test_ui_block_validation_and_conversion():
@@ -392,6 +396,7 @@ def test_standard_views_empty_pipeline(tmp_path):
     topology = render_topology(ctx, pipeline_id="demo", lock_meta=None)
     assert "Demo &lt;Org&gt;" in topology
     assert "limit" in topology
+    assert topology.count("Site rules") == 1
     live = render_live_panel(ctx, pipeline_id="demo", lock_meta=None)
     assert 'hx-trigger="every 2s"' in live
     assert "Idle" in live
@@ -420,6 +425,82 @@ def test_render_workflows_unique_dom_ids_and_shared_save_form(tmp_path):
     assert 'formaction="/p/demo/config"' in rendered
     assert 'class="eco-btn primary"' in rendered
     assert "eco-workflow-list" in rendered
+    assert 'class="eco-disclosure eco-workflow-section"' in rendered
+    for title in (
+        "Synced CloudFolder roots",
+        "External prerequisites",
+        "Configuration",
+        "Topology",
+        "Steps",
+        "Asset details",
+    ):
+        assert f"<summary>{title}</summary>" in rendered
+    assert '<details class="eco-disclosure eco-workflow-section" open' not in rendered
+
+
+def test_render_topology_links_rules_tables_and_folders_dev_prod(tmp_path):
+    from eco_pipeline.interfaces import FieldSpec
+
+    class _LinkProvider:
+        def sync(self, *args, **kwargs):
+            del args, kwargs
+
+        def delete_remote(self, *args, **kwargs):
+            del args, kwargs
+
+        def list_remote_files(self, remote_id, rel_dir):
+            del remote_id, rel_dir
+            return []
+
+        def external_url(self, remote_id):
+            return f"https://folders.example/{remote_id}"
+
+    def build(dev_mode):
+        pipe = Pipeline(tmp_path / ("dev" if dev_mode else "prod"), dev_mode=dev_mode)
+        pipe.register_site_config(
+            SiteConfig(
+                org_name="Demo",
+                client_repo="demo/org",
+                rules={
+                    "master_spreadsheet_id": "sheet-master",
+                    "summary_spreadsheet_id": "sheet-summary",
+                    "limit": 2,
+                },
+            )
+        )
+        pipe.register_cloud_folder(
+            _LinkProvider(),
+            "gdrive",
+            "prod-folder",
+            dev_remote_id="dev-folder",
+        )
+        db = pipe.register_database("records", db_id="primary")
+        ts = db.register_tableset("field")
+        table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+        pipe.register_workflow(
+            Workflow("files", [Step("files", {"items": table}, {}, lambda items: None)])
+        )
+        return pipe
+
+    prod = build(False)
+    prod_html = render_topology(
+        DashboardContext(prod, dev_mode=False), pipeline_id="demo", lock_meta=None
+    )
+    assert prod_html.count("Site rules") == 1
+    sheets_prefix = "https://docs.google.com/" + "spreadsheets/d/"
+    assert f"{sheets_prefix}sheet-master/edit" in prod_html
+    assert f"{sheets_prefix}sheet-summary/edit" in prod_html
+    assert "https://folders.example/prod-folder" in prod_html
+    assert "/p/demo/data?db=records" in prod_html
+    assert "table=items" in prod_html
+    assert 'target="_blank"' in prod_html
+
+    dev = build(True)
+    dev_html = render_topology(
+        DashboardContext(dev, dev_mode=True), pipeline_id="demo", lock_meta=None
+    )
+    assert "https://folders.example/dev-folder" in dev_html
+    assert "https://folders.example/prod-folder" not in dev_html
 
 
 def test_mapping_table_renders_in_column_order(tmp_path):

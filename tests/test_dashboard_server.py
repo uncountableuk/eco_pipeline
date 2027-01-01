@@ -185,7 +185,11 @@ def _build_pipeline(
     site_kwargs: dict[str, Any] = {
         "org_name": "Meadow Trust",
         "client_repo": "meadow/trust-data",
-        "rules": {"min_individuals": 3, "note": "<b>raw</b>"},
+        "rules": {
+            "min_individuals": 3,
+            "note": "<b>raw</b>",
+            "master_spreadsheet_id": "sheet-123",
+        },
     }
     if name == "alpha":
         site_kwargs.update(
@@ -402,9 +406,13 @@ def test_dashboard_root_switcher_scoped_routes_and_404s(dashboard):
     topology_beta = client.request("GET", "/p/beta/topology")
     assert topology_beta.status == 200
     assert "/p/alpha/topology" in topology_beta.text
-    assert "Site rules" in topology_beta.text
+    assert topology_beta.text.count("Site rules") == 1
     assert "<b>raw</b>" not in topology_beta.text
     assert "&lt;b&gt;raw&lt;/b&gt;" in topology_beta.text
+    sheets_prefix = "https://docs.google.com/" + "spreadsheets/d/"
+    assert f"{sheets_prefix}sheet-123/edit" in topology_beta.text
+    assert "/p/beta/data?db=primary" in topology_beta.text
+    assert "table=items" in topology_beta.text
 
     static = client.request("GET", "/static/pico.min.css")
     assert static.status == 200

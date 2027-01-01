@@ -75,7 +75,13 @@ def test_describe_step_workflow_and_pipeline_markdown_mermaid(tmp_path):
     assert "External prerequisites" in wf_md
     assert source.asset_id in wf_md
     assert "gdrive" in wf_md
-    assert "| period |" in wf_md
+    assert "| Field | Description | Code default | Used by Step |" in wf_md
+    assert "period *<br>str" in wf_md
+    assert "draft<br>bool" in wf_md
+    assert "Persisted" not in wf_md and "Choices" not in wf_md
+    assert "=None" not in wf_md
+    assert "| # | Step | Description | Inputs | Outputs | Config keys |" in wf_md
+    assert "-->|1 write_report|" in wf_md
 
     pipe_md = pipe.describe()
     assert pipe_md == pipe.describe()
@@ -84,6 +90,121 @@ def test_describe_step_workflow_and_pipeline_markdown_mermaid(tmp_path):
     assert "Master topology" in pipe_md
     assert "report" in pipe_md
     assert "```mermaid" in pipe_md
+
+
+def test_describe_links_rules_folders_tables_and_dev_prod_modes(tmp_path):
+    from eco_pipeline.config import SiteConfig
+    from eco_pipeline.folders import GoogleDrive
+    from eco_pipeline.interfaces import FieldSpec
+    from eco_pipeline.links import GoogleSheetsLinkResolver, is_safe_external_url
+    from eco_pipeline.pipeline import Pipeline
+    from tests.fakes import FakeReleaseAdapterFactory
+
+    class _UrlProvider:
+        def sync(self, *args, **kwargs):
+            del args, kwargs
+
+        def delete_remote(self, *args, **kwargs):
+            del args, kwargs
+
+        def list_remote_files(self, remote_id, rel_dir):
+            del remote_id, rel_dir
+            return []
+
+        def external_url(self, remote_id):
+            return f"https://folders.example/{remote_id}"
+
+    def build(data_root, *, dev_mode):
+        pipe = Pipeline(
+            data_root,
+            dev_mode=dev_mode,
+            run_label="links",
+            release_adapter_factory=FakeReleaseAdapterFactory(tmp_path / "releases"),
+            sync_runner=FakeSyncRunner(),
+            clock=ManualClock(),
+        )
+        pipe.register_site_config(
+            SiteConfig(
+                org_name="Meadow Trust",
+                client_repo="meadow/trust-data",
+                rules={
+                    "master_spreadsheet_id": "sheet-master",
+                    "summary_spreadsheet_id": "sheet-summary",
+                    "custom_reference": "abc",
+                    "min_individuals": 3,
+                },
+            )
+        )
+        folder = pipe.register_cloud_folder(
+            _UrlProvider(),
+            "gdrive",
+            "prod-folder",
+            dev_remote_id="dev-folder",
+        )
+        db = pipe.register_database("records", db_id="primary")
+        ts = db.register_tableset("field")
+        table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+        source = folder.file("inputs/source.json")
+        step = Step(
+            "write",
+            {"source": source, "items": table},
+            {},
+            lambda source, items: None,
+        )
+        wf = pipe.register_workflow(Workflow("report", [step], description="Reporting"))
+        return pipe, folder, wf
+
+    class _CustomResolver:
+        def resolve_url(self, key, value, *, dev_mode=False):
+            if key == "custom_reference":
+                return f"https://refs.example/{'dev' if dev_mode else 'prod'}/{value}"
+            return None
+
+    sheets_prefix = "https://docs.google.com/" + "spreadsheets/d/"
+    drive_prefix = "https://drive.google.com/" + "drive/folders/"
+    prod, folder, wf = build(tmp_path / "prod", dev_mode=False)
+    prod.register_link_resolver(_CustomResolver())
+    assert prod.resolve_external_url("master_spreadsheet_id", "sheet-master") == (
+        f"{sheets_prefix}sheet-master/edit"
+    )
+    assert prod.resolve_external_url("custom_reference", "abc") == "https://refs.example/prod/abc"
+    assert prod.resolve_external_url("min_individuals", 3) is None
+    with pytest.raises(TypeError, match="resolve_url"):
+        prod.register_link_resolver(object())
+    with pytest.raises(TypeError, match="resolve_url"):
+        prod.register_link_resolver(type("Bad", (), {})())
+
+    prod_md = prod.describe(dashboard_base="/p/demo")
+    assert f"[sheet-master]({sheets_prefix}sheet-master/edit)" in prod_md
+    assert "[abc](https://refs.example/prod/abc)" in prod_md
+    assert "[`gdrive`](https://folders.example/prod-folder)" in prod_md
+    assert "[`items`](/p/demo/data?db=records&table=items)" in prod_md
+    assert "| Database | Table | Columns | Publish to GitHub |" in prod_md
+    assert "| 1 columns |" in prod_md
+    assert "[`gdrive`](https://folders.example/prod-folder)" in wf.describe(dev_mode=False)
+    assert "[`gdrive-dev`](https://folders.example/dev-folder)" in wf.describe(dev_mode=True)
+    assert folder.external_url(dev_mode=False) == "https://folders.example/prod-folder"
+    assert folder.external_url(dev_mode=True) == "https://folders.example/dev-folder"
+
+    dev, _dev_folder, _dev_wf = build(tmp_path / "dev", dev_mode=True)
+    dev.register_link_resolver(_CustomResolver())
+    dev_md = dev.describe(dashboard_base="/p/demo")
+    assert "[abc](https://refs.example/dev/abc)" in dev_md
+    assert "[`gdrive-dev`](https://folders.example/dev-folder)" in dev_md
+    assert "https://folders.example/prod-folder" not in dev_md
+
+    sheets = GoogleSheetsLinkResolver()
+    assert sheets.resolve_url("master_spreadsheet_id", "abc-123") == (
+        f"{sheets_prefix}abc-123/edit"
+    )
+    assert sheets.resolve_url("summary_spreadsheet_id", "abc") == f"{sheets_prefix}abc/edit"
+    assert sheets.resolve_url("sheet_id", f"{sheets_prefix}x/edit") == f"{sheets_prefix}x/edit"
+    assert sheets.resolve_url("other", "abc") is None
+    assert sheets.resolve_url("master_spreadsheet_id", "bad id") is None
+    assert is_safe_external_url("javascript:alert(1)") is False
+    drive = GoogleDrive()
+    assert drive.external_url("folder-1") == f"{drive_prefix}folder-1"
+    assert drive.external_url("") is None
 
 
 def test_cli_run_config_describe_and_errors(tmp_path, monkeypatch):

@@ -189,6 +189,16 @@ run/save/reset/action mutations. Tables & Files groups large download lists by
 asset under collapsible disclosures; every generated heading, value and error
 message remains HTML-escaped.
 
+Workflow detail sections (cloud roots, prerequisites, configuration, topology,
+steps, asset details) render as individual disclosures, collapsed by default.
+The Topology tab keeps Site rules once inside the architecture document, links
+spreadsheet IDs via registered `ExternalLinkResolver`s and cloud folders via
+`CloudProvider.external_url` (honouring dev/prod remote ids), and lists
+database tables in an inventory table linked to the Tables & Files browser.
+Configuration tables show field name (`*` required, type underneath),
+description, code default and owning steps; step tables place the description
+next to the step name.
+
 ## Dependency & vendored-asset governance
 
 `markdown-it-py>=3.0,<4.0` is the only governed third-party runtime

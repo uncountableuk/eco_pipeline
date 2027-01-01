@@ -809,6 +809,17 @@ a.eco-pill:hover {
   font-size: 0.88rem;
 }
 
+.eco-workflow-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-top: 0.85rem;
+}
+
+.eco-workflow-details .eco-disclosure {
+  margin: 0;
+}
+
 .eco-workflow-list .eco-workflow:last-child {
   margin-bottom: 0;
 }
@@ -1461,6 +1472,16 @@ a.eco-pill:hover {
 
 .eco-topology-doc .eco-markdown {
   max-width: none;
+}
+
+.eco-topology-workflow {
+  box-shadow: none;
+  background: var(--eco-canvas);
+}
+
+.eco-topology-workflow .eco-card-head h3 {
+  margin: 0;
+  font-size: 1.02rem;
 }
 
 .eco-health-card .eco-markdown h2 {

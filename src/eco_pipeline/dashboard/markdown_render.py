@@ -35,7 +35,19 @@ def _build_renderer() -> MarkdownIt:
             return f'<div class="mermaid-diagram"><pre class="mermaid">{body}</pre></div>\n'
         return cast(str, default_fence(tokens, idx, options, env))
 
+    def _link_open(tokens: Any, idx: int, options: Any, env: Any) -> str:
+        token = tokens[idx]
+        href = str(token.attrGet("href") or "")
+        attrs = [f'href="{html.escape(href, quote=True)}"']
+        if href.startswith(("http://", "https://")):
+            attrs.extend(['target="_blank"', 'rel="noopener noreferrer"'])
+        title = token.attrGet("title")
+        if title:
+            attrs.append(f'title="{html.escape(str(title), quote=True)}"')
+        return f"<a {' '.join(attrs)}>"
+
     renderer.rules["fence"] = _fence
+    renderer.rules["link_open"] = _link_open
     return md
 
 
@@ -46,7 +58,14 @@ def render_markdown(text: str) -> str:
     """Render GFM Markdown safely, turning Mermaid fences into browser diagrams."""
     if not text:
         return ""
-    return cast(str, _RENDERER.render(text))
+    rendered = cast(str, _RENDERER.render(text))
+    # Permit a tiny, attribute-free line-break tag in table cells; raw HTML
+    # remains disabled so all other markup stays escaped.
+    return (
+        rendered.replace("&lt;br&gt;", "<br>")
+        .replace("&lt;br/&gt;", "<br>")
+        .replace("&lt;br /&gt;", "<br>")
+    )
 
 
 __all__ = ["render_markdown"]

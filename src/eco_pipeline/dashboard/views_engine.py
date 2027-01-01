@@ -80,6 +80,70 @@ def _effective_config_badge(
     return value, differs
 
 
+def _split_markdown_sections(markdown: str) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    title: str | None = None
+    body: list[str] = []
+    for line in markdown.splitlines():
+        if line.startswith("## "):
+            if title is not None:
+                sections.append((title, "\n".join(body).strip()))
+            title = line[3:].strip()
+            body = []
+        elif title is not None:
+            body.append(line)
+    if title is not None:
+        sections.append((title, "\n".join(body).strip()))
+    return sections
+
+
+def _render_workflow_sections(markdown: str) -> str:
+    sections = _split_markdown_sections(markdown)
+    if not sections:
+        return (
+            '<details class="eco-disclosure"><summary>Workflow details</summary>'
+            f'<div class="eco-markdown">{render_markdown(markdown)}</div></details>'
+        )
+    return "".join(
+        '<details class="eco-disclosure eco-workflow-section">'
+        f"<summary>{esc(title)}</summary>"
+        f'<div class="eco-markdown">{render_markdown(body)}</div></details>'
+        for title, body in sections
+    )
+
+
+def _render_pipeline_description(markdown: str) -> str:
+    marker = "\n## Workflows\n"
+    if marker not in markdown or "# Workflow: " not in markdown:
+        return f'<div class="eco-markdown">{render_markdown(markdown)}</div>'
+    before, after = markdown.split(marker, 1)
+    parts = [f'<div class="eco-markdown">{render_markdown(before + marker)}</div>']
+    for chunk in re.split(r"(?m)^# Workflow: ", after):
+        if not chunk.strip():
+            continue
+        lines = chunk.splitlines()
+        title = lines[0].strip().strip("`").strip()
+        rest_lines = lines[1:]
+        first_h2 = next(
+            (index for index, line in enumerate(rest_lines) if line.startswith("## ")),
+            len(rest_lines),
+        )
+        preamble = "\n".join(rest_lines[:first_h2]).strip()
+        section_md = "\n".join(rest_lines[first_h2:]).strip()
+        sections_html = _render_workflow_sections(section_md) if section_md else ""
+        preamble_html = (
+            f'<div class="eco-markdown">{render_markdown(preamble)}</div>' if preamble else ""
+        )
+        parts.append(
+            '<article class="eco-card eco-topology-workflow">'
+            '<div class="eco-card-head"><div><p class="eco-eyebrow">Workflow</p>'
+            f"<h3>{esc(title)}</h3></div></div>"
+            f"{preamble_html}"
+            f'<div class="eco-workflow-details">{sections_html}</div></article>'
+        )
+    return "".join(parts)
+
+
 def _render_log_history(pipeline: Any) -> str:
     records = read_log_records(pipeline.log.logs_dir, max_files=15, max_records=500)
     if not records:
@@ -241,8 +305,8 @@ def render_workflows(
             f"{''.join(reset_hidden)}"
             '<button type="submit" class="eco-btn ghost"'
             f"{disabled}>Reset Defaults</button></form>"
-            '<details class="eco-disclosure"><summary>Workflow topology &amp; notes</summary>'
-            f'<div class="eco-markdown">{render_markdown(workflow_markdown)}</div></details>'
+            '<div class="eco-workflow-details">'
+            f"{_render_workflow_sections(workflow_markdown)}</div>"
             "</article>"
         )
         cards.append(workflow_html)
@@ -637,28 +701,14 @@ def render_topology(
         )
         + "</section>"
     )
-    if site.rules:
-        rules_rows = [(key, site.rules[key]) for key in sorted(site.rules)]
-        parts.append(
-            '<section class="eco-card"><h2>Site rules</h2>'
-            + render_blocks(
-                [DataTable(columns=["Rule", "Value"], rows=rules_rows)],
-                ctx,
-                pipeline_id=pipeline_id,
-                lock_meta=lock_meta,
-            )
-            + "</section>"
-        )
+    description = pipeline.describe(
+        dev_mode=ctx.dev_mode,
+        dashboard_base=f"/p/{pipeline_id}",
+    )
     parts.append(
         '<section class="eco-card eco-topology-doc">'
         "<h2>Architecture &amp; workflow diagrams</h2>"
-        + render_blocks(
-            [MarkdownBlock(pipeline.describe(dev_mode=ctx.dev_mode))],
-            ctx,
-            pipeline_id=pipeline_id,
-            lock_meta=lock_meta,
-        )
-        + "</section>"
+        f"{_render_pipeline_description(description)}</section>"
     )
     return "\n".join(parts)
 

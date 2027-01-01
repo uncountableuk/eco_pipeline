@@ -38,12 +38,14 @@ from eco_pipeline.interfaces import (
     AssetResolver,
     Clock,
     CloudProvider,
+    ExternalLinkResolver,
     MediaSourceAdapter,
     ReleaseAdapter,
     ReleaseAdapterFactory,
     SyncRunner,
     SyncType,
 )
+from eco_pipeline.links import GoogleSheetsLinkResolver, resolve_external_url
 from eco_pipeline.local_adapter import LocalReleaseAdapter
 from eco_pipeline.rawstore import SystemClock
 from eco_pipeline.resolvers import default_asset_resolvers
@@ -277,6 +279,7 @@ class Pipeline:
         self._config_store: ConfigStore | None = None
         self._dashboard_tabs: dict[str, Any] = {}
         self._asset_resolvers: list[AssetResolver] = default_asset_resolvers(self)
+        self._link_resolvers: list[Any] = [GoogleSheetsLinkResolver()]
 
     def _compute_state_root(self) -> Path:
         if self.pipeline_id is None:
@@ -397,6 +400,34 @@ class Pipeline:
     def asset_resolvers(self) -> tuple[AssetResolver, ...]:
         """Registered resolver chain (snapshot, highest precedence first)."""
         return tuple(self._asset_resolvers)
+
+    def register_link_resolver(self, resolver: ExternalLinkResolver) -> ExternalLinkResolver:
+        """Register an external-identifier URL resolver (newest takes precedence)."""
+        if not callable(getattr(resolver, "resolve_url", None)):
+            raise TypeError("link resolver must implement resolve_url()")
+        self._link_resolvers.insert(0, resolver)
+        return resolver
+
+    @property
+    def link_resolvers(self) -> tuple[ExternalLinkResolver, ...]:
+        """Registered external-link resolvers (snapshot, highest precedence first)."""
+        return tuple(self._link_resolvers)
+
+    def resolve_external_url(
+        self,
+        key: str,
+        value: Any,
+        *,
+        dev_mode: bool | None = None,
+    ) -> str | None:
+        """Resolve an engine/provider identifier to a clickable external URL."""
+        effective_dev = self._dev_mode if dev_mode is None else bool(dev_mode)
+        return resolve_external_url(
+            self._link_resolvers,
+            key,
+            value,
+            dev_mode=effective_dev,
+        )
 
     def tableset(self, name: str) -> TableSet:
         """Public lookup: the registered tableset (fail-loud on unknown)."""
@@ -1172,11 +1203,11 @@ class Pipeline:
         """All tablesets consumable."""
         return all(ts.is_consumable() for ts in self._tablesets.values())
 
-    def describe(self, dev_mode: bool = False) -> str:
+    def describe(self, dev_mode: bool | None = None, *, dashboard_base: str | None = None) -> str:
         """Deterministic Markdown + Mermaid topology description."""
         from eco_pipeline.describe import describe_pipeline
 
-        return describe_pipeline(self, dev_mode=dev_mode)
+        return describe_pipeline(self, dev_mode=dev_mode, dashboard_base=dashboard_base)
 
 
 __all__ = ["Pipeline"]

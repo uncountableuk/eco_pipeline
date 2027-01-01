@@ -121,6 +121,12 @@ class AssetResolver(Protocol):
     def missing_reason(self, asset: Any) -> str | None: ...
     def touched_databases(self, asset: Any) -> Sequence[Any]: ...
 
+class ExternalLinkResolver(Protocol):
+    def resolve_url(self, key: str, value: Any, *, dev_mode: bool = False) -> str | None: ...
+    # Pipeline.register_link_resolver(...) chains resolvers newest-first for
+    # clickable site-rule identifiers (built-in GoogleSheetsLinkResolver links
+    # *spreadsheet_id / *sheet_id rules); return absolute http(s) URLs or None.
+
 class LiveSourceAdapter(Protocol):
     def get_zip(self, dest_path: Path) -> Path: ...      # Epicollect-style dated pull
 
@@ -175,6 +181,7 @@ class Clock(Protocol):
     def utcnow(self) -> datetime: ...                     # tz-aware UTC, never naive
 
 class CloudProvider(EmitsRunLog, ABC):
+    def external_url(self, remote_id: str) -> str | None: ...  # optional public URL
     """Single-level ABC: two abstract transport methods + shared guards. S3/Dropbox
     specialisms inherit; no deeper hierarchy until a second provider exists."""
     @abstractmethod
