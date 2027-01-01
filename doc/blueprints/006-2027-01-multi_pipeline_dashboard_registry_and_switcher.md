@@ -1,6 +1,7 @@
 # Architectural Blueprint: Multi-Pipeline Web Dashboard, Registry & Switcher
 
-**Status:** DRAFT
+**Status:** IMPLEMENTED
+**Implemented in:** `v0.4.0`
 
 **Target Repository:** `uncountableuk/eco_pipeline` (generic, stdlib-first Python ELT engine — target `v0.4.0`)
 

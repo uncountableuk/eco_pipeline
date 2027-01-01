@@ -351,7 +351,48 @@ class WorkflowRunner: ...    # six-phase lifecycle via Pipeline.run_workflow()
 
 Pipeline adds `register_site_config`, `site_config`, `register_database`,
 `database`, `local_file`, `local_dir`, `register_step`, `register_workflow`,
-`workflow`, `get_config`, `set_config`, `reset_config`, `run_workflow`, and
-`describe`. Errors include `ConfigError`, `ConfigRegistrationError`,
+`workflow`, `get_config`, `set_config`, `reset_config`, `run_workflow`,
+`register_dashboard_tab`, `dashboard_tab`, `dashboard_tabs`, and `describe`.
+Errors include `ConfigError`, `ConfigRegistrationError`,
 `UnknownConfigKeyError`, `MissingRequiredConfigError`,
-`MissingPrerequisiteError`, and `QuarantineNotEmptyError`.
+`MissingPrerequisiteError`, `PipelineConstructionError`, and
+`QuarantineNotEmptyError`.
+
+## Dashboard, registry and custom tabs
+
+```python
+@dataclass(frozen=True)
+class PipelineRegistration:
+    pipeline_id: str                   # ^[a-z0-9][a-z0-9_-]*$
+    title: str
+    factory: Callable[..., Pipeline]   # (data_root, dev_mode) convention
+    default: bool = False              # at most one per app
+    order: int = 0                     # switcher tie-breaker
+
+class DashboardApp:
+    def __init__(self, data_root: str | Path | None = None, *,
+                 dev_mode: bool = False) -> None: ...
+    def register(self, registration: PipelineRegistration) -> None: ...
+    @property
+    def pipelines(self) -> tuple[PipelineRegistration, ...]: ...
+    @property
+    def default_pipeline(self) -> PipelineRegistration: ...
+    def get(self, pipeline_id: str) -> PipelineRegistration: ...
+    def resolve_pipeline(self, pipeline_id: str, *, dev_mode: bool | None = None,
+                         data_root: str | Path | None = None) -> Pipeline: ...
+
+# Custom tab API (see blocks.py for the frozen UIBlock catalogue):
+tab = pipe.register_dashboard_tab(DashboardTab(
+    tab_id="overview", title="Overview", render_fn=render_fn,
+    image_providers={"chart": provider}, action_handlers={"ack": handler},
+    default=True,
+))
+ctx = DashboardContext(pipeline, dev_mode=False)  # pipeline/dev_mode/site_config/
+# database_path(name)/open_database_ro(name)/list_downloads(asset_id)
+```
+
+CLI `--app` accepts a `DashboardApp` factory (with optional `--pipeline`)
+or a legacy `Pipeline` factory; `python3 -m eco_pipeline.dashboard` serves
+one process/port with `/p/<pipeline_id>/...` routes. Full route table,
+isolation paths, security guards and dependency governance live in
+`dashboard.md`.

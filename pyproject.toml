@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
 ]
-dependencies = []
+dependencies = ["markdown-it-py>=3.0,<4.0"]
 
 [project.urls]
 Homepage = "https://github.com/uncountableuk/eco_pipeline"
@@ -34,7 +34,7 @@ Issues = "https://github.com/uncountableuk/eco_pipeline/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-eco_pipeline = ["py.typed", "schema.sql"]
+eco_pipeline = ["py.typed", "schema.sql", "dashboard/static/*"]
 
 [tool.pytest.ini_options]
 markers = ["e2e: live GitHub Releases proof (opt-in, self-cleaning, needs a token)"]

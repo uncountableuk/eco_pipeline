@@ -1,0 +1,19 @@
+{
+  "assets": {
+    "pico.min.css": {
+      "version": "2.0.6",
+      "source": "https://cdn.jsdelivr.net/npm/@picocss/pico@2.0.6/css/pico.min.css",
+      "sha256": "dd5fd5591afd81ee21dcc117ad85c014dc3f1f19dc2d7b7d101ea0acc29274c2"
+    },
+    "htmx.min.js": {
+      "version": "2.0.4",
+      "source": "https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js",
+      "sha256": "e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447"
+    },
+    "mermaid.min.js": {
+      "version": "11.4.1",
+      "source": "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js",
+      "sha256": "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e"
+    }
+  }
+}

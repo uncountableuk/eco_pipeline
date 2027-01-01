@@ -52,6 +52,13 @@ from eco_pipeline.tables import TableSet
 
 _DB_ID_RE = re.compile(r"^[a-z0-9-]+$")
 _DEFAULT_DB_SUBDIR = "db"
+_PIPELINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def _validate_pipeline_id(pipeline_id: str) -> str:
+    if not isinstance(pipeline_id, str) or not _PIPELINE_ID_RE.match(pipeline_id):
+        raise ValueError(f"invalid pipeline_id {pipeline_id!r}: must match ^[a-z0-9][a-z0-9_-]*$")
+    return pipeline_id
 
 
 def _git_head(code_repo_path: str | Path | None) -> str | None:
@@ -247,31 +254,16 @@ class Pipeline:
         pipeline_id: str | None = None,
     ) -> None:
         self._data_root = Path(data_root)
-        self.pipeline_id = pipeline_id
+        self.pipeline_id = _validate_pipeline_id(pipeline_id) if pipeline_id is not None else None
         self._dev_mode = dev_mode
         self._factory = release_adapter_factory
         self._sync_runner = sync_runner
         self._clock = clock
-        # Logs default dev-aware (never mix dev runs into the prod tree).
-        # To ride the exit_sync upload, pass a dir under a synced folder
-        # (e.g. logs_dir="gdrive/logs" — auto-rerouted to "gdrive-dev/logs"
-        # in dev, same "-dev" convention as folders).
-        default_logs = "logs-dev" if dev_mode else "logs"
-        resolved_logs = Path(logs_dir) if logs_dir is not None else Path(default_logs)
-        if dev_mode and not resolved_logs.is_absolute():
-            parts = resolved_logs.parts
-            if parts and not parts[0].endswith("-dev"):
-                resolved_logs = Path(parts[0] + "-dev", *parts[1:])
-        if not resolved_logs.is_absolute():
-            resolved_logs = self._data_root / resolved_logs
-        root = self._data_root.resolve()
-        try:
-            resolved_logs.resolve().relative_to(root)
-        except ValueError:
-            raise ValueError(
-                f"logs_dir {str(logs_dir)!r} escapes the data root {str(self._data_root)!r}"
-            ) from None
-        self._log = RunLog(resolved_logs, run_label, secrets=secrets_to_redact, clock=self._clock)
+        self._run_label = run_label
+        self._secrets_to_redact = tuple(secrets_to_redact)
+        self._explicit_logs_dir = logs_dir is not None
+        self._state_root = self._compute_state_root()
+        self._log = self._make_log(logs_dir)
         self._tablesets: dict[str, TableSet] = {}
         self._databases: dict[str, Database] = {}
         self._order: list[str] | None = None
@@ -283,7 +275,93 @@ class Pipeline:
         self._steps: dict[str, Any] = {}
         self._step_fields: dict[str, Any] = {}
         self._config_store: ConfigStore | None = None
+        self._dashboard_tabs: dict[str, Any] = {}
         self._asset_resolvers: list[AssetResolver] = default_asset_resolvers(self)
+
+    def _compute_state_root(self) -> Path:
+        if self.pipeline_id is None:
+            return self._data_root
+        return self._data_root / "pipelines" / self.pipeline_id
+
+    def _make_log(self, logs_dir: str | Path | None) -> RunLog:
+        # Logs default dev-aware (never mix dev runs into the prod tree).
+        # To ride the exit_sync upload, pass a dir under a synced folder
+        # (e.g. logs_dir="gdrive/logs" — auto-rerouted to "gdrive-dev/logs"
+        # in dev, same "-dev" convention as folders).
+        if logs_dir is None:
+            default_logs = "logs-dev" if self._dev_mode else "logs"
+            resolved_logs = self._state_root / default_logs
+        else:
+            resolved_logs = Path(logs_dir)
+            if self._dev_mode and not resolved_logs.is_absolute():
+                parts = resolved_logs.parts
+                if parts and not parts[0].endswith("-dev"):
+                    resolved_logs = Path(parts[0] + "-dev", *parts[1:])
+            if not resolved_logs.is_absolute():
+                resolved_logs = self._data_root / resolved_logs
+        root = self._data_root.resolve()
+        try:
+            resolved_logs.resolve().relative_to(root)
+        except ValueError:
+            raise ValueError(
+                f"logs_dir {str(logs_dir)!r} escapes the data root {str(self._data_root)!r}"
+            ) from None
+        return RunLog(
+            resolved_logs,
+            self._run_label,
+            secrets=self._secrets_to_redact,
+            clock=self._clock,
+        )
+
+    @property
+    def state_root(self) -> Path:
+        """Root for engine-owned mutable control state (namespaced when identified)."""
+        return self._state_root
+
+    def _apply_pipeline_id(self, pipeline_id: str) -> None:
+        """Attach/validate pipeline identity and re-root control state when needed."""
+        pipeline_id = _validate_pipeline_id(pipeline_id)
+        if self.pipeline_id is not None:
+            if self.pipeline_id != pipeline_id:
+                raise ValueError(
+                    f"pipeline identity mismatch: built {self.pipeline_id!r},"
+                    f" registered as {pipeline_id!r}"
+                )
+            return
+        self.pipeline_id = pipeline_id
+        self._state_root = self._compute_state_root()
+        self._config_store = None
+        if not self._explicit_logs_dir:
+            self._log.close()
+            self._log = self._make_log(None)
+
+    def register_dashboard_tab(self, tab: Any) -> Any:
+        """Register a per-pipeline custom DashboardTab (unique id and at most one default)."""
+        from eco_pipeline.dashboard.blocks import DashboardTab
+
+        if not isinstance(tab, DashboardTab):
+            raise ValueError("register_dashboard_tab expects a DashboardTab instance")
+        if tab.tab_id in self._dashboard_tabs:
+            raise ValueError(f"dashboard tab {tab.tab_id!r} already registered on this pipeline")
+        if tab.default and any(
+            getattr(existing, "default", False) for existing in self._dashboard_tabs.values()
+        ):
+            raise ValueError("at most one default dashboard tab may be registered")
+        self._dashboard_tabs[tab.tab_id] = tab
+        return tab
+
+    def dashboard_tab(self, tab_id: str) -> Any:
+        """Public lookup for a registered custom DashboardTab (fail-loud)."""
+        try:
+            return self._dashboard_tabs[tab_id]
+        except KeyError:
+            known = sorted(self._dashboard_tabs) or ["<none registered>"]
+            raise ValueError(f"unknown dashboard tab {tab_id!r}: registered: {known}") from None
+
+    @property
+    def dashboard_tabs(self) -> dict[str, Any]:
+        """Registered custom dashboard tabs keyed by id (snapshot)."""
+        return dict(self._dashboard_tabs)
 
     @property
     def log(self) -> RunLog:
@@ -724,7 +802,7 @@ class Pipeline:
 
     def _store(self) -> ConfigStore:
         if self._config_store is None:
-            self._config_store = ConfigStore(self._data_root, dev_mode=self._dev_mode)
+            self._config_store = ConfigStore(self._state_root, dev_mode=self._dev_mode)
         return self._config_store
 
     def _now_iso(self) -> str:
@@ -937,7 +1015,7 @@ class Pipeline:
         site = self.site_config
         salt = hashlib.sha256(f"{site.digest()}:{config.digest()}".encode()).hexdigest()
         return StepCache(
-            self._data_root,
+            self._state_root,
             dev_mode=self._dev_mode,
             step_name=step.name,
             salt=salt,

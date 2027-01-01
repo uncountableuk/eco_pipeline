@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ## [2027-01-01]
 
 ### Added
+- Multi-pipeline dashboard registry: public `DashboardApp`/`PipelineRegistration` config with slug/default validation, per-`(pipeline_id, dev_mode)` factory caching, clear per-pipeline construction errors, identity validation and legacy single-`Pipeline` auto-wrap as `default`.
+- `Pipeline(..., pipeline_id=...)` namespaces engine-owned control state under `pipelines/<id>/config|cache|logs[-dev]` (legacy paths unchanged when absent); shared data-root databases/`.dev_sandbox`/`.pipeline.lock` preserved.
+- CLI `--app` accepts `DashboardApp` factories plus global `--pipeline <id>` selection (required for multi-pipeline apps, optional for single/legacy apps).
+- Built-in web dashboard package (`eco_pipeline.dashboard`): stdlib `ThreadingHTTPServer` fixed route table, `/p/<pipeline_id>/...` scoped routes for tabs/images/actions/workflows/config/runs-live-panel/health/data/downloads/topology/mode/brand logo, global `/static` and `/healthz`, top-right pipeline switcher and shared lock pill.
+- Per-pipeline mode cookie (`eco_mode_<pipeline_id>`, path-scoped), config save/reset filtering (only values differing from code defaults persisted), workflow subprocess spawning under shared lock with 409 contention handling, and HTMX live RunLog panel.
+- Custom tab/UIBlock API (`DashboardTab`, `DashboardContext`, `ActionOutcome`, `DownloadItem`, `WorkflowActionBar`, `MetricGrid`, `ImageGallery`, `MarkdownBlock`, `DataTable`, `CopyableText`, `FileDownloadList`, `ExternalLinkBar`, `Callout`, `ActionForm`, `Section`, `RawHTML`) and four standard tabs (Workflows & Runs, Data Health, Tables & Files, Topology).
+- Governed `markdown-it-py>=3.0,<4.0` runtime dependency allowlisted solely in `dashboard/markdown_render.py` (two-tier AST `tests/test_dependency_guard.py`), SHA-256-pinned offline vendored browser assets (`VENDORED_ASSETS.json`, `scripts/vendor_dashboard_assets.sh`), and registered `DASHBOARD_ACTION_EXECUTED (INFO)` log code.
+- `doc/elt/dashboard.md` contracts; blueprint `006` updated to `IMPLEMENTED` in `v0.4.0`.
 - Portability baseline: cross-platform `PipelineLock` backend seam (`fcntl.flock` POSIX / `msvcrt.locking` Windows) with pipeline-id metadata, Python `>=3.12` metadata/docs and a 3.12/3.13/3.14 CI matrix.
 - Public extension seams: `LiveFetchable` protocol with legacy live-method compatibility adapter, `AssetResolver`/`AssetResolutionContext` protocol with `Pipeline.register_asset_resolver` and built-in resolvers, and provider-owned rclone address/flags contract (`GoogleDrive` keeps Drive options out of generic `RcloneSyncRunner`).
 - Built-in DAG lineage for `stage_raw` (auto-derived local source inputs) and `load_standard_tables` (`staged=[...]` inputs, target `Table`/`TableSet` outputs); newly created empty tables emit one initial 0-row `transform` receipt.
@@ -14,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Generic canonical `blueprints` skill defining blueprint lifecycle statuses (`DRAFT`, `INFORMATIONAL`, `IMPLEMENTED` with `**Implemented in:**`, `SUPERSEDED` with `**Superseded by:**`, `WITHDRAWN`), DRAFT-editability and `**Depends on:**` rules.
 - DRAFT blueprints `006-2027-01-multi_pipeline_dashboard_registry_and_switcher.md` (multi-pipeline dashboard registry/switcher/state isolation) and `007-2027-01-engine_portability_extensibility_and_lineage_hardening.md` (portability, extension seams, provider-neutral sync, DAG lineage, streaming/schema evolution and `start_of_year`); revised DRAFT `004` to depend on `006`; backfilled status headers across `001`–`005`.
 - `tests/test_blueprints.py` guards blueprint status/version/supersession/dependency metadata and same-repo blueprint filename references.
+
+### Changed
+- `PipelineLock` metadata already carries the owning `pipeline_id`; dashboard lock probing surfaces it in the shared busy pill.
 
 ## [2026-12-23] - v0.3.0
 

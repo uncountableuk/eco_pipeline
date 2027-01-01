@@ -88,5 +88,6 @@ those calls and is specified only here.
 | `transform-orchestrator.md` | Free-form mapping execution, validation, swap migration, scoped runs |
 | `media.md` | `media_index`, size-rolling archives, pending/backfill, `serve`, placeholders, retry |
 | `logging.md` | `RunLog`: JSONL, code registry (`<PROJECT>_*`), redaction, retention |
+| `dashboard.md` | Dashboard server, multi-pipeline registry/switcher, scoped routes, UIBlock kit |
 | `testing.md` | Seams, verification matrix, CI gates |
 | `consumer-guide.md` | Distribution, bootstrap assembly, skills contract, pinning |

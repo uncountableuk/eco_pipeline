@@ -67,7 +67,7 @@ def test_pyproject_public_metadata():
     assert re.fullmatch(r"\d+\.\d+\.\d+", project["version"])
     assert project["license"] == "MIT"
     assert project["requires-python"] == ">=3.12"
-    assert project["dependencies"] == []
+    assert project["dependencies"] == ["markdown-it-py>=3.0,<4.0"]
     assert project["readme"] == "README.md"
     assert "LICENSE" in project["license-files"]
     assert project["urls"] == {
@@ -78,6 +78,7 @@ def test_pyproject_public_metadata():
     package_data = data["tool"]["setuptools"]["package-data"]["eco_pipeline"]
     assert "py.typed" in package_data
     assert "schema.sql" in package_data
+    assert "dashboard/static/*" in package_data
 
 
 def test_license_and_py_typed_exist():
@@ -137,6 +138,8 @@ def test_public_docs_have_no_consumer_specific_references():
     """Public docs, blueprints, scripts and generic skills stay consumer-agnostic."""
     forbidden = ("glorious", "eastleach", "bradwell", "macaroni", "gcg-botanical", "gg_")
     gg_word = re.compile(r"\bgg\b")
+    vendored_assets = REPO_ROOT / "src" / "eco_pipeline" / "dashboard" / "static"
+    vendored_names = {"pico.min.css", "htmx.min.js", "mermaid.min.js"}
     targets = [REPO_ROOT / "README.md", REPO_ROOT / "CONTRIBUTING.md"]
     for directory in (
         REPO_ROOT / "doc",
@@ -148,6 +151,8 @@ def test_public_docs_have_no_consumer_specific_references():
             for path in sorted(directory.rglob("*")):
                 if not path.is_file() or "__pycache__" in path.parts or path.resolve() == SELF:
                     continue
+                if path.parent == vendored_assets and path.name in vendored_names:
+                    continue  # third-party minified assets are pinned by SHA-256 manifest
                 data = path.read_bytes()
                 if b"\0" in data[:1024]:
                     continue
