@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [2027-01-01]
+## [Unreleased]
+
+## [2027-01-01] - v0.4.0
 
 ### Added
 - Multi-pipeline dashboard registry: public `DashboardApp`/`PipelineRegistration` config with slug/default validation, per-`(pipeline_id, dev_mode)` factory caching, clear per-pipeline construction errors, identity validation and legacy single-`Pipeline` auto-wrap as `default`.
