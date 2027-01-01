@@ -365,6 +365,13 @@ class AssetResolver(Protocol):
     def touched_databases(self, asset: Any) -> Sequence[Any]: ...
 
 
+@runtime_checkable
+class ExternalLinkResolver(Protocol):
+    """Public identifier-to-URL extension seam registered on ``Pipeline``."""
+
+    def resolve_url(self, key: str, value: Any, *, dev_mode: bool = False) -> str | None: ...
+
+
 @dataclass(frozen=True)
 class RcloneAddress:
     """Provider-supplied rclone destination and address-scoped flags."""
@@ -431,6 +438,11 @@ class Clock(Protocol):
 class CloudProvider(EmitsRunLog, ABC):
     """Single-level provider ABC: two transports plus shared guards."""
 
+    def external_url(self, remote_id: str) -> str | None:
+        """Optional public URL for a remote folder/object id (provider-owned)."""
+        del remote_id
+        return None
+
     @abstractmethod
     def sync(
         self,
@@ -462,6 +474,7 @@ __all__ = [
     "Clock",
     "CloudProvider",
     "EmitsRunLog",
+    "ExternalLinkResolver",
     "FieldSpec",
     "FieldType",
     "FileSource",

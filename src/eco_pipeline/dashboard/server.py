@@ -53,6 +53,7 @@ STATIC_FILES = frozenset(
 )
 MAX_BODY_BYTES = 1_000_000
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_RUN_ONLY_KEYS = frozenset({"no_cache", "strict_quarantine"})
 _PID = r"([a-z0-9][a-z0-9_-]*)"
 _SLUG = r"([a-z0-9][a-z0-9_-]*)"
 _PATH_PART = r"([A-Za-z0-9_.-]+)"
@@ -966,7 +967,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         stored = pipeline._store().raw_values()
         try:
             for key, values in form.items():
-                if not key or not values:
+                if not key or not values or key in _RUN_ONLY_KEYS:
                     continue
                 raw = values[-1]
                 targets = pipeline._parse_config_keys({key: raw}, list(pipeline.steps.values()))

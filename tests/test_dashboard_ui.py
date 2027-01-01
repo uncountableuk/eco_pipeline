@@ -89,6 +89,10 @@ def test_markdown_renderer_gfm_mermaid_and_escaping():
     assert "<script>" not in rendered
     assert "&lt;script&gt;" in rendered
     assert render_markdown("") == ""
+    links = render_markdown("[Docs](https://example.test/x) and a<br>b")
+    assert 'href="https://example.test/x"' in links
+    assert 'target="_blank"' in links and 'rel="noopener noreferrer"' in links
+    assert "a<br>b" in links and "&lt;br&gt;" not in links
 
 
 def test_ui_block_validation_and_conversion():
@@ -119,6 +123,8 @@ def test_ui_block_validation_and_conversion():
     assert isinstance(bar.shortcuts, tuple)
     table = DataTable(["a"], [[1], (2,)], empty_message="none")
     assert table.rows == ((1,), (2,))
+    mapping_table = DataTable(["a", "b"], [{"b": 2, "a": 1}, {"a": 3}])
+    assert mapping_table.rows == ((1, 2), (3, None))
     section = Section("S", [Callout("info", "T")], collapsible=True)
     assert isinstance(section.blocks, tuple)
     outcome = ActionOutcome(blocks=[Callout("ok", "Done")])  # type: ignore[arg-type]
@@ -166,10 +172,15 @@ def test_dashboard_tab_validation_and_pipeline_registration(tmp_path):
 def test_render_config_field_all_types_and_render_blocks(tmp_path):
     pipe = _pipe(tmp_path)
     ctx = DashboardContext(pipe, dev_mode=False)
-    assert "required" in render_config_field(
+    required_html = render_config_field(
         ConfigField("name", "str", required=True, description="help"), "x"
     )
+    assert "required" in required_html
     assert "help" in render_config_field(ConfigField("name", "str", description="help"), "x")
+    prefixed = render_config_field(ConfigField("name", "str"), "x", dom_id="wf-demo-name")
+    assert 'id="wf-demo-name"' in prefixed
+    assert 'for="wf-demo-name"' in prefixed
+    assert 'name="name"' in prefixed
     assert 'type="number"' in render_config_field(ConfigField("n", "int"), 3)
     assert 'step="any"' in render_config_field(ConfigField("f", "float"), 1.5)
     assert 'type="date"' in render_config_field(ConfigField("d", "date"), "2026-01-01")
@@ -210,6 +221,7 @@ def test_render_config_field_all_types_and_render_blocks(tmp_path):
     assert "&lt;1&gt;" in html
     assert "sub" in html
     assert "/p/demo/images/tab/img" in html and "full-width" in html
+    assert "eco-image-download" in html and "download=" in html
     assert "<strong>bold</strong>" in html
     assert "&lt;cell&gt;" in html
     assert "empty" in html
@@ -384,11 +396,122 @@ def test_standard_views_empty_pipeline(tmp_path):
     topology = render_topology(ctx, pipeline_id="demo", lock_meta=None)
     assert "Demo &lt;Org&gt;" in topology
     assert "limit" in topology
+    assert topology.count("Site rules") == 1
     live = render_live_panel(ctx, pipeline_id="demo", lock_meta=None)
     assert 'hx-trigger="every 2s"' in live
     assert "Idle" in live
     assert "No run log records yet." in live
     assert "No active progress." in live
+
+
+def test_render_workflows_unique_dom_ids_and_shared_save_form(tmp_path):
+    import re
+
+    pipe = _pipe(tmp_path)
+    field = ConfigField("shared", "str", default="x")
+    pipe.register_workflow(
+        Workflow("one", [Step("one", {}, {}, lambda config: None, config={"shared": field})])
+    )
+    pipe.register_workflow(
+        Workflow("two", [Step("two", {}, {}, lambda config: None, config={"shared": field})])
+    )
+    ctx = DashboardContext(pipe, dev_mode=False)
+    rendered = render_workflows(ctx, pipeline_id="demo", lock_meta=None)
+    ids = re.findall(r'id="([^"]+)"', rendered)
+    assert len(ids) == len(set(ids))
+    assert 'id="wf-one-shared"' in rendered
+    assert 'id="wf-two-shared"' in rendered
+    assert rendered.count('name="shared"') == 2
+    assert 'formaction="/p/demo/config"' in rendered
+    assert 'class="eco-btn primary"' in rendered
+    assert "eco-workflow-list" in rendered
+    assert 'class="eco-disclosure eco-workflow-section"' in rendered
+    for title in (
+        "Synced CloudFolder roots",
+        "External prerequisites",
+        "Configuration",
+        "Topology",
+        "Steps",
+        "Asset details",
+    ):
+        assert f"<summary>{title}</summary>" in rendered
+    assert '<details class="eco-disclosure eco-workflow-section" open' not in rendered
+
+
+def test_render_topology_links_rules_tables_and_folders_dev_prod(tmp_path):
+    from eco_pipeline.interfaces import FieldSpec
+
+    class _LinkProvider:
+        def sync(self, *args, **kwargs):
+            del args, kwargs
+
+        def delete_remote(self, *args, **kwargs):
+            del args, kwargs
+
+        def list_remote_files(self, remote_id, rel_dir):
+            del remote_id, rel_dir
+            return []
+
+        def external_url(self, remote_id):
+            return f"https://folders.example/{remote_id}"
+
+    def build(dev_mode):
+        pipe = Pipeline(tmp_path / ("dev" if dev_mode else "prod"), dev_mode=dev_mode)
+        pipe.register_site_config(
+            SiteConfig(
+                org_name="Demo",
+                client_repo="demo/org",
+                rules={
+                    "master_spreadsheet_id": "sheet-master",
+                    "summary_spreadsheet_id": "sheet-summary",
+                    "limit": 2,
+                },
+            )
+        )
+        pipe.register_cloud_folder(
+            _LinkProvider(),
+            "gdrive",
+            "prod-folder",
+            dev_remote_id="dev-folder",
+        )
+        db = pipe.register_database("records", db_id="primary")
+        ts = db.register_tableset("field")
+        table = ts.register_table("items", schema=[FieldSpec("id", "str", pk=True)])
+        pipe.register_workflow(
+            Workflow("files", [Step("files", {"items": table}, {}, lambda items: None)])
+        )
+        return pipe
+
+    prod = build(False)
+    prod_html = render_topology(
+        DashboardContext(prod, dev_mode=False), pipeline_id="demo", lock_meta=None
+    )
+    assert prod_html.count("Site rules") == 1
+    sheets_prefix = "https://docs.google.com/" + "spreadsheets/d/"
+    assert f"{sheets_prefix}sheet-master/edit" in prod_html
+    assert f"{sheets_prefix}sheet-summary/edit" in prod_html
+    assert "https://folders.example/prod-folder" in prod_html
+    assert "/p/demo/data?db=records" in prod_html
+    assert "table=items" in prod_html
+    assert 'target="_blank"' in prod_html
+
+    dev = build(True)
+    dev_html = render_topology(
+        DashboardContext(dev, dev_mode=True), pipeline_id="demo", lock_meta=None
+    )
+    assert "https://folders.example/dev-folder" in dev_html
+    assert "https://folders.example/prod-folder" not in dev_html
+
+
+def test_mapping_table_renders_in_column_order(tmp_path):
+    pipe = _pipe(tmp_path)
+    ctx = DashboardContext(pipe, dev_mode=False)
+    rendered = render_blocks(
+        [DataTable(["a", "b"], [{"b": 2, "a": 1}])],
+        ctx,
+        pipeline_id="demo",
+    )
+    assert "<td>1</td><td>2</td>" in rendered
 
 
 def test_dashboard_main_parser_and_invalid_app(tmp_path, monkeypatch, capsys):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -184,7 +185,11 @@ def _build_pipeline(
     site_kwargs: dict[str, Any] = {
         "org_name": "Meadow Trust",
         "client_repo": "meadow/trust-data",
-        "rules": {"min_individuals": 3, "note": "<b>raw</b>"},
+        "rules": {
+            "min_individuals": 3,
+            "note": "<b>raw</b>",
+            "master_spreadsheet_id": "sheet-123",
+        },
     }
     if name == "alpha":
         site_kwargs.update(
@@ -338,7 +343,10 @@ def test_dashboard_root_switcher_scoped_routes_and_404s(dashboard):
     assert client.request("GET", "/p/beta/tabs/overview").status == 404
     assert client.request("GET", "/p/alpha/tabs/missing").status == 404
     assert client.request("GET", "/p/alpha/images/overview/missing").status == 404
-    assert client.request("GET", "/p/alpha/not-a-route").status == 404
+    missing_route = client.request("GET", "/p/alpha/not-a-route")
+    assert missing_route.status == 404
+    assert "eco-error-card" in missing_route.text
+    assert 'href="/"' in missing_route.text
     assert client.request("GET", "/static/missing.js").status == 404
 
     healthz = client.request("GET", "/healthz")
@@ -358,6 +366,14 @@ def test_dashboard_root_switcher_scoped_routes_and_404s(dashboard):
     assert "Save Defaults" in alpha_workflows.text
     assert "Reset Defaults" in alpha_workflows.text
     assert 'data-confirm="Run workflow report in PRODUCTION?"' in alpha_workflows.text
+    assert 'data-theme="light"' in alpha_workflows.text
+    assert "eco-skip-link" in alpha_workflows.text
+    assert 'aria-current="page"' in alpha_workflows.text
+    assert "https://github.com/meadow/trust-data" in alpha_workflows.text
+    assert 'formaction="/p/alpha/config"' in alpha_workflows.text
+    workflow_ids = re.findall(r'id="([^"]+)"', alpha_workflows.text)
+    assert len(workflow_ids) == len(set(workflow_ids))
+    assert alpha_workflows.text.count('name="label"') == 1
 
     beta_workflows = client.request("GET", "/p/beta/workflows")
     assert beta_workflows.status == 200
@@ -390,9 +406,13 @@ def test_dashboard_root_switcher_scoped_routes_and_404s(dashboard):
     topology_beta = client.request("GET", "/p/beta/topology")
     assert topology_beta.status == 200
     assert "/p/alpha/topology" in topology_beta.text
-    assert "Site rules" in topology_beta.text
+    assert topology_beta.text.count("Site rules") == 1
     assert "<b>raw</b>" not in topology_beta.text
     assert "&lt;b&gt;raw&lt;/b&gt;" in topology_beta.text
+    sheets_prefix = "https://docs.google.com/" + "spreadsheets/d/"
+    assert f"{sheets_prefix}sheet-123/edit" in topology_beta.text
+    assert "/p/beta/data?db=primary" in topology_beta.text
+    assert "table=items" in topology_beta.text
 
     static = client.request("GET", "/static/pico.min.css")
     assert static.status == 200
@@ -468,6 +488,16 @@ def test_dashboard_config_isolation_default_filtering_and_reset(dashboard):
     assert "Saved 1 config value(s)." in saved.text
     assert "changed" in client.request("GET", "/p/alpha/workflows").text
     assert "hello" in client.request("GET", "/p/beta/workflows").text
+
+    # Save Defaults shares the workflow form with Run Now; run-only flags are ignored.
+    with_flags = client.post(
+        "/p/alpha/config",
+        [("label", "flagged"), ("no_cache", "true"), ("strict_quarantine", "true")],
+    )
+    assert with_flags.status == 200
+    assert "Saved 1 config value(s)." in with_flags.text
+    client.post("/p/alpha/config/reset", {"all": "true"})
+    client.post("/p/alpha/config", {"label": "changed"})
 
     alpha_conn = sqlite3.connect(
         str(data_root / "pipelines" / "alpha" / "config" / "pipeline_config.sqlite")

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
+from eco_pipeline.links import GoogleSheetsLinkResolver, is_safe_external_url
 from eco_pipeline.steps import Step
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_]")
+
+# Fallback used for legacy introspection objects without a Pipeline resolver chain.
+_DEFAULT_LINK_RESOLVER = GoogleSheetsLinkResolver()
 
 
 def _mermaid_id(raw: str) -> str:
@@ -61,6 +65,78 @@ def _code_default(field_spec: Any) -> str:
     if isinstance(field_spec.default, tuple):
         return ", ".join(str(item) for item in field_spec.default)
     return str(field_spec.default)
+
+
+def _resolve_rule_url(pipeline: Any, key: str, value: Any, *, dev_mode: bool) -> str | None:
+    resolver = getattr(pipeline, "resolve_external_url", None)
+    url: Any = None
+    if callable(resolver):
+        try:
+            url = resolver(key, value, dev_mode=dev_mode)
+        except Exception:
+            url = None
+    if not is_safe_external_url(url):
+        try:
+            url = _DEFAULT_LINK_RESOLVER.resolve_url(key, value, dev_mode=dev_mode)
+        except Exception:
+            url = None
+    return str(url) if is_safe_external_url(url) else None
+
+
+def _folder_name(folder: Any, dev_mode: bool) -> str:
+    local_dir_for = getattr(folder, "local_dir_for", None)
+    local_dir = (
+        local_dir_for(dev_mode) if callable(local_dir_for) else getattr(folder, "local_dir", "")
+    )
+    return Path(local_dir).name
+
+
+def _folder_remote_id(folder: Any, dev_mode: bool) -> str:
+    remote_id_for = getattr(folder, "remote_id_for", None)
+    if callable(remote_id_for):
+        value = remote_id_for(dev_mode)
+        if value:
+            return str(value)
+    value = getattr(folder, "remote_id", "")
+    return str(value) if value else ""
+
+
+def _folder_markdown_label(folder: Any, dev_mode: bool) -> str:
+    name = _folder_name(folder, dev_mode)
+    url: Any = None
+    url_method = getattr(folder, "external_url", None)
+    if callable(url_method):
+        try:
+            url = url_method(dev_mode=dev_mode)
+        except TypeError:
+            url = url_method()
+    if is_safe_external_url(url):
+        return f"[`{name}`]({url})"
+    return f"`{name}`"
+
+
+def _table_database_name(table: Any) -> str:
+    tableset = getattr(table, "tableset", None)
+    database = getattr(tableset, "database", None)
+    return str(getattr(database, "name", "") or "")
+
+
+def _table_markdown_label(table: Any, dashboard_base: str | None) -> str:
+    name = str(getattr(table, "name", ""))
+    db_name = _table_database_name(table)
+    if dashboard_base and db_name:
+        query = urlencode({"db": db_name, "table": name})
+        return f"[`{name}`]({dashboard_base}/data?{query})"
+    return f"`{name}`"
+
+
+def _database_markdown_label(database: Any, dashboard_base: str | None) -> str:
+    name = str(getattr(database, "name", ""))
+    db_id = str(getattr(database, "db_id", ""))
+    if dashboard_base:
+        query = urlencode({"db": name})
+        return f"[`{name}`]({dashboard_base}/data?{query}) (`{db_id}`)"
+    return f"`{name}` (`{db_id}`)"
 
 
 def describe_step(step: Step) -> str:
@@ -144,8 +220,8 @@ def _mermaid_workflow(workflow: Any, *, pipeline: Any = None, dev_mode: bool = F
             subgraphs.setdefault(group, []).append(mid)
     if pipeline is not None:
         for folder in getattr(pipeline, "cloud_folders", []):
-            gid = _mermaid_id(f"folder_{Path(folder.local_dir).name}")
-            label = f"CloudFolder: {Path(folder.local_dir).name}"
+            gid = _mermaid_id(f"folder_{_folder_name(folder, dev_mode)}")
+            label = f"CloudFolder: {_folder_name(folder, dev_mode)}"
             nodes[gid] = label
             subgraphs.setdefault("folders", []).append(gid)
     for group, members in subgraphs.items():
@@ -155,10 +231,13 @@ def _mermaid_workflow(workflow: Any, *, pipeline: Any = None, dev_mode: bool = F
         lines.append("  end")
     for index, step in enumerate(workflow.steps, start=1):
         step_id = _mermaid_id(f"step_{step.name}")
+        # Avoid ordered-list markdown labels ("1. name") that Mermaid renders as
+        # "Unsupported markdown: list" in edge annotations.
+        edge_label = f"{index} {step.name}"
         for asset in step.inputs.values():
-            edges.append(f"  {_mermaid_id(_asset_id(asset))} -->|{index}. {step.name}| {step_id}")
+            edges.append(f"  {_mermaid_id(_asset_id(asset))} -->|{edge_label}| {step_id}")
         for asset in step.outputs.values():
-            edges.append(f"  {step_id} -->|{index}. {step.name}| {_mermaid_id(_asset_id(asset))}")
+            edges.append(f"  {step_id} -->|{edge_label}| {_mermaid_id(_asset_id(asset))}")
     lines.extend(edges)
     return "\n".join(lines)
 
@@ -199,10 +278,9 @@ def describe_workflow(
     lines.append("")
     if folders:
         for folder in folders:
-            lines.append(
-                f"- `{Path(folder.local_dir).name}` -> `{folder.remote_id}`"
-                f" (sync `{folder.sync_type}`)"
-            )
+            label = _folder_markdown_label(folder, dev_mode)
+            remote_id = _folder_remote_id(folder, dev_mode)
+            lines.append(f"- {label} -> `{remote_id}` (sync `{folder.sync_type}`)")
     else:
         lines.append("_No CloudFolders registered._")
     lines.append("")
@@ -218,36 +296,20 @@ def describe_workflow(
     lines.append("## Configuration")
     lines.append("")
     schema = workflow.config_schema()
-    persisted: Mapping[tuple[str, str], Any] = {}
-    if pipeline is not None and hasattr(pipeline, "_store"):
-        try:
-            persisted = pipeline._store().raw_values()
-        except Exception:
-            persisted = {}
     if schema:
         lines.extend(
             [
-                "| Key | Type | Required | Code default | Persisted | Effective |"
-                " Choices | Description |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Field | Description | Code default | Used by Step |",
+                "| --- | --- | --- | --- |",
             ]
         )
         for key, (field_spec, owners) in schema.items():
-            saved_parts = []
-            effective_parts = []
-            for owner in owners:
-                saved = persisted.get((owner, key), "<unset>")
-                if saved != "<unset>":
-                    saved_parts.append(f"{owner}={saved}")
-                effective_parts.append(f"{owner}={_code_default(field_spec)}")
-            choices = ", ".join(str(choice) for choice in field_spec.choices or ())
+            display_key = f"{key} *" if field_spec.required else key
+            field_cell = f"{_escape_cell(display_key)}<br>{_escape_cell(field_spec.type)}"
+            used_by = ", ".join(f"`{owner}`" for owner in owners)
             lines.append(
-                f"| {_escape_cell(key)} | {field_spec.type} |"
-                f" {'yes *' if field_spec.required else 'no'} |"
-                f" {_escape_cell(_code_default(field_spec))} |"
-                f" {_escape_cell(', '.join(saved_parts) or '-')} |"
-                f" {_escape_cell(', '.join(effective_parts))} |"
-                f" {_escape_cell(choices)} | {_escape_cell(field_spec.description)} |"
+                f"| {field_cell} | {_escape_cell(field_spec.description)} |"
+                f" {_escape_cell(_code_default(field_spec))} | {_escape_cell(used_by)} |"
             )
     else:
         lines.append("_No config fields._")
@@ -262,7 +324,7 @@ def describe_workflow(
     lines.append("")
     lines.extend(
         [
-            "| # | Step | Inputs | Outputs | Config keys | Description |",
+            "| # | Step | Description | Inputs | Outputs | Config keys |",
             "| --- | --- | --- | --- | --- | --- |",
         ]
     )
@@ -271,8 +333,8 @@ def describe_workflow(
         outputs = ", ".join(f"`{name}`" for name in step.outputs) or "-"
         keys = ", ".join(f"`{key}`" for key in step.config) or "-"
         lines.append(
-            f"| {index} | `{step.name}` | {inputs} | {outputs} | {keys} |"
-            f" {_escape_cell(step.description)} |"
+            f"| {index} | `{step.name}` | {_escape_cell(step.description)} |"
+            f" {inputs} | {outputs} | {keys} |"
         )
     lines.append("")
     lines.append("## Asset details")
@@ -289,7 +351,12 @@ def describe_workflow(
     return "\n".join(lines).rstrip()
 
 
-def describe_pipeline(pipeline: Any, *, dev_mode: bool | None = None) -> str:
+def describe_pipeline(
+    pipeline: Any,
+    *,
+    dev_mode: bool | None = None,
+    dashboard_base: str | None = None,
+) -> str:
     """Markdown identity header, inventory, master diagram and workflow summaries."""
     effective_dev = pipeline.dev_mode if dev_mode is None else bool(dev_mode)
     site = pipeline.site_config
@@ -304,7 +371,9 @@ def describe_pipeline(pipeline: Any, *, dev_mode: bool | None = None) -> str:
     if site.rules:
         lines.extend(["| Rule | Value |", "| --- | --- |"])
         for key, value in sorted(site.rules.items()):
-            lines.append(f"| `{key}` | {_escape_cell(value)} |")
+            url = _resolve_rule_url(pipeline, key, value, dev_mode=effective_dev)
+            value_cell = f"[{_escape_cell(value)}]({url})" if url else _escape_cell(value)
+            lines.append(f"| `{key}` | {value_cell} |")
     else:
         lines.append("_No site rules._")
     lines.append("")
@@ -315,18 +384,40 @@ def describe_pipeline(pipeline: Any, *, dev_mode: bool | None = None) -> str:
     folders = pipeline.cloud_folders
     if folders:
         for folder in folders:
-            lines.append(
-                f"- `{Path(folder.local_dir).name}` -> `{folder.remote_id}`"
-                f" (sync `{folder.sync_type}`)"
-            )
+            label = _folder_markdown_label(folder, effective_dev)
+            remote_id = _folder_remote_id(folder, effective_dev)
+            lines.append(f"- {label} -> `{remote_id}` (sync `{folder.sync_type}`)")
     else:
         lines.append("_None_")
     lines.append("")
-    lines.append("### Databases & TableSets")
+    lines.append("### Databases & tables")
     lines.append("")
-    for db in getattr(pipeline, "databases", {}).values():
-        lines.append(db.describe_markdown(dev_mode=effective_dev))
-        lines.append("")
+    databases = list(getattr(pipeline, "databases", {}).values())
+    if databases:
+        lines.extend(
+            [
+                "| Database | Table | Columns | Publish to GitHub |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for database in databases:
+            db_label = _database_markdown_label(database, dashboard_base)
+            publish = bool(getattr(database, "publish_to_github", False))
+            tables: list[Any] = []
+            for tableset in getattr(database, "tablesets", {}).values():
+                tables.extend(getattr(tableset, "tables", {}).values())
+            if tables:
+                for table in tables:
+                    table_label = _table_markdown_label(table, dashboard_base)
+                    column_count = len(getattr(table, "spec", []))
+                    lines.append(
+                        f"| {db_label} | {table_label} | {column_count} columns | `{publish}` |"
+                    )
+            else:
+                lines.append(f"| {db_label} | _No tables_ | - | `{publish}` |")
+    else:
+        lines.append("_No databases registered._")
+    lines.append("")
     lines.append("### Media archives")
     lines.append("")
     archives = list(getattr(pipeline, "_archives", {}).values())
@@ -361,8 +452,10 @@ def describe_pipeline(pipeline: Any, *, dev_mode: bool | None = None) -> str:
                 lines.append(f'  {t_id}["Table: {_escape_cell(table.name)}"]')
                 lines.append(f"  {ts_id} --> {t_id}")
     for folder in folders:
-        f_id = _mermaid_id(f"folder_{Path(folder.local_dir).name}")
-        lines.append(f'  {f_id}["CloudFolder: {_escape_cell(Path(folder.local_dir).name)}"]')
+        f_id = _mermaid_id(f"folder_{_folder_name(folder, effective_dev)}")
+        lines.append(
+            f'  {f_id}["CloudFolder: {_escape_cell(_folder_name(folder, effective_dev))}"]'
+        )
     lines.append("```")
     lines.append("")
     lines.append("## Workflows")
@@ -376,7 +469,7 @@ def describe_pipeline(pipeline: Any, *, dev_mode: bool | None = None) -> str:
     return "\n".join(lines).rstrip()
 
 
-def describe_pipeline_asset_method(pipeline: Any, *, dev_mode: bool = False) -> str:
+def describe_pipeline_asset_method(pipeline: Any, *, dev_mode: bool | None = None) -> str:
     return describe_pipeline(pipeline, dev_mode=dev_mode)
 
 

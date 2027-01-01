@@ -168,15 +168,22 @@ class MarkdownBlock(UIBlock):
 
 @dataclass(frozen=True)
 class DataTable(UIBlock):
-    """Styled HTML table built from explicit columns and rows."""
+    """Styled HTML table built from explicit columns and sequence or mapping rows."""
 
     columns: Sequence[str]
-    rows: Sequence[Sequence[Any]]
+    rows: Sequence[Sequence[Any] | Mapping[str, Any]]
     empty_message: str = "No records."
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "columns", tuple(self.columns))
-        object.__setattr__(self, "rows", tuple(tuple(row) for row in self.rows))
+        columns = tuple(self.columns)
+        object.__setattr__(self, "columns", columns)
+        normalised: list[tuple[Any, ...]] = []
+        for row in self.rows:
+            if isinstance(row, Mapping):
+                normalised.append(tuple(row.get(column) for column in columns))
+            else:
+                normalised.append(tuple(row))
+        object.__setattr__(self, "rows", tuple(normalised))
 
 
 @dataclass(frozen=True)

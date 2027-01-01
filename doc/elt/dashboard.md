@@ -164,9 +164,40 @@ and returns `409` when the shared lock is held. Executed actions emit
 UIBlock catalogue: `WorkflowActionBar`/`WorkflowShortcut`, `MetricGrid`/
 `Metric`, `ImageGallery`/`ImageCard`, `MarkdownBlock`, `DataTable`,
 `CopyableText`, `FileDownloadList`/`DownloadItem`, `ExternalLinkBar`,
-`Callout`, `ActionForm`, `Section`, `RawHTML`. `MarkdownBlock` renders GFM
-tables and turns fenced `mermaid` blocks into browser-rendered diagrams
-(`html=False`, mermaid security level `strict`).
+`Callout`, `ActionForm`, `Section`, `RawHTML`. `DataTable` accepts sequence
+or mapping rows (mappings are projected onto the declared columns);
+`ImageCard` exposes a download link beside click-to-zoom. `MarkdownBlock`
+renders GFM tables and turns fenced `mermaid` blocks into browser-rendered
+diagrams (`html=False`, mermaid security level `strict`).
+
+## UI & accessibility notes
+
+The dashboard ships a compact light theme driven by
+`SiteConfig.primary_color`/`accent_color` (defaults: forest green), a sticky
+branded topbar with pipeline switcher, mode badge/confirmation and lock pill,
+an environment banner, a keyboard skip link, responsive card layouts and
+reduced-motion support. All styling and client behaviour stay in the pinned
+offline static assets (`dashboard.css`, `dashboard.js`); no CDN or new
+dependency is required.
+
+Each workflow exposes one form carrying its typed config fields (unique DOM
+ids prefixed per workflow), with **Run Now** and **Save Defaults**
+(`formaction` to `/config`) plus a separate **Reset Defaults** form. `/config`
+ignores run-only flags (`no_cache`, `strict_quarantine`), persists only values
+differing from code defaults, and the production confirmations are applied to
+run/save/reset/action mutations. Tables & Files groups large download lists by
+asset under collapsible disclosures; every generated heading, value and error
+message remains HTML-escaped.
+
+Workflow detail sections (cloud roots, prerequisites, configuration, topology,
+steps, asset details) render as individual disclosures, collapsed by default.
+The Topology tab keeps Site rules once inside the architecture document, links
+spreadsheet IDs via registered `ExternalLinkResolver`s and cloud folders via
+`CloudProvider.external_url` (honouring dev/prod remote ids), and lists
+database tables in an inventory table linked to the Tables & Files browser.
+Configuration tables show field name (`*` required, type underneath),
+description, code default and owning steps; step tables place the description
+next to the step name.
 
 ## Dependency & vendored-asset governance
 

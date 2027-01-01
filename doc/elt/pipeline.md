@@ -96,6 +96,10 @@ See also: `interfaces.md` (canonical surface) · `tables.md` (TableSet/Table lif
   ephemeral_outputs=..., strict_quarantine=..., summary_out=...)` run the
   six-phase lifecycle (lock, boundary sync, prerequisites, deferred writes,
   guarded publish + folder push + keep-manifest pruning, log flush).
-- `pipe.describe(dev_mode=...)` emits deterministic Markdown + Mermaid
-  topology; `python -m eco_pipeline.cli` exposes `run`, `config`, and
-  `describe`.
+- `pipe.describe(dev_mode=..., dashboard_base=...)` emits deterministic
+  Markdown + Mermaid topology; `python -m eco_pipeline.cli` exposes `run`,
+  `config`, and `describe`. Site-rule identifiers resolve to clickable
+  external URLs through `pipe.register_link_resolver(...)` /
+  `pipe.resolve_external_url(...)` (built-in `GoogleSheetsLinkResolver` for
+  `*spreadsheet_id`/`*sheet_id` rules); cloud folders link through the
+  provider's `external_url(remote_id)` and honour dev/prod remote ids.
