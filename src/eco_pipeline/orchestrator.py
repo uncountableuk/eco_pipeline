@@ -479,6 +479,7 @@ def run_table_transform(
     """
     if on_schema_drift not in ("fail", "migrate"):
         raise ValueError(f"unknown on_schema_drift {on_schema_drift!r}")
+    existed_before = _live_signature(conn, table_id) is not None
     if on_schema_drift == "migrate":
         migration = migrate_standard_table(conn, table_id, spec)
     else:
@@ -865,8 +866,11 @@ def run_table_transform(
         ).fetchone()
         is not None
     )
-    if not reconciled and _normalise_for_compare(proposed) == _normalise_for_compare(
-        read_standard_rows(conn, table_id, spec)
+    if (
+        not reconciled
+        and existed_before
+        and _normalise_for_compare(proposed)
+        == _normalise_for_compare(read_standard_rows(conn, table_id, spec))
     ):
         return BatchReport(batch_id=None, kind="transform", tables_affected=[table_id])
 

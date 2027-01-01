@@ -15,8 +15,8 @@ from typing import Any
 
 from eco_pipeline.config import ConfigField, ConfigSpec, StepConfig
 from eco_pipeline.database import Database, RawSlice, RawSliceHandle
-from eco_pipeline.folders import LocalDir
-from eco_pipeline.interfaces import LiveFetchable
+from eco_pipeline.folders import LocalDir, LocalFile
+from eco_pipeline.interfaces import CSVFile, JSONFile, LiveFetchable, ZippedCSV
 from eco_pipeline.tables import TableSet
 
 StepMetrics = Mapping[str, int | float | str | bool]
@@ -335,6 +335,50 @@ def _normalize_table_selection(tables: Any) -> tuple[list[Any], Any]:
     return table_list, database
 
 
+def _source_local_asset(source: Any) -> LocalFile | LocalDir | None:
+    """Best-effort public LocalFile/LocalDir asset referenced by a FileSource."""
+    direct = getattr(source, "local_asset", None)
+    if isinstance(direct, (LocalFile, LocalDir)):
+        return direct
+    file_asset = getattr(source, "file_asset", None)
+    if isinstance(file_asset, (LocalFile, LocalDir)):
+        return file_asset
+    folder = getattr(source, "folder", None)
+    if folder is None:
+        return None
+    try:
+        if isinstance(source, ZippedCSV):
+            if source.zip_dir is not None:
+                return LocalDir(str(source.zip_dir), folder=folder)
+            if source.zip_file:
+                return LocalFile(str(source.zip_file), folder=folder)
+            return None
+        if isinstance(source, (CSVFile, JSONFile)):
+            return LocalFile(str(source.path), folder=folder)
+    except ValueError:
+        return None
+    return None
+
+
+def _stage_raw_inputs(table_list: Sequence[Any]) -> dict[str, Any]:
+    inputs: dict[str, Any] = {}
+    seen: set[str] = set()
+    for table in table_list:
+        ordered_sources = getattr(table, "ordered_sources", None)
+        if not callable(ordered_sources):
+            continue
+        for bound in ordered_sources():
+            asset = _source_local_asset(getattr(bound, "source", None))
+            if asset is None:
+                continue
+            key = asset.asset_id
+            if key in seen:
+                continue
+            seen.add(key)
+            inputs[f"source_{len(inputs)}"] = asset
+    return inputs
+
+
 def stage_raw(
     name: str,
     *,
@@ -344,8 +388,9 @@ def stage_raw(
     """Network-free raw staging from archive/JSON files already on disk."""
     table_list, database = _normalize_table_selection(tables)
     slice_asset = RawSlice(f"{name}-raw", tables=table_list, database=database)
+    inputs = _stage_raw_inputs(table_list)
 
-    def _run(raw: RawSliceHandle) -> StepMetrics:
+    def _run(raw: RawSliceHandle, **_: Any) -> StepMetrics:
         metrics = raw.stage_raw(frozen_only=frozen_only)
         return {
             key: value
@@ -355,7 +400,7 @@ def stage_raw(
 
     return Step(
         name=name,
-        inputs={},
+        inputs=inputs,
         outputs={"raw": slice_asset},
         fn=_run,
         description="Stage raw rows from already-staged files (network-free)",
@@ -394,12 +439,41 @@ def load_standard_tables(
     *,
     database: Any,
     tables: Sequence[Any] | None = None,
+    staged: RawSlice | Sequence[RawSlice] = (),
 ) -> Step:
     """Project staged raw rows into standard tables via the orchestrator."""
     selected_tables, db = _select_database_tables(database, tables)
     slice_asset = RawSlice(f"{name}-standard", tables=selected_tables, database=db)
+    if isinstance(staged, RawSlice):
+        staged_assets: tuple[RawSlice, ...] = (staged,)
+    elif isinstance(staged, Sequence) and not isinstance(staged, (str, bytes)):
+        staged_assets = tuple(staged)
+    else:
+        raise ValueError("staged must be a RawSlice or sequence of RawSlice assets")
+    if any(not isinstance(item, RawSlice) for item in staged_assets):
+        raise ValueError("staged must be a RawSlice or sequence of RawSlice assets")
+    inputs: dict[str, Any] = {}
+    for index, asset in enumerate(staged_assets):
+        key = "staged" if len(staged_assets) == 1 else f"staged_{index}"
+        inputs[key] = asset
 
-    def _run(raw: RawSliceHandle) -> StepMetrics:
+    outputs: dict[str, Any] = {"raw": slice_asset}
+    seen_tablesets: set[str] = set()
+    for table in selected_tables:
+        tableset = getattr(table, "tableset", None)
+        if tableset is None:
+            continue
+        tableset_id = getattr(tableset, "asset_id", None)
+        if isinstance(tableset_id, str) and tableset_id not in seen_tablesets:
+            seen_tablesets.add(tableset_id)
+            key = "tableset" if len(seen_tablesets) == 1 else f"tableset_{len(seen_tablesets)}"
+            outputs[key] = tableset
+        table_key = f"table_{getattr(table, 'name', len(outputs))}"
+        if table_key in outputs:
+            table_key = f"{table_key}_{len(outputs)}"
+        outputs[table_key] = table
+
+    def _run(raw: RawSliceHandle, **_: Any) -> StepMetrics:
         metrics = raw.load_standard_tables()
         return {
             key: value
@@ -409,8 +483,8 @@ def load_standard_tables(
 
     return Step(
         name=name,
-        inputs={},
-        outputs={"raw": slice_asset},
+        inputs=inputs,
+        outputs=outputs,
         fn=_run,
         description="Project staged raw rows into standard tables",
     )
