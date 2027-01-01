@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from eco_pipeline.codes import DEFAULT_REDACT_KEY_PATTERNS
 
@@ -64,11 +64,18 @@ def _validate_config_key(key: str, *, what: str) -> None:
         )
 
 
-def _resolve_today(clock: Any | None) -> str:
+def _clock_date(clock: Any | None) -> date:
     if clock is not None and callable(getattr(clock, "utcnow", None)):
-        resolved = clock.utcnow()
-        return str(resolved.date().isoformat())
-    return datetime.now(UTC).date().isoformat()
+        return cast(date, clock.utcnow().date())
+    return datetime.now(UTC).date()
+
+
+def _resolve_today(clock: Any | None) -> str:
+    return str(_clock_date(clock).isoformat())
+
+
+def _resolve_start_of_year(clock: Any | None) -> str:
+    return date(_clock_date(clock).year, 1, 1).isoformat()
 
 
 def coerce_config_value(
@@ -135,8 +142,11 @@ def coerce_config_value(
             return value.isoformat()
         if isinstance(value, str):
             text = value.strip()
-            if text.lower() == "today":
+            lowered = text.lower()
+            if lowered == "today":
                 return _resolve_today(clock) if resolve_today else "today"
+            if lowered == "start_of_year":
+                return _resolve_start_of_year(clock) if resolve_today else "start_of_year"
             if _DATE_ISO_RE.match(text):
                 try:
                     return date.fromisoformat(text).isoformat()
@@ -147,8 +157,8 @@ def coerce_config_value(
             except ValueError:
                 pass
         raise ConfigError(
-            f"config {field_spec.name!r} wants ISO YYYY-MM-DD date, DD/MM/YYYY, or 'today',"
-            f" got {value!r}"
+            f"config {field_spec.name!r} wants ISO YYYY-MM-DD date, DD/MM/YYYY,"
+            f" 'today', or 'start_of_year', got {value!r}"
         )
     if kind == "str_list":
         if isinstance(value, str):

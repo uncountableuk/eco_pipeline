@@ -80,14 +80,20 @@ class RcloneSyncRunner:
         spec = self._spec(provider)
         method = getattr(spec, "rclone_address", None)
         if not callable(method):
+            method = getattr(spec, "rclone_target", None)
+        if not callable(method):
             raise RuntimeError(
                 f"sync provider {spec!r} has no rclone_address(remote_id, relative_subdir)"
             )
         result = method(remote_id, sub)
         if isinstance(result, RcloneAddress):
             return tuple(result.flags), result.target
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], str):
-            return tuple(str(item) for item in (result[1] or ())), result[0]
+        if isinstance(result, tuple) and len(result) == 2:
+            first, second = result
+            if isinstance(first, str) and second is not None:
+                return tuple(str(item) for item in second), first
+            if isinstance(second, str):
+                return tuple(str(item) for item in (first or ())), second
         raise RuntimeError(f"sync provider {spec!r} rclone_address must return RcloneAddress")
 
     def _flags(self, provider: Any, operation: str) -> tuple[str, ...]:

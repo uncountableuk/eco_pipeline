@@ -865,12 +865,11 @@ class Pipeline:
         pending: dict[tuple[str, str], Any] = {}
         for step, field_name, raw in targets:
             field_spec = step.config[field_name]
-            if (
-                field_spec.type == "date"
-                and isinstance(raw, str)
-                and raw.strip().lower() == "today"
-            ):
-                value: Any = "today"
+            date_token = (
+                raw.strip().lower() if field_spec.type == "date" and isinstance(raw, str) else None
+            )
+            if date_token in ("today", "start_of_year"):
+                value: Any = date_token
             else:
                 value = resolve_config_value(field_spec, raw, clock=clock)
             if field_spec.required and (value is None or value == "" or value == ()):

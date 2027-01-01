@@ -87,11 +87,7 @@ def _config_show_table(pipeline: Any, workflow: str | None) -> str:
             saved_text = _format_value(stored[pair]) if pair in stored else "-"
             effective = resolve_config_value(field_spec, field_spec.default, clock=clock)
             if pair in stored:
-                raw_stored = stored[pair]
-                if field_spec.type == "date" and raw_stored == "today":
-                    effective = resolve_config_value(field_spec, "today", clock=clock)
-                else:
-                    effective = resolve_config_value(field_spec, raw_stored, clock=clock)
+                effective = resolve_config_value(field_spec, stored[pair], clock=clock)
             display_key = f"{key} *" if field_spec.required else key
             lines.append(
                 f"| {step.name} | {display_key} | {field_spec.type} | {default_text} |"

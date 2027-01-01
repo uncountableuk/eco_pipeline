@@ -27,14 +27,20 @@ GoogleDrive(auth=google_auth)
 ```
 
 `GoogleDrive.sync` shells to `rclone copy` (via the injectable `SyncRunner` seam —
-`copy_from_remote`/`copy_to_remote`/`delete_remote`, subdirs-restricted, excludes for
-deferred trees). Every `rclone` invocation carries `--config <config-path>` (never the
-ambient default). `rclone sync` and `bisync` are banned. Shared helpers (path-escape guards,
-redacted logging) live on the base class so S3/Dropbox specialisms inherit them. The
-pipeline binds its runner at registration (live `RcloneSyncRunner` by default); first
-live use writes the configured `rclone.conf` from the registered credentials when
-missing (same shape as the legacy setup), and rewrites it when the credentials rotate.
-Injected fakes skip config-file generation entirely (single-double tests).
+`copy_from_remote`/`copy_to_remote`/`delete_remote`/`list_remote_files`,
+subdirs-restricted, excludes for deferred trees). Every `rclone` invocation carries
+`--config <config-path>` (never the ambient default). `rclone sync` and `bisync` are
+banned. `RcloneSyncRunner` is provider-neutral: it asks the provider supplied on the
+call (`provider=...`) for `rclone_address(remote_id, relative_subdir)` (target plus
+address-scoped flags), `rclone_flags(operation)` and optional `rclone_push_flags()`.
+`GoogleDrive` owns the Drive-specific addressing, `--drive-root-folder-id`, abuse and
+gdocs options; a non-Drive provider receives none of those flags. Shared helpers
+(path-escape guards, redacted logging) live on the base class so S3/Dropbox
+specialisms inherit them. The pipeline binds its runner at registration (live
+`RcloneSyncRunner` by default); first live use writes the configured `rclone.conf`
+from the registered credentials when missing (same shape as the legacy setup), and
+rewrites it when the credentials rotate. Injected fakes skip config-file generation
+entirely (single-double tests).
 
 ## Registered folders (client-owned paths, framework-executed sync)
 

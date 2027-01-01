@@ -54,13 +54,23 @@ src.is_frozen(); src.source.load_records()
   rejected on live sources), and live sources accept `allow_empty=True` to opt into pruning
   an empty upstream export. `map_fn` receives `(rows)` or `(rows, emit)`; `emit` is an
   orchestrator-supplied callback bound to `RunLog` (structured client annotations without
-  breaking purity — no DB, no network inside `map_fn`).
+  breaking purity — no DB, no network inside `map_fn`). The result may be a list,
+  an iterator/generator of row dicts, or chunks of row dicts; rows are validated
+  and staged in bounded batches while preserving quarantine/orphan/receipt rules.
 - `__source_pk__` is injected into every input dict and **should** be preserved on outputs
   (lineage + error attribution); where a mapping legitimately drops it, the offender
   itself is quarantined (`source_pk` NULL) with the ordinal cited in `error_detail`.
 - A transform that reconciled a newer ingest **or** produced different rows writes its
-  receipt; pure no-ops (nothing newer, identical output hash) skip. Schema evolution writes
-  both `migration` and `transform` receipts in the same txn.
+  receipt; pure no-ops (nothing newer, identical output hash) skip. A newly
+  created empty standard table writes one initial 0-row `transform` receipt,
+  then later 0-row no-ops skip. Change detection uses a streaming row-by-row
+  SHA-256 digest with identical change/no-change semantics.
+- Schema drift is controlled per table by
+  `register_table(..., on_schema_drift="fail"|"migrate"|"recreate")` (default
+  `"fail"`; legacy `evolve=True` maps to additive `"migrate"`). `"recreate"` is
+  only allowed for explicitly disposable non-published output tables; published
+  databases reject it. `WriteTable.conn` honours the same policy, and migrations
+  write a `migration` receipt.
 - Scoped `transform(table, version, pks=[...])` filters **input** rows by `source_pk`
   (dev/diagnostic upsert semantics; never deletes unmapped rows).
 

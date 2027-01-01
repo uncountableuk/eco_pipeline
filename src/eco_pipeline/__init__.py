@@ -55,6 +55,7 @@ from .interfaces import (
     LiveFetchable,
     MediaResult,
     RcloneAddress,
+    SchemaDriftPolicy,
     TableSpec,
     ZippedCSV,
 )
@@ -159,6 +160,7 @@ __all__ = [
     "RemoteConflictError",
     "SQLiteAdapterError",
     "SQLiteReleaseAdapter",
+    "SchemaDriftPolicy",
     "SheetTabSink",
     "SiteConfig",
     "StaleCodeError",

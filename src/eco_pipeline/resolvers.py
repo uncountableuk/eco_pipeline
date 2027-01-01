@@ -389,7 +389,7 @@ class SheetTabResolver:
             if callable(method):
                 method(value)
         bind_runtime = getattr(asset, "bind_runtime", None)
-        if callable(bind_runtime) and context.is_output:
+        if callable(bind_runtime):
             effective_dev = bool(getattr(asset, "dev_mode", False) or context.dev_mode)
             folders = getattr(context.pipeline, "cloud_folders", [])
             preview_root = (

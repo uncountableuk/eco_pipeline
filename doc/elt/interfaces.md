@@ -28,13 +28,14 @@ SyncDirection = Literal["push", "pull"]
 SyncType = Literal["twoway", "push", "pull"]   # twoway = pull at run start, push at run end
 MergePolicy = Literal["first_version_wins", "latest_version_wins", "append_only"]
 OnError = Literal["fail", "quarantine"]     # default "fail"; quarantine is explicit opt-in
+SchemaDriftPolicy = Literal["fail", "migrate", "recreate"]  # default "fail"
 
 # --- Value objects (frozen dataclasses) ---
 
 @dataclass(frozen=True)
 class FieldSpec:
     name: str; type: FieldType; nullable: bool = True; pk: bool = False
-    fk: tuple[str, str] | None = None       # e.g. ("surveys", "survey_id"); DDL REFERENCES + defer-safe
+    fk: tuple[str, str] | None = None       # logical-only: e.g. ("surveys", "survey_id"); no DDL REFERENCES
 
 @dataclass(frozen=True)
 class TableSpec:
@@ -103,6 +104,23 @@ class JSONFile(FileSource):
 
 # --- Pluggable protocols (client + test seams; stdlib only) ---
 
+class LiveFetchable(Protocol):
+    def fetch_live(self, dest: Path, *, refresh: bool = False) -> Path: ...
+
+class RcloneAddress:            # frozen dataclass
+    target: str
+    flags: tuple[str, ...] = ()
+
+class AssetResolutionContext:   # public pipeline/step fields + engine plumbing
+    pipeline: Any; name: str; is_output: bool; dev_mode: bool
+    clock: Any = None; log: Any = None
+
+class AssetResolver(Protocol):
+    def handles(self, asset: Any) -> bool: ...
+    def resolve_handle(self, asset: Any, context: AssetResolutionContext) -> Any: ...
+    def missing_reason(self, asset: Any) -> str | None: ...
+    def touched_databases(self, asset: Any) -> Sequence[Any]: ...
+
 class LiveSourceAdapter(Protocol):
     def get_zip(self, dest_path: Path) -> Path: ...      # Epicollect-style dated pull
 
@@ -137,9 +155,12 @@ class EpicollectPullAdapter:   # LiveSourceAdapter bound to one spec
     def get_zip(self, dest_path: Path) -> Path: ...     # exports each entry, packs the zip
 
 class SyncRunner(Protocol):
-    def copy_from_remote(self, remote_id, local_root, excludes=(), subdirs=()) -> None: ...
-    def copy_to_remote(self, local_root, remote_id, excludes=(), subdirs=()) -> None: ...
-    def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
+    # provider= is optional; when supplied the runner asks it for rclone
+    # addressing/flags (GoogleDrive implements the provider contract).
+    def copy_from_remote(self, remote_id, local_root, excludes=(), subdirs=(), *, provider=None) -> None: ...
+    def copy_to_remote(self, local_root, remote_id, excludes=(), subdirs=(), *, provider=None) -> None: ...
+    def delete_remote(self, remote_id: str, rel_path: str, *, provider=None) -> None: ...
+    def list_remote_files(self, remote_id: str, rel_dir: str, *, provider=None) -> list[str]: ...
 
 class ReleaseAdapter(Protocol):   # wraps the real SQLiteReleaseAdapter API verbatim
     def read_path(self) -> AbstractContextManager[Path]: ...
@@ -198,6 +219,8 @@ class Pipeline:
                                ) -> "MediaArchive": ...
         # Shard handles mirror the tableset rule: explicit factory wins, else the
         # pipeline-wide factory, else the connect/local fallback (publish needs creds).
+    def register_asset_resolver(self, resolver: AssetResolver) -> AssetResolver: ...
+    def asset_resolver_for(self, asset: Any) -> AssetResolver | None: ...
     def register_cloud_folder(self, provider: CloudProvider, local_dir: str | Path,
                               remote_id: str, *, sync_type: SyncType = "twoway",
                               dev_remote_id: str | None = None,
@@ -210,7 +233,8 @@ class Pipeline:
 
 class TableSet:
     def register_table(self, name: str, schema: list[FieldSpec], *, evolve: bool = False,
-                       media_date_field: str | None = None) -> "Table": ...
+                       media_date_field: str | None = None,
+                       on_schema_drift: SchemaDriftPolicy | None = None) -> "Table": ...
         # media_date_field: row field captured as media_index.captured_at for this table's media.
     def register_view(self, name: str, sql: str) -> None: ...   # re-created around swaps
     def open_db(self) -> AbstractContextManager[Path]: ...  # read-only downstream access

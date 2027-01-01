@@ -32,6 +32,7 @@ SyncType = Literal["twoway", "push", "pull"]
 MergePolicy = Literal["first_version_wins", "latest_version_wins", "append_only"]
 OnError = Literal["fail", "quarantine"]
 OnOrphan = Literal["fail", "quarantine", "drop"]
+SchemaDriftPolicy = Literal["fail", "migrate", "recreate"]
 
 
 @dataclass(frozen=True)
@@ -477,6 +478,7 @@ __all__ = [
     "RcloneAddress",
     "ReleaseAdapter",
     "ReleaseAdapterFactory",
+    "SchemaDriftPolicy",
     "SyncDirection",
     "SyncRunner",
     "SyncType",

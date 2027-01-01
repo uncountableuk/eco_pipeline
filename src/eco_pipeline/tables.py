@@ -32,6 +32,7 @@ from eco_pipeline.interfaces import (
     OnError,
     OnOrphan,
     ReleaseAdapter,
+    SchemaDriftPolicy,
 )
 from eco_pipeline.rawstore import RawLoad, RawStore, ensure_schema
 from eco_pipeline.runlog import RunLog
@@ -253,22 +254,45 @@ class TableSet:
         *,
         evolve: bool = False,
         media_date_field: str | None = None,
+        on_schema_drift: SchemaDriftPolicy = "fail",
     ) -> Table:
         """Register a standard table; duplicates and unsupported types fail.
 
-        ``evolve=True`` opts into additive-only schema migration:
-        a drifted spec swaps the table via ``<table>__new`` with a
-        ``migration`` receipt instead of failing loudly.
+        ``on_schema_drift`` defaults to ``"fail"``; ``evolve=True`` is the
+        legacy alias for additive ``"migrate"``. ``"recreate"`` is allowed
+        only for explicitly disposable non-published output tables.
         ``media_date_field`` names the row field whose value becomes the
         ``media_index.captured_at`` date for media allocated from this
         table (e.g. a survey date); without it captures stay NULL.
         """
         if name in self._tables:
             raise ValueError(f"tableset {self._name!r} already has table {name!r}")
+        if on_schema_drift not in ("fail", "migrate", "recreate"):
+            raise ValueError(f"unknown on_schema_drift {on_schema_drift!r}")
+        if evolve and on_schema_drift == "recreate":
+            raise ValueError("evolve=True conflicts with on_schema_drift='recreate'")
+        policy: SchemaDriftPolicy = (
+            "migrate" if evolve and on_schema_drift == "fail" else on_schema_drift
+        )
+        if policy == "recreate" and getattr(self._database, "publish_to_github", False):
+            raise ValueError(
+                f"table {name!r} on_schema_drift='recreate' is refused for a published"
+                " database (use 'fail' or additive 'migrate')"
+            )
         orchestrator.check_spec_supported(name, schema)
-        table = Table(name, list(schema), self, evolve=evolve, media_date_field=media_date_field)
+        table = Table(
+            name,
+            list(schema),
+            self,
+            evolve=evolve or policy == "migrate",
+            media_date_field=media_date_field,
+            on_schema_drift=policy,
+        )
         self._tables[name] = table
         return table
+
+    def _is_published(self) -> bool:
+        return bool(getattr(self._database, "publish_to_github", False))
 
     def register_view(self, name: str, sql: str) -> None:
         """Declare a SQL view, recreated around every table build."""
@@ -418,7 +442,8 @@ class TableSet:
                 log=self._log,
                 ingest_batch_id=ingest_batch,
                 code_commit=self._code_commit,
-                on_schema_drift="migrate" if table._evolve else "fail",
+                on_schema_drift=table.on_schema_drift,
+                published=self._is_published(),
             )
             last_report = report
             for view_name, sql in self._views.items():
@@ -474,7 +499,21 @@ class TableSet:
                 if not table.ordered_sources():
                     # Managed-only table: create from its spec so clients never
                     # hand-duplicate DDL (drift-guarded, idempotent).
-                    orchestrator.ensure_standard_table(self._conn, table.name, table.spec)
+                    change = orchestrator.apply_schema_policy(
+                        self._conn,
+                        table.name,
+                        table.spec,
+                        table.on_schema_drift,
+                        published=self._tableset._is_published(),
+                    )
+                    orchestrator.record_schema_change(
+                        self._conn,
+                        table.name,
+                        change,
+                        clock_now=self._tableset._clock.utcnow().isoformat(),
+                        log=self._tableset._log,
+                        code_commit=self._tableset._code_commit,
+                    )
             return self._conn
 
         def __exit__(
@@ -647,7 +686,8 @@ class TableSet:
                         log=self._log,
                         ingest_batch_id=report.batch_id,
                         code_commit=self._code_commit,
-                        on_schema_drift="migrate" if table._evolve else "fail",
+                        on_schema_drift=table.on_schema_drift,
+                        published=self._is_published(),
                     )
                     for view_name, sql in self._views.items():
                         conn.execute(f'DROP VIEW IF EXISTS "{view_name}"')
@@ -764,7 +804,8 @@ class TableSet:
                     code_commit=self._code_commit,
                     only_versions=[version],
                     only_pks=list(pks) if pks is not None else None,
-                    on_schema_drift="migrate" if table._evolve else "fail",
+                    on_schema_drift=table.on_schema_drift,
+                    published=self._is_published(),
                     replace=False,
                 )
                 for view_name, sql in self._views.items():
@@ -1127,11 +1168,17 @@ class Table:
         tableset: TableSet,
         evolve: bool = False,
         media_date_field: str | None = None,
+        on_schema_drift: SchemaDriftPolicy = "fail",
     ) -> None:
+        if on_schema_drift not in ("fail", "migrate", "recreate"):
+            raise ValueError(f"unknown on_schema_drift {on_schema_drift!r}")
+        if evolve and on_schema_drift not in ("fail", "migrate"):
+            raise ValueError("evolve=True conflicts with on_schema_drift='recreate'")
         self._name = name
         self._spec = spec
         self._tableset = tableset
-        self._evolve = evolve
+        self._evolve = bool(evolve) or on_schema_drift == "migrate"
+        self._on_schema_drift: SchemaDriftPolicy = on_schema_drift
         self._media_date_field = media_date_field
         self._sources: list[_BoundSource] = []
         self._order: list[_BoundSource] | None = None
@@ -1140,6 +1187,18 @@ class Table:
     def media_date_field(self) -> str | None:
         """Row field captured as ``media_index.captured_at`` (or None)."""
         return self._media_date_field
+
+    @property
+    def evolve(self) -> bool:
+        """True when additive schema migration is enabled."""
+        return self._evolve
+
+    @property
+    def on_schema_drift(self) -> SchemaDriftPolicy:
+        """Schema-drift policy (legacy ``_evolve=True`` maps to additive migrate)."""
+        if self._evolve and self._on_schema_drift == "fail":
+            return "migrate"
+        return self._on_schema_drift
 
     @property
     def name(self) -> str:

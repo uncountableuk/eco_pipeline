@@ -50,8 +50,8 @@ per-run workflow flags, and operator `ConfigField` values.
 - `ConfigField` supports `str`, `int`, `float`, `bool`, `date`, `str_list`,
   `required`, `choices`, and rejects secret-like names at registration.
   `StepConfig` is immutable, coerces/validates values, supports `require(key)`
-  and canonical `digest()`, and resolves `date="today"` via `pipe.clock` at
-  execution time.
+  and canonical `digest()`, and resolves `date="today"` and
+  `date="start_of_year"` via `pipe.clock` at execution time.
 - `ConfigStore` lives at `<data_root>/config/pipeline_config[.dev].sqlite`
   with table `step_config_values`. Precedence: code default → ConfigStore →
   invocation override. Literal `"today"` persists as JSON `"today"`.
@@ -85,8 +85,10 @@ so restored cache entries are trusted without local output files.
   derives `config_schema()` from its steps. Register with
   `pipe.register_workflow(workflow)`; `Pipeline` enforces global config
   key/type consistency.
-- Built-in factories (`eco_pipeline.steps`): `fetch_live_source`,
-  network-free `stage_raw`, `load_standard_tables`, `archive_media`
+- Built-in factories (`eco_pipeline.steps`): `fetch_live_source`
+  (prefers `LiveFetchable.fetch_live`), network-free `stage_raw` (auto-derived
+  local source inputs), `load_standard_tables` (`staged=[...]` inputs and
+  target `Table`/`TableSet` outputs), `archive_media`
   (`max_media_age_days` runtime override propagated to `MediaService.backfill`
   and source adapters).
 - `pipe.run_workflow(name, overrides=..., no_cache=..., ephemeral_outputs=...,
@@ -111,7 +113,11 @@ so restored cache entries are trusted without local output files.
 
 - `.describe()` returns deterministic Markdown + Mermaid `flowchart LR` for
   assets, steps, workflows, and pipelines (inventory, config tables, external
-  prerequisites, and step tables).
+  prerequisites, and step tables); built-in stage/load declarations make the
+  full fetch → stage → transform → downstream DAG visible.
+- Custom asset kinds register an `AssetResolver` with
+  `pipe.register_asset_resolver(...)`; `WorkflowRunner` resolves handles,
+  prerequisites and touched databases only through that public seam.
 - CLI commands: `run <workflow> [--set [step.]key=value ...] [--no-cache]
   [--ephemeral-outputs] [--strict-quarantine] [--summary-out PATH]`,
   `config show|set|reset`, and `describe [workflow]`.
