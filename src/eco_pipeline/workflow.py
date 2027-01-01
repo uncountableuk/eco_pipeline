@@ -653,7 +653,7 @@ class WorkflowRunner:
         service_handles = {"config": config, "site": site, "cache": cache}
         try:
             signature = inspect.signature(step.fn)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             return {**asset_handles, **service_handles}
         params = signature.parameters
         accepts_kwargs = any(
@@ -973,6 +973,7 @@ class WorkflowRunner:
         lock = PipelineLock(
             self.pipeline._data_root,
             workflow=self.workflow.name,
+            pipeline_id=getattr(self.pipeline, "pipeline_id", None),
             clock=getattr(self.pipeline, "_clock", None),
         )
         self._deferred_shards = []

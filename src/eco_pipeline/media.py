@@ -865,7 +865,7 @@ def _call_download(
     if max_age_days is not None:
         try:
             signature = inspect.signature(adapter.download)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             signature = None
         if signature is not None and (
             "max_age_days" in signature.parameters

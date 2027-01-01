@@ -77,7 +77,7 @@ class Step:
             raise ValueError(f"step {self.name!r} fn must be callable")
         try:
             signature = inspect.signature(self.fn)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             signature = None
         if signature is not None:
             params = signature.parameters
@@ -116,7 +116,7 @@ class Step:
 def _callable_accepts(method: Callable[..., Any], name: str) -> bool:
     try:
         params = inspect.signature(method).parameters
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return False
     return name in params or any(
         param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
@@ -155,7 +155,7 @@ def _file_fetched_today(path: Path, today: str) -> bool:
         return False
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         payload = None
     if isinstance(payload, Mapping):
         fetched_at = payload.get("fetched_at")

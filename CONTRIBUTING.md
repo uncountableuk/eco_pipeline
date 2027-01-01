@@ -5,11 +5,12 @@ projects. Contributions are welcome from developers and ecologists alike.
 
 ## Development environment
 
-- Python 3.14 (the engine uses modern standard-library features).
+- Python 3.12+ (the engine is tested on 3.12, 3.13 and 3.14).
 - `rclone` on `PATH` for the real-binary sync test (`tests/test_sync_runner.py`);
   the standalone devcontainer installs it and CI installs it via apt.
-- The standalone `.devcontainer/` configures Python 3.14, `rclone`, the GitHub
-  CLI, dev dependencies, an editable install, and pre-commit hooks. Open the
+- The standalone `.devcontainer/` configures Python 3.14 (its container runtime),
+  `rclone`, the GitHub CLI, dev dependencies, an editable install, and pre-commit
+  hooks. The library itself supports Python 3.12 and newer. Open the
   repository in VS Code or a Codespace to use it; no project secrets are
   needed.
 

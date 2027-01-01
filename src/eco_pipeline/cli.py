@@ -30,7 +30,7 @@ def _build_pipeline(app: str, data_root: str | Path, dev_mode: bool) -> Any:
     factory = _load_app_factory(app)
     try:
         signature = inspect.signature(factory)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         signature = None
     if signature is not None:
         params = signature.parameters
