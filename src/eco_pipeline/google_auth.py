@@ -88,10 +88,10 @@ def _decode_token_text(raw: str) -> dict[str, Any]:
         padded = text + "=" * (-len(text) % 4)
         try:
             decoded = base64.b64decode(padded).decode("utf-8")
-        except binascii.Error, UnicodeDecodeError, ValueError:
+        except (binascii.Error, UnicodeDecodeError, ValueError):
             try:
                 decoded = base64.urlsafe_b64decode(padded).decode("utf-8")
-            except binascii.Error, UnicodeDecodeError, ValueError:
+            except (binascii.Error, UnicodeDecodeError, ValueError):
                 raise RuntimeError("Google OAuth token is neither raw JSON nor base64") from None
         try:
             parsed = json.loads(decoded)
@@ -278,7 +278,7 @@ class GoogleOAuth:
         expires_raw = payload.get("expires_in", 3600)
         try:
             expires_in = float(expires_raw)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             raise RuntimeError("Google OAuth token response has invalid expires_in") from None
         self._access_token = token
         self._access_expiry = now + timedelta(seconds=expires_in)

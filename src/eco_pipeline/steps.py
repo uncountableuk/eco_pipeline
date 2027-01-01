@@ -14,8 +14,10 @@ from types import MappingProxyType
 from typing import Any
 
 from eco_pipeline.config import ConfigField, ConfigSpec, StepConfig
-from eco_pipeline.database import RawSlice, RawSliceHandle
-from eco_pipeline.folders import LocalDir
+from eco_pipeline.database import Database, RawSlice, RawSliceHandle
+from eco_pipeline.folders import LocalDir, LocalFile
+from eco_pipeline.interfaces import CSVFile, JSONFile, LiveFetchable, ZippedCSV
+from eco_pipeline.tables import TableSet
 
 StepMetrics = Mapping[str, int | float | str | bool]
 StepCallable = Callable[..., StepMetrics | None]
@@ -77,7 +79,7 @@ class Step:
             raise ValueError(f"step {self.name!r} fn must be callable")
         try:
             signature = inspect.signature(self.fn)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             signature = None
         if signature is not None:
             params = signature.parameters
@@ -116,14 +118,15 @@ class Step:
 def _callable_accepts(method: Callable[..., Any], name: str) -> bool:
     try:
         params = inspect.signature(method).parameters
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return False
     return name in params or any(
         param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
     )
 
 
-def _invoke_live_api(api: Any, target: Path, refresh: bool) -> Any:
+def _invoke_legacy_live_api(api: Any, target: Path, refresh: bool) -> Any:
+    """Legacy adapter probing kept behind the compatibility shim."""
     for method_name in (
         "get_live_sheets_ref_data",
         "get_live_epicollect",
@@ -149,13 +152,81 @@ def _invoke_live_api(api: Any, target: Path, refresh: bool) -> Any:
     raise RuntimeError(f"source client {api!r} has no supported live fetch method")
 
 
+class _LegacyLiveFetchAdapter:
+    """Compatibility adapter preserving legacy method-name probing."""
+
+    def __init__(self, api: Any) -> None:
+        self._api = api
+
+    def validate(self, dest: Path, *, refresh: bool) -> None:
+        return None
+
+    def fetch(self, dest: Path, *, refresh: bool) -> Path:
+        _invoke_legacy_live_api(self._api, dest, refresh)
+        return dest
+
+
+class _ProtocolLiveFetchAdapter:
+    """Adapter for the public :class:`LiveFetchable` protocol."""
+
+    def __init__(self, api: Any, fetch_live: Any) -> None:
+        self._api = api
+        self._fetch_live = fetch_live
+
+    def _check(self, dest: Path, *, refresh: bool) -> Any:
+        if not callable(self._fetch_live):
+            raise RuntimeError(
+                f"source client {self._api!r} has a non-callable fetch_live attribute"
+            )
+        try:
+            signature = inspect.signature(self._fetch_live)
+        except (TypeError, ValueError):
+            return self._fetch_live
+        try:
+            signature.bind(dest, refresh=refresh)
+        except TypeError as exc:
+            raise RuntimeError(
+                f"LiveFetchable.fetch_live on {self._api!r} must accept"
+                f" (dest: Path, *, refresh: bool = False): {exc}"
+            ) from None
+        return self._fetch_live
+
+    def validate(self, dest: Path, *, refresh: bool) -> None:
+        self._check(dest, refresh=refresh)
+
+    def fetch(self, dest: Path, *, refresh: bool) -> Path:
+        method = self._check(dest, refresh=refresh)
+        result = method(dest, refresh=refresh)
+        if not isinstance(result, Path):
+            raise RuntimeError(
+                f"LiveFetchable.fetch_live on {self._api!r} must return a Path,"
+                f" got {type(result).__name__}"
+            )
+        try:
+            same_path = result.resolve() == dest.resolve()
+        except OSError:
+            same_path = False
+        if not same_path:
+            raise RuntimeError(
+                f"LiveFetchable.fetch_live on {self._api!r} returned {result},"
+                f" expected destination {dest}"
+            )
+        return result
+
+
+def _live_fetch_adapter(api: Any) -> Any:
+    if isinstance(api, LiveFetchable):
+        return _ProtocolLiveFetchAdapter(api, api.fetch_live)
+    return _LegacyLiveFetchAdapter(api)
+
+
 def _file_fetched_today(path: Path, today: str) -> bool:
     """Same-day freshness for single-file targets (envelope date or mtime)."""
     if not path.is_file():
         return False
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         payload = None
     if isinstance(payload, Mapping):
         fetched_at = payload.get("fetched_at")
@@ -192,11 +263,14 @@ def fetch_live_source(
     }
     directory_target = isinstance(target, LocalDir) or getattr(target, "kind", None) == "local_dir"
 
+    adapter = _live_fetch_adapter(api)
+
     def _run(api: Any, target: Path, config: StepConfig, cache: Any) -> StepMetrics:
         refresh = bool(config["refresh"])
         today = cache.today()
         if directory_target:
             dest = target / f"{today}.zip"
+            adapter.validate(dest, refresh=refresh)
             if dest.exists() and not refresh:
                 _emit_cache_log(
                     cache,
@@ -208,6 +282,7 @@ def fetch_live_source(
             target.mkdir(parents=True, exist_ok=True)
         else:
             dest = target
+            adapter.validate(dest, refresh=refresh)
             if target.is_file() and not refresh and _file_fetched_today(target, today):
                 _emit_cache_log(
                     cache,
@@ -217,8 +292,8 @@ def fetch_live_source(
                 )
                 return {"skipped": 1, "path": str(dest)}
             target.parent.mkdir(parents=True, exist_ok=True)
-        _invoke_live_api(api, dest, refresh)
-        return {"fetched": 1, "path": str(dest)}
+        returned = adapter.fetch(dest, refresh=refresh)
+        return {"fetched": 1, "path": str(returned)}
 
     return Step(
         name=name,
@@ -236,10 +311,14 @@ def _normalize_table_selection(tables: Any) -> tuple[list[Any], Any]:
         items = list(tables.values())
     elif isinstance(tables, (str, bytes)):
         raise ValueError("tables must be a Table/TableSet/Database or sequence of tables")
-    elif hasattr(tables, "tablesets") and hasattr(tables, "all_tables"):
+    elif isinstance(tables, Database) or (
+        hasattr(tables, "tablesets") and hasattr(tables, "all_tables")
+    ):
         return list(tables.all_tables()), tables
-    elif hasattr(tables, "_tables") and hasattr(tables, "_name"):
-        table_list = list(tables._tables.values())
+    elif isinstance(tables, TableSet) or (
+        hasattr(tables, "tables") and hasattr(tables, "database")
+    ):
+        table_list = list(tables.tables.values())
         return table_list, getattr(tables, "database", None)
     elif isinstance(tables, Sequence):
         items = list(tables)
@@ -256,6 +335,50 @@ def _normalize_table_selection(tables: Any) -> tuple[list[Any], Any]:
     return table_list, database
 
 
+def _source_local_asset(source: Any) -> LocalFile | LocalDir | None:
+    """Best-effort public LocalFile/LocalDir asset referenced by a FileSource."""
+    direct = getattr(source, "local_asset", None)
+    if isinstance(direct, (LocalFile, LocalDir)):
+        return direct
+    file_asset = getattr(source, "file_asset", None)
+    if isinstance(file_asset, (LocalFile, LocalDir)):
+        return file_asset
+    folder = getattr(source, "folder", None)
+    if folder is None:
+        return None
+    try:
+        if isinstance(source, ZippedCSV):
+            if source.zip_dir is not None:
+                return LocalDir(str(source.zip_dir), folder=folder)
+            if source.zip_file:
+                return LocalFile(str(source.zip_file), folder=folder)
+            return None
+        if isinstance(source, (CSVFile, JSONFile)):
+            return LocalFile(str(source.path), folder=folder)
+    except ValueError:
+        return None
+    return None
+
+
+def _stage_raw_inputs(table_list: Sequence[Any]) -> dict[str, Any]:
+    inputs: dict[str, Any] = {}
+    seen: set[str] = set()
+    for table in table_list:
+        ordered_sources = getattr(table, "ordered_sources", None)
+        if not callable(ordered_sources):
+            continue
+        for bound in ordered_sources():
+            asset = _source_local_asset(getattr(bound, "source", None))
+            if asset is None:
+                continue
+            key = asset.asset_id
+            if key in seen:
+                continue
+            seen.add(key)
+            inputs[f"source_{len(inputs)}"] = asset
+    return inputs
+
+
 def stage_raw(
     name: str,
     *,
@@ -265,8 +388,9 @@ def stage_raw(
     """Network-free raw staging from archive/JSON files already on disk."""
     table_list, database = _normalize_table_selection(tables)
     slice_asset = RawSlice(f"{name}-raw", tables=table_list, database=database)
+    inputs = _stage_raw_inputs(table_list)
 
-    def _run(raw: RawSliceHandle) -> StepMetrics:
+    def _run(raw: RawSliceHandle, **_: Any) -> StepMetrics:
         metrics = raw.stage_raw(frozen_only=frozen_only)
         return {
             key: value
@@ -276,7 +400,7 @@ def stage_raw(
 
     return Step(
         name=name,
-        inputs={},
+        inputs=inputs,
         outputs={"raw": slice_asset},
         fn=_run,
         description="Stage raw rows from already-staged files (network-free)",
@@ -284,11 +408,15 @@ def stage_raw(
 
 
 def _select_database_tables(database: Any, tables: Sequence[Any] | None) -> tuple[list[Any], Any]:
-    if hasattr(database, "tablesets") and hasattr(database, "all_tables"):
+    if isinstance(database, Database) or (
+        hasattr(database, "tablesets") and hasattr(database, "all_tables")
+    ):
         all_tables = list(database.all_tables())
         db = database
-    elif hasattr(database, "_tables"):
-        all_tables = list(database._tables.values())
+    elif isinstance(database, TableSet) or (
+        hasattr(database, "tables") and hasattr(database, "database")
+    ):
+        all_tables = list(database.tables.values())
         db = getattr(database, "database", None)
     else:
         raise ValueError("database must be a Database or TableSet")
@@ -311,12 +439,41 @@ def load_standard_tables(
     *,
     database: Any,
     tables: Sequence[Any] | None = None,
+    staged: RawSlice | Sequence[RawSlice] = (),
 ) -> Step:
     """Project staged raw rows into standard tables via the orchestrator."""
     selected_tables, db = _select_database_tables(database, tables)
     slice_asset = RawSlice(f"{name}-standard", tables=selected_tables, database=db)
+    if isinstance(staged, RawSlice):
+        staged_assets: tuple[RawSlice, ...] = (staged,)
+    elif isinstance(staged, Sequence) and not isinstance(staged, (str, bytes)):
+        staged_assets = tuple(staged)
+    else:
+        raise ValueError("staged must be a RawSlice or sequence of RawSlice assets")
+    if any(not isinstance(item, RawSlice) for item in staged_assets):
+        raise ValueError("staged must be a RawSlice or sequence of RawSlice assets")
+    inputs: dict[str, Any] = {}
+    for index, asset in enumerate(staged_assets):
+        key = "staged" if len(staged_assets) == 1 else f"staged_{index}"
+        inputs[key] = asset
 
-    def _run(raw: RawSliceHandle) -> StepMetrics:
+    outputs: dict[str, Any] = {"raw": slice_asset}
+    seen_tablesets: set[str] = set()
+    for table in selected_tables:
+        tableset = getattr(table, "tableset", None)
+        if tableset is None:
+            continue
+        tableset_id = getattr(tableset, "asset_id", None)
+        if isinstance(tableset_id, str) and tableset_id not in seen_tablesets:
+            seen_tablesets.add(tableset_id)
+            key = "tableset" if len(seen_tablesets) == 1 else f"tableset_{len(seen_tablesets)}"
+            outputs[key] = tableset
+        table_key = f"table_{getattr(table, 'name', len(outputs))}"
+        if table_key in outputs:
+            table_key = f"{table_key}_{len(outputs)}"
+        outputs[table_key] = table
+
+    def _run(raw: RawSliceHandle, **_: Any) -> StepMetrics:
         metrics = raw.load_standard_tables()
         return {
             key: value
@@ -326,8 +483,8 @@ def load_standard_tables(
 
     return Step(
         name=name,
-        inputs={},
-        outputs={"raw": slice_asset},
+        inputs=inputs,
+        outputs=outputs,
         fn=_run,
         description="Project staged raw rows into standard tables",
     )

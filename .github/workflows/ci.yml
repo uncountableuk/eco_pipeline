@@ -1,7 +1,7 @@
 name: CI
 
-# Enforcing lint + tests + coverage on every PR (single Python, no
-# external services). Runner pinned to ubuntu-24.04; re-evaluate yearly.
+# Enforcing lint + tests + coverage on every PR (Python 3.12/3.13/3.14 matrix,
+# no external services). Runner pinned to ubuntu-24.04; re-evaluate yearly.
 # Enforces the shared gate vocabulary (lint, types, sync-check, tests, coverage).
 
 on:
@@ -17,16 +17,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  checks:
+  matrix:
+    name: checks (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Python 3.14
+      - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         run: pip install --user -r requirements.txt -r requirements-dev.txt
@@ -52,3 +57,18 @@ jobs:
 
       - name: Coverage gate (80%+)
         run: make coverage-gate
+
+  # Stable required-check context for branch protection: "checks" reports
+  # success only when every Python matrix job succeeds.
+  checks:
+    name: checks
+    needs: matrix
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all matrix checks to pass
+        env:
+          MATRIX_RESULT: ${{ needs.matrix.result }}
+        run: |
+          echo "matrix result: $MATRIX_RESULT"
+          test "$MATRIX_RESULT" = "success"

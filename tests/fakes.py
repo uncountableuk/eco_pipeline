@@ -132,16 +132,20 @@ class FakeSyncRunner:
         self.calls: list[tuple[str, ...]] = []
         self.remote_files: dict[str, list[str]] = dict(remote_files or {})
 
-    def copy_from_remote(self, remote_id: str, local_root: Path, excludes=(), subdirs=()) -> None:
+    def copy_from_remote(
+        self, remote_id: str, local_root: Path, excludes=(), subdirs=(), *, provider: Any = None
+    ) -> None:
         self.calls.append(("from", remote_id, str(local_root), tuple(excludes)))
 
-    def copy_to_remote(self, local_root: Path, remote_id: str, excludes=(), subdirs=()) -> None:
+    def copy_to_remote(
+        self, local_root: Path, remote_id: str, excludes=(), subdirs=(), *, provider: Any = None
+    ) -> None:
         self.calls.append(("to", str(local_root), remote_id, tuple(excludes)))
 
-    def delete_remote(self, remote_id: str, rel_path: str) -> None:
+    def delete_remote(self, remote_id: str, rel_path: str, *, provider: Any = None) -> None:
         self.calls.append(("delete", remote_id, rel_path))
 
-    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
+    def list_remote_files(self, remote_id: str, rel_dir: str, *, provider: Any = None) -> list[str]:
         self.calls.append(("list", remote_id, rel_dir))
         return list(self.remote_files.get(rel_dir.strip().strip("/"), []))
 

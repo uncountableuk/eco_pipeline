@@ -257,6 +257,11 @@ class BundledJSON(FileSource):
         self.tab = tab
         self.header_row = header_row
 
+    @property
+    def file_asset(self) -> LocalFile | None:
+        """Public reference to the ``LocalFile`` asset backing this source."""
+        return self._file_asset
+
     def _path(self) -> Path:
         if self._file_asset is not None:
             return self._file_asset.resolve()

@@ -389,6 +389,11 @@ class WriteTable:
         self._schema_conn_id: int | None = None
 
     @property
+    def table(self) -> Any:
+        """Source asset bound to this write handle."""
+        return self._table
+
+    @property
     def conn(self) -> sqlite3.Connection:
         """Transactional SQLite connection for this output table."""
         if self._external_conn is not None:
@@ -405,7 +410,29 @@ class WriteTable:
             self._own_conn = conn
         if not self._schema_ready or self._schema_conn_id != id(conn):
             ensure_schema(conn)
-            orchestrator.ensure_standard_table(conn, self.table_name, self.spec)
+            policy = getattr(self._table, "on_schema_drift", "fail")
+            table_db = getattr(self._table, "database", None)
+            published = bool(getattr(table_db, "publish_to_github", False))
+            change = orchestrator.apply_schema_policy(
+                conn,
+                self.table_name,
+                self.spec,
+                policy,
+                published=published,
+            )
+            now = (
+                self._clock.utcnow().isoformat()
+                if self._clock is not None
+                else "1970-01-01T00:00:00+00:00"
+            )
+            orchestrator.record_schema_change(
+                conn,
+                self.table_name,
+                change,
+                clock_now=now,
+                log=self._log,
+                code_commit=self._code_commit,
+            )
             self._schema_ready = True
             self._schema_conn_id = id(conn)
         return conn

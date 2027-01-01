@@ -22,7 +22,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 FieldType = Literal["int", "float", "str", "bool", "date", "datetime", "media_ref", "json"]
 MediaStatus = Literal["pending", "present", "placeholder", "missing"]
@@ -32,6 +32,7 @@ SyncType = Literal["twoway", "push", "pull"]
 MergePolicy = Literal["first_version_wins", "latest_version_wins", "append_only"]
 OnError = Literal["fail", "quarantine"]
 OnOrphan = Literal["fail", "quarantine", "drop"]
+SchemaDriftPolicy = Literal["fail", "migrate", "recreate"]
 
 
 @dataclass(frozen=True)
@@ -323,8 +324,57 @@ class MediaSourceAdapter(Protocol):
     ) -> bool: ...
 
 
+@runtime_checkable
+class LiveFetchable(Protocol):
+    """Public live-source contract: fetch into ``dest`` and return that path."""
+
+    def fetch_live(self, dest: Path, *, refresh: bool = False) -> Path: ...
+
+
+@dataclass
+class AssetResolutionContext:
+    """Runtime context passed to :class:`AssetResolver` handle resolution.
+
+    Public fields describe the pipeline and step binding; the remaining fields
+    are engine plumbing used by the built-in resolvers and are safe to ignore
+    in consumer resolvers.
+    """
+
+    pipeline: Any
+    name: str
+    is_output: bool
+    dev_mode: bool
+    clock: Any = None
+    log: Any = None
+    sessions: Mapping[int, Any] = field(default_factory=dict)
+    read_resources: list[Any] = field(default_factory=list)
+    write_tables: list[Any] = field(default_factory=list)
+    deferred_shards: list[tuple[Any, Any]] = field(default_factory=list)
+
+
+@runtime_checkable
+class AssetResolver(Protocol):
+    """Public asset-resolution extension seam registered on ``Pipeline``."""
+
+    def handles(self, asset: Any) -> bool: ...
+
+    def resolve_handle(self, asset: Any, context: AssetResolutionContext) -> Any: ...
+
+    def missing_reason(self, asset: Any) -> str | None: ...
+
+    def touched_databases(self, asset: Any) -> Sequence[Any]: ...
+
+
+@dataclass(frozen=True)
+class RcloneAddress:
+    """Provider-supplied rclone destination and address-scoped flags."""
+
+    target: str
+    flags: tuple[str, ...] = ()
+
+
 class SyncRunner(Protocol):
-    """Injectable ``rclone`` seam: temp-dir copies in tests."""
+    """Injectable backend-neutral ``rclone`` seam (fakes in tests)."""
 
     def copy_from_remote(
         self,
@@ -332,6 +382,8 @@ class SyncRunner(Protocol):
         local_root: Path,
         excludes: Sequence[str] = ...,
         subdirs: Sequence[str] = ...,
+        *,
+        provider: Any = None,
     ) -> None: ...
     def copy_to_remote(
         self,
@@ -339,9 +391,13 @@ class SyncRunner(Protocol):
         remote_id: str,
         excludes: Sequence[str] = ...,
         subdirs: Sequence[str] = ...,
+        *,
+        provider: Any = None,
     ) -> None: ...
-    def delete_remote(self, remote_id: str, rel_path: str) -> None: ...
-    def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]: ...
+    def delete_remote(self, remote_id: str, rel_path: str, *, provider: Any = None) -> None: ...
+    def list_remote_files(
+        self, remote_id: str, rel_dir: str, *, provider: Any = None
+    ) -> list[str]: ...
 
 
 class ReleaseAdapter(Protocol):
@@ -398,6 +454,8 @@ class CloudProvider(EmitsRunLog, ABC):
 
 
 __all__ = [
+    "AssetResolutionContext",
+    "AssetResolver",
     "BatchKind",
     "BatchReport",
     "CSVFile",
@@ -408,6 +466,7 @@ __all__ = [
     "FieldType",
     "FileSource",
     "JSONFile",
+    "LiveFetchable",
     "LiveFileSource",
     "LiveSourceAdapter",
     "MediaResult",
@@ -416,8 +475,10 @@ __all__ = [
     "MergePolicy",
     "OnError",
     "OnOrphan",
+    "RcloneAddress",
     "ReleaseAdapter",
     "ReleaseAdapterFactory",
+    "SchemaDriftPolicy",
     "SyncDirection",
     "SyncRunner",
     "SyncType",

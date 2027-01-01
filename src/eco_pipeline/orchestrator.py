@@ -9,12 +9,13 @@ full-table replace. Registration arrives via ``tableset.register_table`` /
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import math
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, NoReturn
@@ -150,7 +151,7 @@ def ensure_standard_table(
     if live != _spec_signature(table_id, spec):
         raise ValueError(
             f"table {table_id!r} schema drift: registered spec differs from the live"
-            " table (opt in with Table(register_table(evolve=True)) to migrate)"
+            " table (set on_schema_drift='migrate' or 'recreate' to opt in)"
         )
 
 
@@ -205,6 +206,79 @@ def migrate_standard_table(
     conn.execute(f'DROP TABLE "{table_id}"')
     conn.execute(f'ALTER TABLE "{staging}" RENAME TO "{table_id}"')
     return {"migrated": True, "added": added, "reason": "columns_added"}
+
+
+def recreate_standard_table(
+    conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
+) -> dict[str, Any]:
+    """Drop and recreate a disposable standard table on schema drift."""
+    live = _live_signature(conn, table_id)
+    if live is None:
+        conn.execute(ddl_for_table(table_id, spec))
+        return {"recreated": False, "reason": "created"}
+    if live == _spec_signature(table_id, spec):
+        return {"recreated": False, "reason": "already_current"}
+    conn.execute(f'DROP TABLE "{table_id}"')
+    conn.execute(ddl_for_table(table_id, spec))
+    return {"recreated": True, "reason": "schema_drift_drop_recreate"}
+
+
+def apply_schema_policy(
+    conn: sqlite3.Connection,
+    table_id: str,
+    spec: Sequence[FieldSpec],
+    policy: str,
+    *,
+    published: bool = False,
+) -> dict[str, Any]:
+    """Ensure a standard table according to one explicit schema-drift policy."""
+    if policy not in ("fail", "migrate", "recreate"):
+        raise ValueError(f"unknown on_schema_drift {policy!r}")
+    if policy == "recreate":
+        if published:
+            raise ValueError(
+                f"table {table_id!r} on_schema_drift='recreate' is refused for a published"
+                " database (use 'fail' or additive 'migrate')"
+            )
+        return recreate_standard_table(conn, table_id, spec)
+    if policy == "migrate":
+        return migrate_standard_table(conn, table_id, spec)
+    ensure_standard_table(conn, table_id, spec)
+    return {"migrated": False}
+
+
+def record_schema_change(
+    conn: sqlite3.Connection,
+    table_id: str,
+    change: Mapping[str, Any],
+    *,
+    clock_now: str,
+    log: Any,
+    code_commit: str | None,
+) -> None:
+    """Log a migration/recreate and write its ``migration`` batch receipt."""
+    if not (change.get("migrated") or change.get("recreated")):
+        return
+    action = "migrated" if change.get("migrated") else "recreated"
+    detail = {"table": table_id, **dict(change)}
+    warn = getattr(log, "warn", None)
+    if callable(warn):
+        warn(
+            "SCHEMA_MIGRATION",
+            f"table {table_id!r} {action}: {change.get('added', change.get('reason'))}",
+            detail,
+        )
+    migration_id = conn.execute(
+        "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
+        " detail_json) VALUES ('migration', 1, ?, ?, ?, ?)",
+        (code_commit, clock_now, clock_now, json.dumps(detail)),
+    ).lastrowid
+    if migration_id is None:
+        raise RuntimeError("migration batch INSERT produced no rowid")
+    conn.execute(
+        "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
+        (migration_id, table_id),
+    )
 
 
 def _allocate_media(conn: sqlite3.Connection, name: str, captured_at: str | None = None) -> int:
@@ -370,25 +444,27 @@ def _call_map_fn(
 ) -> Any:
     try:
         params = list(inspect.signature(map_fn).parameters.values())
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         params = []
     if len(params) >= 2:
         return map_fn(rows, emit)
     return map_fn(rows)
 
 
-def _normalise_for_compare(rows: Sequence[Mapping[str, Any]]) -> str:
-    def _norm(value: Any) -> Any:
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, (date, datetime)):
-            return value.isoformat()
-        if isinstance(value, float) and value.is_integer():
-            return value
+def _norm_for_compare(value: Any) -> Any:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, float) and value.is_integer():
         return value
+    return value
 
+
+def _normalise_row_for_compare(row: Mapping[str, Any]) -> str:
+    normalised = {key: _norm_for_compare(value) for key, value in row.items()}
     return json.dumps(
-        [{k: _norm(v) for k, v in row.items()} for row in rows],
+        normalised,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -396,18 +472,85 @@ def _normalise_for_compare(rows: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def _iter_map_outputs(
+    outputs: Any,
+    *,
+    table_id: str,
+    version: str,
+    log: RunLog,
+) -> Iterator[Any]:
+    """Consume a list/iterator/chunked map_fn result one row at a time."""
+    if isinstance(outputs, (str, bytes, bytearray, Mapping)):
+        _fail(
+            log,
+            "TRANSFORM_MAPPING_MISSING",
+            f"map_fn for table {table_id!r} version {version!r} must return a list"
+            " or iterator of row dicts",
+        )
+    try:
+        iterator = iter(outputs)
+    except TypeError:
+        _fail(
+            log,
+            "TRANSFORM_MAPPING_MISSING",
+            f"map_fn for table {table_id!r} version {version!r} must return a list"
+            " or iterator of row dicts",
+        )
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        except Exception as exc:
+            _fail(
+                log,
+                "TRANSFORM_MAPPING_MISSING",
+                f"map_fn failed for table {table_id!r} version {version!r}: {exc}",
+            )
+        if isinstance(item, Mapping):
+            yield item
+        elif isinstance(item, (list, tuple)):
+            yield from item
+        else:
+            yield item
+
+
+def _normalise_for_compare(rows: Sequence[Mapping[str, Any]]) -> str:
+    return "[" + ",".join(_normalise_row_for_compare(row) for row in rows) + "]"
+
+
+def rows_digest(rows: Iterable[Mapping[str, Any]]) -> str:
+    """Streaming SHA-256 over the canonical row-array JSON representation."""
+    digest = hashlib.sha256()
+    digest.update(b"[")
+    first = True
+    for row in rows:
+        if not first:
+            digest.update(b",")
+        first = False
+        digest.update(_normalise_row_for_compare(row).encode("utf-8"))
+    digest.update(b"]")
+    return digest.hexdigest()
+
+
+def iter_standard_rows(
+    conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
+) -> Iterator[dict[str, Any]]:
+    """Yield current standard rows as spec-ordered dicts without materialising."""
+    names = [field.name for field in spec]
+    cols = ", ".join(f'"{name}"' for name in names)
+    cursor = conn.execute(
+        f'SELECT {cols} FROM "{table_id}" ORDER BY rowid'  # noqa: S608 - allowlisted
+    )
+    for row in cursor:
+        yield dict(zip(names, row, strict=True))
+
+
 def read_standard_rows(
     conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]
 ) -> list[dict]:
     """Current standard rows as spec-ordered dicts (comparison baseline)."""
-    names = [field.name for field in spec]
-    cols = ", ".join(f'"{name}"' for name in names)
-    return [
-        dict(zip(names, row, strict=True))
-        for row in conn.execute(
-            f'SELECT {cols} FROM "{table_id}" ORDER BY rowid'  # noqa: S608 - allowlisted
-        )
-    ]
+    return list(iter_standard_rows(conn, table_id, spec))
 
 
 def _resolve_quarantine_batch(
@@ -426,6 +569,47 @@ def _resolve_quarantine_batch(
             f"cannot quarantine transform rows for table {table_id!r}: no ingest batch"
         )
     return int(row[0])
+
+
+class _ProposedRows:
+    """SQLite temp-table staging for validated rows (bounded Python memory)."""
+
+    def __init__(self, conn: sqlite3.Connection, table_id: str, spec: Sequence[FieldSpec]) -> None:
+        self.conn = conn
+        self.table_id = table_id
+        self.spec = list(spec)
+        self.count = 0
+        conn.execute('DROP TABLE IF EXISTS temp."_eco_proposed_rows"')
+        cols = ", ".join(f'"{field.name}"' for field in self.spec)
+        conn.execute(
+            'CREATE TEMP TABLE "_eco_proposed_rows"'
+            f' ("__seq" INTEGER PRIMARY KEY AUTOINCREMENT, {cols})'
+        )
+
+    def append(self, row: Mapping[str, Any]) -> None:
+        names = [field.name for field in self.spec]
+        cols = ", ".join(f'"{name}"' for name in names)
+        marks = ", ".join(["?"] * len(names))
+        self.conn.execute(
+            f'INSERT INTO temp."_eco_proposed_rows" ({cols}) VALUES ({marks})',  # noqa: S608 - allowlisted
+            [row[name] for name in names],
+        )
+        self.count += 1
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        names = [field.name for field in self.spec]
+        cols = ", ".join(f'"{name}"' for name in names)
+        cursor = self.conn.execute(
+            f'SELECT {cols} FROM temp."_eco_proposed_rows" ORDER BY "__seq"'  # noqa: S608 - allowlisted
+        )
+        for row in cursor:
+            yield dict(zip(names, row, strict=True))
+
+    def close(self) -> None:
+        self.conn.execute('DROP TABLE IF EXISTS temp."_eco_proposed_rows"')
 
 
 @dataclass(frozen=True)
@@ -451,6 +635,7 @@ def run_table_transform(
     ingest_batch_id: int | None,
     code_commit: str | None = None,
     on_schema_drift: str = "fail",
+    published: bool = False,
     only_versions: Sequence[str] | None = None,
     only_pks: Sequence[str] | None = None,
     replace: bool = True,
@@ -477,30 +662,16 @@ def run_table_transform(
     use); with ``replace=False`` the result upserts by target PK instead
     of replacing the table — unmapped rows are never deleted.
     """
-    if on_schema_drift not in ("fail", "migrate"):
-        raise ValueError(f"unknown on_schema_drift {on_schema_drift!r}")
-    if on_schema_drift == "migrate":
-        migration = migrate_standard_table(conn, table_id, spec)
-    else:
-        ensure_standard_table(conn, table_id, spec)
-        migration = {"migrated": False}
-    if migration.get("migrated"):
-        log.warn(
-            "SCHEMA_MIGRATION",
-            f"table {table_id!r} migrated: added {migration.get('added')}",
-            {"table": table_id, **migration},
-        )
-        migration_id = conn.execute(
-            "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
-            " detail_json) VALUES ('migration', 1, ?, ?, ?, ?)",
-            (code_commit, clock_now, clock_now, json.dumps({"table": table_id, **migration})),
-        ).lastrowid
-        if migration_id is None:
-            raise RuntimeError("migration batch INSERT produced no rowid")
-        conn.execute(
-            "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)",
-            (migration_id, table_id),
-        )
+    existed_before = _live_signature(conn, table_id) is not None
+    migration = apply_schema_policy(conn, table_id, spec, on_schema_drift, published=published)
+    record_schema_change(
+        conn,
+        table_id,
+        migration,
+        clock_now=clock_now,
+        log=log,
+        code_commit=code_commit,
+    )
     field_by_name = {field.name: field for field in spec}
     fk_checks: list[tuple[str, str, str]] = [
         (field.name, field.fk[0], field.fk[1]) for field in spec if field.fk is not None
@@ -520,7 +691,7 @@ def run_table_transform(
         writer = {"INFO": log.info, "WARN": log.warn, "ERROR": log.error}[level]
         writer(code, message, data or {})
 
-    proposed: list[dict] = []
+    proposed = _ProposedRows(conn, table_id, spec)
     quarantined = 0
     dropped_orphans = 0
     corrections_applied = 0
@@ -701,13 +872,9 @@ def run_table_transform(
                 "TRANSFORM_MAPPING_MISSING",
                 f"map_fn failed for table {table_id!r} version {version!r}: {exc}",
             )
-        if not isinstance(outputs, list):
-            _fail(
-                log,
-                "TRANSFORM_MAPPING_MISSING",
-                f"map_fn for table {table_id!r} version {version!r} must return a list",
-            )
-        for index, out in enumerate(outputs):
+        for index, out in enumerate(
+            _iter_map_outputs(outputs, table_id=table_id, version=version, log=log)
+        ):
             if not isinstance(out, dict):
                 message = (
                     f"table {table_id!r} version {version!r} ordinal {index}:"
@@ -786,6 +953,18 @@ def run_table_transform(
                 seen_target_pks.add(target_key)
             if spk is not None:
                 passed_pks.add(spk)
+            for field in spec:
+                value = row[field.name]
+                if field.type == "media_ref" and isinstance(value, str):
+                    if not value.strip():
+                        row[field.name] = None
+                        continue
+                    captured = (
+                        _media_captured_at(row.get(media_date_field))
+                        if media_date_field is not None
+                        else None
+                    )
+                    row[field.name] = _allocate_media(conn, value, captured)
             proposed.append(row)
 
         # Prune stale TRANSFORM_VALIDATION_FAILED quarantine rows for this
@@ -821,27 +1000,8 @@ def run_table_transform(
             {"table": table_id, "dropped": dropped_orphans},
         )
 
-    for row in proposed:
-        for field in spec:
-            value = row[field.name]
-            if field.type == "media_ref" and isinstance(value, str):
-                # Blank names are absent photos, not index entries: validation
-                # nulls them on live sources, but frozen history rides through
-                # verbatim — normalise here so no consumer can mint a phantom
-                # '' row that 400s forever. (Nullable columns hold NULL; a
-                # non-nullable blank fails loudly at insert instead.)
-                if not value.strip():
-                    row[field.name] = None
-                    continue
-                captured = (
-                    _media_captured_at(row.get(media_date_field))
-                    if media_date_field is not None
-                    else None
-                )
-                row[field.name] = _allocate_media(conn, value, captured)
-
     if not replace:
-        return _write_upsert(
+        result = _write_upsert(
             conn,
             table_id=table_id,
             spec=spec,
@@ -854,6 +1014,8 @@ def run_table_transform(
             only_pks=only_pks,
             corrections=corrections_applied,
         )
+        proposed.close()
+        return result
 
     columns = ", ".join(f'"{field.name}"' for field in spec)
     placeholders = ", ".join(["?"] * len(spec))
@@ -865,16 +1027,19 @@ def run_table_transform(
         ).fetchone()
         is not None
     )
-    if not reconciled and _normalise_for_compare(proposed) == _normalise_for_compare(
-        read_standard_rows(conn, table_id, spec)
+    if (
+        not reconciled
+        and existed_before
+        and rows_digest(proposed) == rows_digest(iter_standard_rows(conn, table_id, spec))
     ):
+        proposed.close()
         return BatchReport(batch_id=None, kind="transform", tables_affected=[table_id])
 
     conn.execute(f'DELETE FROM "{table_id}"')  # noqa: S608 - allowlisted table
     insert_sql = f'INSERT INTO "{table_id}" ({columns}) VALUES ({placeholders})'  # noqa: S608 - allowlisted
     conn.executemany(
         insert_sql,
-        [[row[field.name] for field in spec] for row in proposed],
+        ([row[field.name] for field in spec] for row in proposed),
     )
     batch_id = conn.execute(
         "INSERT INTO batches (kind, ok, code_commit, started_at, finished_at,"
@@ -891,8 +1056,13 @@ def run_table_transform(
     conn.execute(
         "INSERT INTO batch_tables (batch_id, table_id) VALUES (?, ?)", (batch_id, table_id)
     )
+    inserted_count = len(proposed)
+    proposed.close()
     return BatchReport(
-        batch_id=batch_id, kind="transform", tables_affected=[table_id], inserted=len(proposed)
+        batch_id=batch_id,
+        kind="transform",
+        tables_affected=[table_id],
+        inserted=inserted_count,
     )
 
 
@@ -902,7 +1072,7 @@ def _write_upsert(
     table_id: str,
     spec: Sequence[FieldSpec],
     pk_fields: list[str],
-    proposed: list[dict],
+    proposed: _ProposedRows,
     clock_now: str,
     log: RunLog,
     code_commit: str | None,
@@ -915,7 +1085,7 @@ def _write_upsert(
     Pure no-ops (nothing proposed) skip with ``batch_id=None``; any upsert
     writes a ``transform`` receipt with the scope in its detail.
     """
-    if not proposed:
+    if len(proposed) == 0:
         return BatchReport(batch_id=None, kind="transform", tables_affected=[table_id])
     if not pk_fields:
         raise ValueError(
@@ -985,9 +1155,14 @@ def _write_upsert(
 
 __all__ = [
     "SUPPORTED_TYPES",
+    "apply_schema_policy",
     "check_spec_supported",
     "ddl_for_table",
     "ensure_standard_table",
+    "iter_standard_rows",
     "read_standard_rows",
+    "record_schema_change",
+    "recreate_standard_table",
+    "rows_digest",
     "run_table_transform",
 ]

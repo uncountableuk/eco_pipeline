@@ -4,9 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2027-01-01]
 
 ### Added
+- Portability baseline: cross-platform `PipelineLock` backend seam (`fcntl.flock` POSIX / `msvcrt.locking` Windows) with pipeline-id metadata, Python `>=3.12` metadata/docs and a 3.12/3.13/3.14 CI matrix.
+- Public extension seams: `LiveFetchable` protocol with legacy live-method compatibility adapter, `AssetResolver`/`AssetResolutionContext` protocol with `Pipeline.register_asset_resolver` and built-in resolvers, and provider-owned rclone address/flags contract (`GoogleDrive` keeps Drive options out of generic `RcloneSyncRunner`).
+- Built-in DAG lineage for `stage_raw` (auto-derived local source inputs) and `load_standard_tables` (`staged=[...]` inputs, target `Table`/`TableSet` outputs); newly created empty tables emit one initial 0-row `transform` receipt.
+- Streaming row-by-row SHA-256 table-change digest, iterator/chunked `map_fn` output support with temp-table row staging, per-table `on_schema_drift` (`fail`/`migrate`/`recreate`) including `WriteTable.conn`, and symbolic `start_of_year` date config token.
 - Generic canonical `blueprints` skill defining blueprint lifecycle statuses (`DRAFT`, `INFORMATIONAL`, `IMPLEMENTED` with `**Implemented in:**`, `SUPERSEDED` with `**Superseded by:**`, `WITHDRAWN`), DRAFT-editability and `**Depends on:**` rules.
 - DRAFT blueprints `006-2027-01-multi_pipeline_dashboard_registry_and_switcher.md` (multi-pipeline dashboard registry/switcher/state isolation) and `007-2027-01-engine_portability_extensibility_and_lineage_hardening.md` (portability, extension seams, provider-neutral sync, DAG lineage, streaming/schema evolution and `start_of_year`); revised DRAFT `004` to depend on `006`; backfilled status headers across `001`–`005`.
 - `tests/test_blueprints.py` guards blueprint status/version/supersession/dependency metadata and same-repo blueprint filename references.

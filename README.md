@@ -11,7 +11,7 @@ reports stay in the consuming project repository.
 
 ## Requirements
 
-- Python 3.14+
+- Python 3.12+
 - No third-party runtime dependencies — the engine imports only the Python
   standard library (`tests/test_stdlib_guard.py` enforces this).
 

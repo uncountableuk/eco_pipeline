@@ -66,7 +66,7 @@ def test_pyproject_public_metadata():
     assert project["name"] == "eco-pipeline"
     assert re.fullmatch(r"\d+\.\d+\.\d+", project["version"])
     assert project["license"] == "MIT"
-    assert project["requires-python"] == ">=3.14"
+    assert project["requires-python"] == ">=3.12"
     assert project["dependencies"] == []
     assert project["readme"] == "README.md"
     assert "LICENSE" in project["license-files"]
@@ -103,7 +103,7 @@ def test_community_files_are_public_facing():
         assert command in contributing
     assert "sync_skills.py --check" in contributing
     assert "make e2e" in contributing
-    assert "Python 3.14" in contributing
+    assert "Python 3.12" in contributing
     assert "Never commit secrets" in contributing or "never commit" in contributing.lower()
 
     assert "GitHub Private Vulnerability Reporting" in security

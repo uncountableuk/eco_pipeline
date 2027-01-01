@@ -35,10 +35,12 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
 
 - `map_fn` receives a `list[dict]` of raw payloads, optionally a second `emit` callback
   (`map_fn(rows)` or `map_fn(rows, emit)` — the factory chooses). Apart from `emit`, the fn
-  is pure: no DB, no network (pandas allowed inside). Sources stream (`Iterable`; loaders
-  batch `executemany` ~5k rows), but `map_fn` sees the whole version scope at once —
-  documented assumption, valid to ~1e5 rows; chunked/streaming mapping is the recorded
-  follow-up for million-row domains (acoustics, telemetry), not v1.
+  is pure: no DB, no network (pandas allowed inside). The default callable contract
+  stays list-in/list-out; an optional streaming path accepts a returned
+  iterator/generator of row dicts or chunks of row dicts, consumed one row at a
+  time per `(version, branch)`. Validated rows stage in a SQLite temp table and
+  replace the live table transactionally when changed, preserving quarantine,
+  orphan and receipt semantics with bounded Python memory.
 - `emit(code, level, message, data)` writes to the run's `RunLog`; engine codes are bare,
   client factories use `<PROJECT>_*`.
 - `map_fn` may do **whatever the table needs**: 1:1 rows, filtered subsets, fan-outs,
@@ -73,11 +75,14 @@ write. (`transform` never ingests members — `load` does; it reads staged `raw`
   row lands in `raw_quarantine` with the staged payload, `TRANSFORM_VALIDATION_FAILED`
   and a `QUARANTINE_ROW` count while valid rows proceed. Mapping crashes (`map_fn`
   raising) always fail loudly — quarantine covers bad values, never broken code.
-- **Receipt rule:** the orchestrator always computes the new table state and compares its
-  canonical hash against the existing standard table. It writes a `transform` receipt when
-  a newer ingest was reconciled **or** the rows changed (code/mapping/config/correction
-  edits with no new ingest); only true no-ops (nothing newer, identical output) skip. A
-  schema evolution inside `transform()` writes **both** a `kind='migration'` receipt and a
+- **Receipt rule:** the orchestrator computes a streaming row-by-row SHA-256
+  digest over the canonical row representation of the new state and the existing
+  standard table. It writes a `transform` receipt when a newer ingest was
+  reconciled **or** the rows changed (code/mapping/config/correction edits with
+  no new ingest); only true no-ops (nothing newer, identical output) skip. A
+  newly created table that projects zero rows gets one initial 0-row
+  `transform` receipt; subsequent 0-row runs skip. A schema evolution inside
+  `transform()` writes **both** a `kind='migration'` receipt and a
   `kind='transform'` receipt in the same transaction.
 - **Stale quarantine cleanup:** during `run_table_transform`, `TRANSFORM_VALIDATION_FAILED`
   quarantine rows for the processed slice whose `source_pk` is no longer in `raw` or passed
@@ -114,8 +119,11 @@ Parents build first (topological table order); each child row with a non-NULL
 FK value is checked against the parent's standard table in the same transaction
 (`fail` / `quarantine` / `drop`, default `fail`; no auto-cascade in v1).
 Full-table runs replace; scoped runs upsert by target PK. Additive schema drift
-with `evolve=True` swaps via `<table>__new` with a `migration` receipt.
-(Deferred: `geometry` — WKT/GeoJSON/GeoPackage support is recorded future work, not v1.)
+with `on_schema_drift="migrate"` (or legacy `evolve=True`) swaps via
+`<table>__new` with a `migration` receipt; `"recreate"` drops and recreates
+explicitly disposable non-published tables, and default `"fail"` raises.
+(Deferred: native `geometry` — WKT/GeoJSON/GeoPackage support beyond GeoJSON
+stored in `json` columns is recorded future work, not v1.)
 
 Stdlib-only runtime stands; the waiver path is documented but unspent.
 

@@ -12,15 +12,17 @@ publish push includes them.
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from eco_pipeline.interfaces import (
     CloudProvider as _CloudProvider,
+    RcloneAddress,
     SyncType,
 )
 from eco_pipeline.rclone import DEFAULT_CONFIG_PATH
@@ -223,12 +225,14 @@ class GoogleDrive(_CloudProvider):
         auth: Any = None,
         runner: Any = None,
         config_path: str | Path | None = None,
+        remote_name: str | None = None,
     ) -> None:
         super().__init__()
         self.credentials = dict(credentials or {})
         self._auth = auth
         self._runner = runner
         self._config_path = Path(config_path) if config_path else None
+        self.remote_name = remote_name
 
     def bind_runner(self, runner: Any = None) -> Any:
         """Attach the transport seam (live default when ``None``)."""
@@ -340,6 +344,48 @@ class GoogleDrive(_CloudProvider):
 
         return self._runner is None or isinstance(self._runner, _Live)
 
+    def _drive_rclone_spec(self) -> Any:
+        from eco_pipeline.rclone_drive import DEFAULT_REMOTE_NAME, GoogleDriveRcloneSpec
+
+        remote_name = self.remote_name
+        if remote_name is None:
+            runner_name = getattr(self._runner, "remote_name", None)
+            remote_name = runner_name if isinstance(runner_name, str) else DEFAULT_REMOTE_NAME
+        return GoogleDriveRcloneSpec(remote_name)
+
+    def rclone_address(self, remote_id: str, relative_subdir: str) -> RcloneAddress:
+        """Google Drive-owned rclone target address and address flags."""
+        return cast(
+            RcloneAddress, self._drive_rclone_spec().rclone_address(remote_id, relative_subdir)
+        )
+
+    def rclone_flags(self, operation: str) -> tuple[str, ...]:
+        """Google Drive-owned rclone option flags for one operation."""
+        return cast(tuple[str, ...], self._drive_rclone_spec().rclone_flags(operation))
+
+    def rclone_push_flags(self) -> tuple[str, ...]:
+        """Google Drive push-only rclone flags."""
+        return cast(tuple[str, ...], self._drive_rclone_spec().rclone_push_flags())
+
+    @staticmethod
+    def _runner_accepts_provider(runner: Any, method_name: str) -> bool:
+        try:
+            signature = inspect.signature(getattr(runner, method_name))
+        except (TypeError, ValueError):
+            return False
+        if "provider" in signature.parameters:
+            return True
+        return any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()
+        )
+
+    def _call_runner(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        runner = self._runner_or_raise()
+        method = getattr(runner, method_name)
+        if self._runner_accepts_provider(runner, method_name):
+            kwargs["provider"] = self
+        return method(*args, **kwargs)
+
     def sync(
         self, local_dir: Path, remote_id: str, direction: str, excludes: Sequence[str] = ()
     ) -> None:
@@ -348,23 +394,22 @@ class GoogleDrive(_CloudProvider):
             raise ValueError(f"direction must be push or pull, got {direction!r}")
         if self._needs_config_file():
             self._ensure_configured()
-        runner = self._runner_or_raise()
         if direction == "pull":
-            runner.copy_from_remote(remote_id, local_dir, excludes)
+            self._call_runner("copy_from_remote", remote_id, local_dir, excludes)
         else:
-            runner.copy_to_remote(local_dir, remote_id, excludes)
+            self._call_runner("copy_to_remote", local_dir, remote_id, excludes)
 
     def delete_remote(self, remote_id: str, rel_path: str) -> None:
         """Explicit remote delete (freeze collapse, log pruning)."""
         if self._needs_config_file():
             self._ensure_configured()
-        self._runner_or_raise().delete_remote(remote_id, rel_path)
+        self._call_runner("delete_remote", remote_id, rel_path)
 
     def list_remote_files(self, remote_id: str, rel_dir: str) -> list[str]:
         """List remote files under ``rel_dir`` (posix rel paths, files only)."""
         if self._needs_config_file():
             self._ensure_configured()
-        result: list[str] = self._runner_or_raise().list_remote_files(remote_id, rel_dir)
+        result: list[str] = self._call_runner("list_remote_files", remote_id, rel_dir)
         return result
 
 
