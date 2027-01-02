@@ -174,7 +174,7 @@ class SystemTableResolver:
         if database is None:
             return f"system table {asset.asset_id} has no database"
         try:
-            with database.read_path() as db_path:
+            with database.read_path(sync=False) as db_path:
                 path = Path(db_path)
                 if not path.exists():
                     return f"system table {asset.asset_id}: database file not found"

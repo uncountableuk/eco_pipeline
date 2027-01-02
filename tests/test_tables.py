@@ -1630,14 +1630,16 @@ def test_pipeline_registration_lifecycle_and_config_edges(tmp_path, monkeypatch)
         code_repo_path=clean_repo,
     )
     dirty_repo = _temp_git_repo(tmp_path, dirty=True)
-    with pytest.raises(Exception, match="dirty tree"):
-        no_factory.register_database(
-            "dirty_refused",
-            db_id="dirty-refused",
-            publish_to_github=True,
-            github_token="tok",  # noqa: S106 - fake credential
-            code_repo_path=dirty_repo,
-        )
+    # Declarative registration stays lazy/read-only; clean-tree checks run on
+    # write/publish paths instead (covered by workflow/path tests).
+    dirty_db = no_factory.register_database(
+        "dirty_ok",
+        db_id="dirty-ok",
+        publish_to_github=True,
+        github_token="tok",  # noqa: S106 - fake credential
+        code_repo_path=dirty_repo,
+    )
+    assert dirty_db.name == "dirty_ok"
 
     # binder seam + set order + run_all paths
     class _BindProvider(FakeProvider):

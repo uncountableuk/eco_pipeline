@@ -335,6 +335,18 @@ def _normalize_table_selection(tables: Any) -> tuple[list[Any], Any]:
     return table_list, database
 
 
+def _folder_asset(folder: Any, rel_path: str, *, directory: bool) -> LocalFile | LocalDir:
+    """Construct a derived asset through the folder so dev_mode propagates."""
+    method = getattr(folder, "subdir" if directory else "file", None)
+    if callable(method):
+        asset = method(rel_path)
+        if isinstance(asset, (LocalFile, LocalDir)):
+            return asset
+    if directory:
+        return LocalDir(rel_path, folder=folder)
+    return LocalFile(rel_path, folder=folder)
+
+
 def _source_local_asset(source: Any) -> LocalFile | LocalDir | None:
     """Best-effort public LocalFile/LocalDir asset referenced by a FileSource."""
     direct = getattr(source, "local_asset", None)
@@ -349,18 +361,22 @@ def _source_local_asset(source: Any) -> LocalFile | LocalDir | None:
     try:
         if isinstance(source, ZippedCSV):
             if source.zip_dir is not None:
-                return LocalDir(str(source.zip_dir), folder=folder)
+                return _folder_asset(folder, str(source.zip_dir), directory=True)
             if source.zip_file:
-                return LocalFile(str(source.zip_file), folder=folder)
+                return _folder_asset(folder, str(source.zip_file), directory=False)
             return None
         if isinstance(source, (CSVFile, JSONFile)):
-            return LocalFile(str(source.path), folder=folder)
+            return _folder_asset(folder, str(source.path), directory=False)
     except ValueError:
         return None
     return None
 
 
-def _stage_raw_inputs(table_list: Sequence[Any]) -> dict[str, Any]:
+def _stage_raw_inputs(
+    table_list: Sequence[Any],
+    *,
+    frozen_only: bool | None = None,
+) -> dict[str, Any]:
     inputs: dict[str, Any] = {}
     seen: set[str] = set()
     for table in table_list:
@@ -368,6 +384,8 @@ def _stage_raw_inputs(table_list: Sequence[Any]) -> dict[str, Any]:
         if not callable(ordered_sources):
             continue
         for bound in ordered_sources():
+            if frozen_only is not None and bool(getattr(bound, "frozen", False)) != frozen_only:
+                continue
             asset = _source_local_asset(getattr(bound, "source", None))
             if asset is None:
                 continue
@@ -388,7 +406,7 @@ def stage_raw(
     """Network-free raw staging from archive/JSON files already on disk."""
     table_list, database = _normalize_table_selection(tables)
     slice_asset = RawSlice(f"{name}-raw", tables=table_list, database=database)
-    inputs = _stage_raw_inputs(table_list)
+    inputs = _stage_raw_inputs(table_list, frozen_only=frozen_only)
 
     def _run(raw: RawSliceHandle, **_: Any) -> StepMetrics:
         metrics = raw.stage_raw(frozen_only=frozen_only)
@@ -458,6 +476,8 @@ def load_standard_tables(
         inputs[key] = asset
 
     outputs: dict[str, Any] = {"raw": slice_asset}
+    if db is not None and hasattr(db, "media_index_table"):
+        outputs["media_index"] = db.media_index_table
     seen_tablesets: set[str] = set()
     for table in selected_tables:
         tableset = getattr(table, "tableset", None)
@@ -512,6 +532,9 @@ def archive_media(
     outputs: dict[str, Any] = {"media": media_archive}
     if export_new_dir is not None:
         outputs["export"] = export_new_dir
+    inputs: dict[str, Any] = {}
+    if hasattr(database, "media_index_table"):
+        inputs["media_index"] = database.media_index_table
 
     def _run(media: Any, config: StepConfig, **kwargs: Any) -> StepMetrics:
         max_age = config["max_media_age_days"]
@@ -521,7 +544,7 @@ def archive_media(
 
     return Step(
         name=name,
-        inputs={},
+        inputs=inputs,
         outputs=outputs,
         fn=_run,
         config=config,

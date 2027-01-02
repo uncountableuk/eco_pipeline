@@ -47,7 +47,7 @@ pipe.set_tableset_order("survey_data", "observations")   # default: registration
 Registration is declarative — `Pipeline` builds every adapter through its
 `ReleaseAdapterFactory` (real `SQLiteReleaseAdapter(db_id=..., ...)` per handle, dev-aware;
 10-line fake factory in tests). Local-first publishing: nothing publishes unless
-`publish_to_github=True` (repo/token required iff `True`); clean-tree gates publishing,
+`publish_to_github=True` (repo/token required iff `True`); clean-tree gates write/publish paths (not declarative registration),
 warns locally.
 
 ## Running
@@ -96,6 +96,10 @@ See also: `interfaces.md` (canonical surface) · `tables.md` (TableSet/Table lif
   ephemeral_outputs=..., strict_quarantine=..., summary_out=...)` run the
   six-phase lifecycle (lock, boundary sync, prerequisites, deferred writes,
   guarded publish + folder push + keep-manifest pruning, log flush).
+- Dev-mode workflow publication is a no-op for databases/shard archives
+  (`SQLiteReleaseAdapter.publish()` returns `None`; save/sync stay
+  production-only); dev sandboxes can still be seeded/resynced from the latest
+  production release where configured.
 - `pipe.describe(dev_mode=..., dashboard_base=...)` emits deterministic
   Markdown + Mermaid topology; `python -m eco_pipeline.cli` exposes `run`,
   `config`, and `describe`. Site-rule identifiers resolve to clickable

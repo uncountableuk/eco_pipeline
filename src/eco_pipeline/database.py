@@ -248,7 +248,15 @@ class Database:
             ) from None
 
     @contextmanager
-    def read_path(self) -> Any:
+    def read_path(self, sync: bool = True) -> Any:
+        if not sync:
+            try:
+                read_cm = self._handle.read_path(sync=False)
+            except TypeError:
+                read_cm = self._handle.read_path()
+            with read_cm as path:
+                yield path
+            return
         with self._handle.read_path() as path:
             yield path
 

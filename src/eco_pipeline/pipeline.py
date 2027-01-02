@@ -82,24 +82,6 @@ def _git_head(code_repo_path: str | Path | None) -> str | None:
     return None
 
 
-def _require_clean_tree(code_repo_path: str | Path | None, owner: str) -> None:
-    """Fail fast on dirty checkouts before any network or Drive work.
-
-    Prod-only guard: publishing from a dirty tree would stamp releases with
-    an unrepeatable state. Skipped for dev mode and injected (test) factories
-    at the call sites — only real ``_ConnectFactory`` publishes reach here.
-    """
-
-    from eco_pipeline.sqlite_release.exceptions import DirtyGitRepoError
-    from eco_pipeline.sqlite_release.git_inspector import _GitInspector
-
-    if not _GitInspector(code_repo_path or ".").is_clean():
-        raise DirtyGitRepoError(
-            f"refusing to register {owner} with publish_to_github=True from"
-            f" {code_repo_path or '.'}: dirty tree (commit or stash first)"
-        )
-
-
 class _ConnectFactory:
     """Production factory: resolve-or-create per db; presence is local-only.
 
@@ -145,7 +127,7 @@ class _ConnectFactory:
         if db_id not in self._handles:
             from eco_pipeline.sqlite_release.adapter import SQLiteReleaseAdapter
 
-            self._handles[db_id] = SQLiteReleaseAdapter.connect(
+            self._handles[db_id] = SQLiteReleaseAdapter.lazy_connect(
                 self._db_path(db_id),
                 self._github_repo,
                 db_id,
@@ -615,8 +597,6 @@ class Pipeline:
             raise ValueError(f"database {name!r} already registered")
         if publish_to_github and github_repo is None and self._site_config is not None:
             github_repo = self.get_client_repo_name()
-        if publish_to_github and not self._dev_mode and self._factory is None:
-            _require_clean_tree(code_repo_path, f"database {name!r}")
         handle = self._build_handle(
             db_id,
             publish=publish_to_github,
@@ -658,8 +638,6 @@ class Pipeline:
             raise ValueError(f"tableset {name!r} already registered")
         if publish_to_github and github_repo is None and self._site_config is not None:
             github_repo = self.get_client_repo_name()
-        if publish_to_github and not self._dev_mode and self._factory is None:
-            _require_clean_tree(code_repo_path, f"tableset {name!r}")
         handle = self._build_handle(
             db_id,
             publish=publish_to_github,
@@ -711,13 +689,6 @@ class Pipeline:
             )
         if publish_to_github and github_repo is None and self._site_config is not None:
             github_repo = self.get_client_repo_name()
-        if (
-            publish_to_github
-            and not self._dev_mode
-            and self._factory is None
-            and release_adapter_factory is None
-        ):
-            _require_clean_tree(code_repo_path, f"media archive {archive_id!r}")
         if placeholders_dir is not None and not Path(placeholders_dir).is_absolute():
             if self._dev_mode:
                 parts = Path(placeholders_dir).parts

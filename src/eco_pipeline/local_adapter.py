@@ -63,8 +63,9 @@ class LocalReleaseAdapter:
         shutil.copy2(self._path, self.sandbox_path)
 
     @contextmanager
-    def read_path(self) -> Iterator[Path]:
+    def read_path(self, sync: bool = True) -> Iterator[Path]:
         """Yield the database path for reading (no sync — nothing remote)."""
+        del sync
         if self.dev_mode:
             self._seed_from_production()
             yield self.sandbox_path

@@ -854,7 +854,11 @@ class TableSet:
 
         if self._unreceipted_write:
             return False
-        with self._handle.read_path() as db_path:
+        try:
+            read_cm = self._handle.read_path(sync=False)
+        except TypeError:
+            read_cm = self._handle.read_path()
+        with read_cm as db_path:
             if not db_path.exists():
                 return False
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)

@@ -753,11 +753,12 @@ class WorkflowRunner:
         ]
         if bad:
             raise WorkflowError(f"refusing to publish: database(s) not consumable: {bad}")
-        self._publish_deferred_shards()
-        for session in sessions:
-            publisher = getattr(session.database, "publish", None)
-            if callable(publisher):
-                publisher()
+        if not self.pipeline.dev_mode:
+            self._publish_deferred_shards()
+            for session in sessions:
+                publisher = getattr(session.database, "publish", None)
+                if callable(publisher):
+                    publisher()
         for session in sessions:
             session.unlink_backup()
         for folder in self.pipeline.cloud_folders:
