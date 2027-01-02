@@ -252,6 +252,22 @@ class ActionForm(UIBlock):
 
 
 @dataclass(frozen=True)
+class FilterBar(UIBlock):
+    """Read-only GET filter form for custom tabs (ConfigField inputs)."""
+
+    fields: Sequence[ConfigField] = ()
+    title: str = ""
+    submit_label: str = "Apply"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "fields", tuple(self.fields))
+        if not isinstance(self.title, str):
+            raise ValueError("FilterBar title must be a string")
+        if not isinstance(self.submit_label, str) or not self.submit_label.strip():
+            raise ValueError("FilterBar submit_label must be non-empty")
+
+
+@dataclass(frozen=True)
 class Section(UIBlock):
     """Collapsible or titled grouping container holding child blocks."""
 
@@ -282,6 +298,7 @@ __all__ = [
     "DownloadItem",
     "ExternalLinkBar",
     "FileDownloadList",
+    "FilterBar",
     "ImageCard",
     "ImageGallery",
     "ImageProvider",

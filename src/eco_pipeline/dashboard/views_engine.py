@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -14,11 +15,16 @@ from eco_pipeline.dashboard.blocks import (
     FileDownloadList,
     MarkdownBlock,
 )
-from eco_pipeline.dashboard.context import iter_pipeline_assets
+from eco_pipeline.dashboard.context import (
+    iter_pipeline_output_assets,
+    sheet_preview_path,
+)
 from eco_pipeline.dashboard.html_render import esc, render_blocks, render_config_field
 from eco_pipeline.dashboard.markdown_render import render_markdown
 from eco_pipeline.dashboard.state import lock_summary, read_log_records
 from eco_pipeline.folders import LocalDir, LocalFile
+from eco_pipeline.gsheets import GoogleSheetTab
+from eco_pipeline.links import is_safe_external_url
 from eco_pipeline.rawstore import SystemClock
 from eco_pipeline.workflow import WorkflowRunner, external_inputs
 
@@ -41,6 +47,36 @@ def _page_head(title: str, lead: str, badges: str = "") -> str:
         f'<p class="eco-lead">{esc(lead)}</p>'
         f"</div>{badge_html}</section>"
     )
+
+
+def _format_log_record(record: Mapping[str, Any]) -> str:
+    """Render one RunLog record with structured ``data`` details."""
+    base = (
+        f"{record.get('ts', '')} [{record.get('level', '')}]"
+        f" {record.get('code', '')} {record.get('message', '')}".strip()
+    )
+    data = record.get("data")
+    if not isinstance(data, Mapping):
+        return base
+    details: list[str] = []
+    step_name = data.get("step") or data.get("span")
+    if step_name:
+        details.append(f"step={step_name}")
+    metrics = data.get("metrics")
+    if isinstance(metrics, Mapping) and metrics:
+        metric_text = ", ".join(f"{key}={value}" for key, value in sorted(metrics.items()))
+        details.append(f"metrics={metric_text}")
+    duration = data.get("duration_s")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        details.append(f"duration={float(duration):.3f}s")
+    error = data.get("exc")
+    if error:
+        exc_type = data.get("exc_type")
+        prefix = f"{exc_type}: " if exc_type else ""
+        details.append(f"error={prefix}{error}")
+    if details:
+        return f"{base} — " + "; ".join(details)
+    return base
 
 
 def _missing_prerequisites(pipeline: Any, workflow: Any) -> list[str]:
@@ -160,11 +196,7 @@ def _render_log_history(pipeline: Any) -> str:
     for index, source in enumerate(order):
         lines = []
         for record in grouped[source]:
-            ts = record.get("ts", "")
-            level = record.get("level", "")
-            code = record.get("code", "")
-            message = record.get("message", "")
-            lines.append(f"{ts} [{level}] {code} {message}".strip())
+            lines.append(_format_log_record(record))
         open_attr = " open" if index == 0 else ""
         body = esc("\n".join(lines))
         sections.append(
@@ -466,6 +498,79 @@ def _database_tables(ctx: Any, db_name: str) -> list[tuple[str, str]]:
     return [(str(row[0]), str(row[1])) for row in rows]
 
 
+def _download_assets(ctx: Any) -> list[tuple[str, Any]]:
+    """Output-only LocalFile/LocalDir assets, deduped root-first."""
+    pipeline = ctx.pipeline
+    candidates: list[tuple[str, Any, Path]] = []
+    for asset_id, asset in iter_pipeline_output_assets(pipeline).items():
+        if not isinstance(asset, (LocalFile, LocalDir)):
+            continue
+        try:
+            resolved = asset.resolve(dev_mode=ctx.dev_mode).resolve()
+        except (OSError, TypeError, ValueError):
+            continue
+        candidates.append((asset_id, asset, resolved))
+    candidates.sort(key=lambda item: (len(item[2].parts), str(item[2])))
+    selected_dirs: list[Path] = []
+    seen_files: set[Path] = set()
+    selected: list[tuple[str, Any]] = []
+    for asset_id, asset, path in candidates:
+        if isinstance(asset, LocalDir):
+            if any(path == chosen or path.is_relative_to(chosen) for chosen in selected_dirs):
+                continue
+            selected_dirs.append(path)
+            selected.append((asset_id, asset))
+        else:
+            if path in seen_files or any(
+                path == chosen or path.is_relative_to(chosen) for chosen in selected_dirs
+            ):
+                continue
+            seen_files.add(path)
+            selected.append((asset_id, asset))
+    return selected
+
+
+def _sheet_outputs(pipeline: Any) -> list[tuple[str, Any]]:
+    return [
+        (asset_id, asset)
+        for asset_id, asset in iter_pipeline_output_assets(pipeline).items()
+        if isinstance(asset, GoogleSheetTab)
+    ]
+
+
+def _schema_markdown(
+    ctx: Any,
+    db_name: str,
+    table_name: str,
+    registered: Any,
+    columns: Sequence[str],
+) -> str:
+    if registered is not None:
+        return str(registered.describe_markdown(dev_mode=ctx.dev_mode))
+    view_sql: str | None = None
+    database = ctx.pipeline.database(db_name)
+    for tableset in getattr(database, "tablesets", {}).values():
+        views = getattr(tableset, "views", {})
+        if table_name in views:
+            view_sql = str(views[table_name])
+            break
+    if view_sql is None:
+        sql_rows = _safe_query(
+            ctx,
+            db_name,
+            "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+            (table_name,),
+        )
+        if sql_rows and sql_rows[0][0]:
+            view_sql = str(sql_rows[0][0])
+    lines = [f"### `{table_name}`", ""]
+    if view_sql:
+        lines.extend([f"```sql\n{view_sql}\n```", ""])
+    if columns:
+        lines.append("**Columns:** " + ", ".join(f"`{col}`" for col in columns))
+    return "\n".join(lines).rstrip()
+
+
 def render_data(
     ctx: Any,
     *,
@@ -545,10 +650,14 @@ def render_data(
                         if candidate.name == selected_table:
                             registered = candidate
                             break
-                    schema_md = (
-                        registered.describe_markdown(dev_mode=ctx.dev_mode)
-                        if registered is not None
-                        else f"### `{selected_table}`"
+                    columns_rows = _safe_query(
+                        ctx,
+                        selected_db,
+                        f"PRAGMA table_info({_quote_ident(selected_table)})",
+                    )
+                    columns = [str(row[1]) for row in columns_rows]
+                    schema_md = _schema_markdown(
+                        ctx, selected_db, selected_table, registered, columns
                     )
                     main_parts.append(
                         f'<details class="eco-disclosure"><summary>Schema: '
@@ -556,25 +665,35 @@ def render_data(
                         f'<div class="eco-markdown">{render_markdown(schema_md)}</div>'
                         "</details>"
                     )
-                    columns_rows = _safe_query(
-                        ctx,
-                        selected_db,
-                        f"PRAGMA table_info({_quote_ident(selected_table)})",
-                    )
-                    columns = [str(row[1]) for row in columns_rows]
+                    try:
+                        offset = max(0, int(_first(query, "offset") or "0"))
+                    except ValueError:
+                        offset = 0
                     rows: list[tuple[Any, ...]] = []
+                    total = 0
                     if columns:
                         quoted_table = _quote_ident(selected_table)
-                        select_sql = f"SELECT * FROM {quoted_table}"  # noqa: S608 - allowlisted table identifier
+                        where_sql = ""
                         params: list[Any] = []
                         if search:
                             clauses = [
                                 f"CAST({_quote_ident(col)} AS TEXT) LIKE ?" for col in columns
                             ]
-                            select_sql += " WHERE " + " OR ".join(clauses)
+                            where_sql = " WHERE " + " OR ".join(clauses)
                             params.extend([f"%{search}%"] * len(columns))
-                        select_sql += " LIMIT 200"
-                        rows = _safe_query(ctx, selected_db, select_sql, params)
+                        count_rows = _safe_query(
+                            ctx,
+                            selected_db,
+                            f"SELECT COUNT(*) FROM {quoted_table}{where_sql}",  # noqa: S608 - allowlisted identifier/params
+                            params,
+                        )
+                        total = int(count_rows[0][0]) if count_rows else 0
+                        rows = _safe_query(
+                            ctx,
+                            selected_db,
+                            f"SELECT * FROM {quoted_table}{where_sql} LIMIT 200 OFFSET ?",  # noqa: S608
+                            [*params, offset],
+                        )
                     main_parts.append(
                         f'<form method="get" action="/p/{esc(pipeline_id)}/data"'
                         ' class="eco-search-form">'
@@ -587,8 +706,28 @@ def render_data(
                     )
                     main_parts.append(
                         '<p class="eco-muted eco-row-hint">'
-                        f"{len(rows)} row(s) shown (limit 200).</p>"
+                        f"{len(rows)} row(s) shown of {total} (limit 200, offset {offset}).</p>"
                     )
+                    if offset > 0 or offset + len(rows) < total:
+                        nav: list[str] = []
+                        base_query: dict[str, Any] = {
+                            "db": selected_db,
+                            "table": selected_table,
+                            "q": search,
+                        }
+                        if offset > 0:
+                            prev_query = {**base_query, "offset": max(0, offset - 200)}
+                            nav.append(
+                                f'<a class="eco-pill" href="/p/{esc(pipeline_id)}/data?'
+                                f'{urlencode(prev_query)}">Previous</a>'
+                            )
+                        if offset + len(rows) < total:
+                            next_query = {**base_query, "offset": offset + 200}
+                            nav.append(
+                                f'<a class="eco-pill" href="/p/{esc(pipeline_id)}/data?'
+                                f'{urlencode(next_query)}">Next</a>'
+                            )
+                        main_parts.append("".join(nav))
                     main_parts.append(
                         render_blocks(
                             [
@@ -628,11 +767,10 @@ def render_data(
             )
         )
     downloads_by_asset: dict[str, list[Any]] = {}
-    for asset_id, asset in iter_pipeline_assets(pipeline).items():
-        if isinstance(asset, (LocalFile, LocalDir)):
-            items = ctx.list_downloads(asset_id)
-            if items:
-                downloads_by_asset[asset_id] = items
+    for asset_id, _asset in _download_assets(ctx):
+        items = ctx.list_downloads(asset_id)
+        if items:
+            downloads_by_asset[asset_id] = items
     downloads = [item for items in downloads_by_asset.values() for item in items]
     parts.append('<section class="eco-card eco-downloads-card"><h2>Files &amp; downloads</h2>')
     if downloads:
@@ -669,6 +807,47 @@ def render_data(
     else:
         parts.append('<p class="eco-muted">No downloadable LocalFile/LocalDir assets.</p>')
     parts.append("</section>")
+    sheet_outputs = _sheet_outputs(pipeline)
+    if sheet_outputs:
+        parts.append('<section class="eco-card eco-sheets-card"><h2>Google Sheet outputs</h2>')
+        for asset_id, tab in sheet_outputs:
+            title = esc(getattr(tab, "tab_name", "sheet"))
+            if ctx.dev_mode:
+                preview = sheet_preview_path(pipeline, tab, dev_mode=True)
+                if preview.is_file():
+                    href = (
+                        f"/p/{esc(pipeline_id)}/files/download?"
+                        f"{urlencode({'root': asset_id, 'path': preview.name})}"
+                    )
+                    parts.append(
+                        f'<div class="eco-download-item"><a href="{href}">'
+                        f"{title} — preview CSV</a></div>"
+                    )
+                else:
+                    parts.append(
+                        f'<div class="eco-download-item">{title} — '
+                        '<span class="eco-muted">preview CSV not generated yet</span></div>'
+                    )
+            else:
+                resolver = getattr(pipeline, "resolve_external_url", None)
+                url = (
+                    resolver(
+                        "spreadsheet_id",
+                        getattr(tab, "spreadsheet_id", ""),
+                        dev_mode=False,
+                    )
+                    if callable(resolver)
+                    else None
+                )
+                if is_safe_external_url(url):
+                    parts.append(
+                        f'<div class="eco-download-item"><a class="eco-external-link"'
+                        f' href="{esc(str(url))}" target="_blank"'
+                        f' rel="noopener noreferrer">{title} — open Google Sheet</a></div>'
+                    )
+                else:
+                    parts.append(f'<div class="eco-download-item">{title}</div>')
+        parts.append("</section>")
     return "\n".join(parts)
 
 
@@ -723,30 +902,24 @@ def render_live_panel(
     busy = bool(lock_meta)
     status = lock_summary(lock_meta)
     records = read_log_records(pipeline.log.logs_dir, max_files=5, max_records=80)
-    lines = []
-    for record in records:
-        lines.append(
-            f"{record.get('ts', '')} [{record.get('level', '')}]"
-            f" {record.get('code', '')} {record.get('message', '')}".strip()
-        )
+    lines = [_format_log_record(record) for record in records]
     recent = "\n".join(lines)
     progress = [
         record
         for record in records
         if str(record.get("code", "")).startswith(("WORKFLOW_", "span_"))
     ][-10:]
-    progress_lines = "\n".join(
-        f"{record.get('code', '')} {record.get('message', '')}".strip() for record in progress
-    )
+    progress_lines = "\n".join(_format_log_record(record) for record in progress)
     lock_class = "busy" if busy else "idle"
+    interval = "2s" if busy else "15s"
     return (
         f'<div id="live-panel" class="eco-live-panel"'
         f' hx-get="/p/{esc(pipeline_id)}/runs/live-panel"'
-        f' hx-trigger="every 2s" hx-swap="outerHTML">'
+        f' hx-trigger="every {interval}" hx-swap="outerHTML">'
         '<div class="eco-live-head">'
         f'<span class="eco-live-dot {lock_class}" aria-hidden="true"></span>'
         f'<span class="eco-lock {lock_class}">{esc(status)}</span>'
-        '<span class="eco-muted">Auto-refreshes every 2s</span></div>'
+        f'<span class="eco-muted">Auto-refreshes every {interval}</span></div>'
         '<div class="eco-live-grid">'
         "<div><h3>Step progress</h3>"
         f'<div class="eco-log">{esc(progress_lines or "No active progress.")}</div></div>'

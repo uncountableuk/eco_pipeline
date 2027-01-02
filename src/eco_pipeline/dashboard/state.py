@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -211,16 +212,46 @@ def build_run_command(
     return args
 
 
-def spawn_run_process(args: list[str]) -> subprocess.Popen[bytes]:
-    """Spawn the isolated child runner without a shell (output goes to its RunLog)."""
-    return subprocess.Popen(  # noqa: S603 - fixed list-form command, no shell
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
+def spawn_run_process(
+    args: list[str],
+    *,
+    logs_dir: str | Path | None = None,
+) -> subprocess.Popen[bytes]:
+    """Spawn the isolated child runner without a shell and reap it asynchronously.
+
+    Child stdout stays discarded (the workflow writes its own RunLog); stderr is
+    appended to ``<logs_dir>/runner-stderr.log`` when ``logs_dir`` is supplied so
+    pre-RunLog import/registration errors are visible in the dashboard.
+    """
+    stderr_path: Path | None = None
+    if logs_dir is not None:
+        stderr_path = Path(logs_dir) / "runner-stderr.log"
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    if stderr_path is None:
+        proc = subprocess.Popen(  # noqa: S603 - fixed list-form command, no shell
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    else:
+        with open(stderr_path, "ab") as stderr_handle:
+            proc = subprocess.Popen(  # noqa: S603 - fixed list-form command, no shell
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_handle,
+                close_fds=True,
+                start_new_session=True,
+            )
+    threading.Thread(
+        target=proc.wait,
+        daemon=True,
+        name=f"eco-run-reaper-{proc.pid}",
+    ).start()
+    return proc
 
 
 __all__ = [

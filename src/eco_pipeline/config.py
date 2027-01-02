@@ -89,6 +89,13 @@ def coerce_config_value(
     if value is None:
         return None
     kind = field_spec.type
+    if (
+        kind in ("int", "float", "date")
+        and isinstance(value, str)
+        and not value.strip()
+        and not field_spec.required
+    ):
+        return None
     if kind == "str":
         if not isinstance(value, str):
             raise ConfigError(f"config {field_spec.name!r} wants str, got {value!r}")

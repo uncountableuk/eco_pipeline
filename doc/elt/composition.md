@@ -89,8 +89,9 @@ so restored cache entries are trusted without local output files.
   key/type consistency.
 - Built-in factories (`eco_pipeline.steps`): `fetch_live_source`
   (prefers `LiveFetchable.fetch_live`), network-free `stage_raw` (auto-derived
-  local source inputs), `load_standard_tables` (`staged=[...]` inputs and
-  target `Table`/`TableSet` outputs), `archive_media`
+  local source inputs filtered by `frozen_only` when set), `load_standard_tables`
+  (`staged=[...]` inputs, target `Table`/`TableSet` outputs plus `media_index`),
+  `archive_media` (declares `media_index` input lineage)
   (`max_media_age_days` runtime override propagated to `MediaService.backfill`
   and source adapters).
 - `pipe.run_workflow(name, overrides=..., no_cache=..., ephemeral_outputs=...,

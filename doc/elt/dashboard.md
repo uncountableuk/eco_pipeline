@@ -156,19 +156,23 @@ pipe.register_dashboard_tab(
 ```
 
 `DashboardContext` exposes `pipeline`, `dev_mode`, `site_config`,
-`database_path(name)`, `open_database_ro(name)` and
-`list_downloads(asset_id)`. `ActionForm.require_lock` is enforced server-side
-and returns `409` when the shared lock is held. Executed actions emit
-`DASHBOARD_ACTION_EXECUTED (INFO)`.
+`database_path(name)`, `open_database_ro(name)`, `list_downloads(asset_id)`,
+and read-only URL query helpers `query_param(name, default=None)`, `query`
+(`{name: (values...)}`) and `query_string` (raw request query string).
+`ActionForm.require_lock` is enforced server-side and returns `409` when the
+shared lock is held. Executed actions emit `DASHBOARD_ACTION_EXECUTED (INFO)`.
 
 UIBlock catalogue: `WorkflowActionBar`/`WorkflowShortcut`, `MetricGrid`/
 `Metric`, `ImageGallery`/`ImageCard`, `MarkdownBlock`, `DataTable`,
 `CopyableText`, `FileDownloadList`/`DownloadItem`, `ExternalLinkBar`,
-`Callout`, `ActionForm`, `Section`, `RawHTML`. `DataTable` accepts sequence
-or mapping rows (mappings are projected onto the declared columns);
-`ImageCard` exposes a download link beside click-to-zoom. `MarkdownBlock`
-renders GFM tables and turns fenced `mermaid` blocks into browser-rendered
-diagrams (`html=False`, mermaid security level `strict`).
+`Callout`, `ActionForm`, `FilterBar`, `Section`, `RawHTML`. `DataTable` accepts
+sequence or mapping rows (mappings are projected onto the declared columns);
+`ImageCard` exposes a download link beside click-to-zoom and forwards the tab's
+active query string to its image URL. `FilterBar` renders a `ConfigField`-driven
+`GET` filter form directly to the custom tab route — read-only filtering needs
+no POST/`PipelineLock`. `MarkdownBlock` renders GFM tables and turns fenced
+`mermaid` blocks into browser-rendered diagrams (`html=False`, mermaid security
+level `strict`).
 
 ## UI & accessibility notes
 
@@ -182,12 +186,31 @@ dependency is required.
 
 Each workflow exposes one form carrying its typed config fields (unique DOM
 ids prefixed per workflow), with **Run Now** and **Save Defaults**
-(`formaction` to `/config`) plus a separate **Reset Defaults** form. `/config`
-ignores run-only flags (`no_cache`, `strict_quarantine`), persists only values
-differing from code defaults, and the production confirmations are applied to
-run/save/reset/action mutations. Tables & Files groups large download lists by
-asset under collapsible disclosures; every generated heading, value and error
-message remains HTML-escaped.
+(`formaction` to `/config`) plus a separate **Reset Defaults** form. Blank
+optional `int`/`float`/`date` form values coerce to `None` (so cleared optional
+fields mean "unset"/"all" instead of `HTTP 400`); required fields still fail
+validation. `/config` ignores run-only flags (`no_cache`, `strict_quarantine`),
+persists only values differing from code defaults, and the production
+confirmations are applied to run/save/reset/action mutations.
+
+Tables & Files auto-lists downloads from step **outputs** only (explicit
+`list_downloads(asset_id)` still supports inputs), deduplicates nested
+`LocalDir`s and hides `.keep_manifest.json`/`.*.tmp` files (capped per asset).
+The SQLite browser shows total row counts, `?offset=` pagination, and schema
+drawers with registered view SQL/`PRAGMA table_info` columns for views and
+system tables. `GoogleSheetTab` outputs are surfaced automatically: dev preview
+CSVs are downloadable through the traversal-guarded download route and
+production shows the external Google Sheet link. Every generated heading, value
+and error message remains HTML-escaped.
+
+Live activity formats structured RunLog `data` (`step`, `metrics`,
+`duration_s`, `exc`), child runner stderr appends to
+`<logs_dir>/runner-stderr.log` (pre-RunLog failures stay visible), child
+processes are reaped asynchronously, and idle panels poll every 15s while busy
+runs poll every 2s. Read-only PRODUCTION views resolve on dirty development
+trees; clean-tree checks run only on write/publish paths, and dashboard probes
+(`is_consumable`, prerequisites) read local files with `sync=False` without
+creating files or calling GitHub.
 
 Workflow detail sections (cloud roots, prerequisites, configuration, topology,
 steps, asset details) render as individual disclosures, collapsed by default.

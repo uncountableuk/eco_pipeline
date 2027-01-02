@@ -106,6 +106,8 @@ class SQLiteReleaseAdapter:
         self._hash_cache: dict[tuple[str, int, int], str] = {}
         self._gh_client: _GitHubReleaseClient | None = None
         self._deferred_pre_sha: str | None = None
+        self._pending_bootstrap = False
+        self._pending_create_if_missing = False
 
     @property
     def rolling_tag(self) -> str:
@@ -488,36 +490,91 @@ class SQLiteReleaseAdapter:
             content_hash_fn=content_hash_fn,
             can_publish_fn=can_publish_fn,
         )
-        if dev_mode:
-            adapter._connect_dev(create_if_missing)
-            return adapter
-        if adapter.db_path.exists():
-            return adapter
-        client = adapter._client()
-        release = client.get_release_by_tag(adapter.rolling_tag)
+        adapter._bootstrap(create_if_missing)
+        return adapter
+
+    @classmethod
+    def lazy_connect(
+        cls,
+        db_path: Path | str,
+        github_repo: str,
+        db_id: str,
+        min_days_between_releases: int | None = 7,
+        github_token: str = "",
+        code_repo_path: Path | str = ".",
+        dev_mode: bool = False,
+        create_if_missing: bool = False,
+        api_base: str | None = None,
+        log: Any = None,
+        sync_ttl_seconds: float = 300.0,
+        gzip_level: int = 6,
+        content_hash_fn: Callable[[Path], str] | None = None,
+        can_publish_fn: Callable[[Path], bool] | None = None,
+    ) -> SQLiteReleaseAdapter:
+        """Build a deferred adapter: no I/O until a real path/publish operation."""
+        adapter = cls(
+            db_path=db_path,
+            github_repo=github_repo,
+            db_id=db_id,
+            min_days_between_releases=min_days_between_releases,
+            github_token=github_token,
+            code_repo_path=code_repo_path,
+            dev_mode=dev_mode,
+            api_base=api_base,
+            log=log,
+            sync_ttl_seconds=sync_ttl_seconds,
+            gzip_level=gzip_level,
+            content_hash_fn=content_hash_fn,
+            can_publish_fn=can_publish_fn,
+        )
+        adapter._pending_bootstrap = True
+        adapter._pending_create_if_missing = create_if_missing
+        return adapter
+
+    def _bootstrap(self, create_if_missing: bool) -> None:
+        """Resolve local state: seed/copy in dev, download/bootstrap in prod."""
+        if self.dev_mode:
+            self._connect_dev(create_if_missing)
+            return
+        if self.db_path.exists():
+            return
+        client = self._client()
+        release = client.get_release_by_tag(self.rolling_tag)
         if release is None:
             if not create_if_missing:
                 raise DatabaseNotFoundError(
-                    f"no local database at {adapter.db_path} and no remote "
-                    f"release `{adapter.rolling_tag}` in {github_repo}"
+                    f"no local database at {self.db_path} and no remote "
+                    f"release `{self.rolling_tag}` in {self.github_repo}"
                 )
-            if not adapter.git.is_clean():
-                raise DirtyGitRepoError(f"refusing to bootstrap from {code_repo_path}: dirty tree")
+            if not self.git.is_clean():
+                raise DirtyGitRepoError(
+                    f"refusing to bootstrap from {self.code_repo_path}: dirty tree"
+                )
             # Silent local create only: the first save() with real changes
             # publishes. Publishing an empty DB here would spam a release
             # per touched shard on every fresh backfill.
-            adapter.files.create_empty_db(adapter.db_path)
-            return adapter
-        metadata = adapter._fetch_metadata(client, release)
-        adapter._check_ancestry(metadata.git_commit, adapter.rolling_tag, client)
-        adapter._download_release_db(client, release, metadata)
-        adapter._last_synced_monotonic = time.monotonic()
+            self.files.create_empty_db(self.db_path)
+            return
+        metadata = self._fetch_metadata(client, release)
+        self._check_ancestry(metadata.git_commit, self.rolling_tag, client)
+        self._download_release_db(client, release, metadata)
+        self._last_synced_monotonic = time.monotonic()
         try:
-            _, etag = client.get_release_with_etag(adapter.rolling_tag)
-            adapter._synced_etag = etag
+            _, etag = client.get_release_with_etag(self.rolling_tag)
+            self._synced_etag = etag
         except Exception:
-            adapter._synced_etag = None
-        return adapter
+            self._synced_etag = None
+
+    def _ensure_bootstrapped(self) -> None:
+        if not self._pending_bootstrap:
+            return
+        create = self._pending_create_if_missing
+        self._pending_bootstrap = False
+        try:
+            self._bootstrap(create)
+        except Exception:
+            self._pending_bootstrap = True
+            raise
 
     def _connect_dev(self, create_if_missing: bool) -> None:
         """Resolve the sandbox copy (no Git checks, no network for ancestry)."""
@@ -553,6 +610,7 @@ class SQLiteReleaseAdapter:
         """
         if self.dev_mode:
             raise DevModeError("sync() is production-only; the sandbox never syncs")
+        self._ensure_bootstrapped()
         now = time.monotonic()
         if (
             self._last_synced_monotonic is not None
@@ -631,6 +689,7 @@ class SQLiteReleaseAdapter:
         """
         if self.dev_mode:
             raise DevModeError("save() is production-only; the sandbox never publishes")
+        self._ensure_bootstrapped()
         if not self.git.is_clean():
             raise DirtyGitRepoError(f"refusing to publish from {self.code_repo_path}: dirty tree")
         if not self.db_path.exists():
@@ -730,9 +789,13 @@ class SQLiteReleaseAdapter:
     def publish(self) -> ReleaseMetadata | None:
         """Explicit publish seam used by the workflow guarded publish phase.
 
-        A deferred write session records its pre-write SHA; publishing skips
-        the upload when the checkpointed file bytes are unchanged.
+        Dev mode never publishes (safe no-op). A deferred write session records
+        its pre-write SHA; publishing skips the upload when the checkpointed
+        file bytes are unchanged.
         """
+        if self.dev_mode:
+            return None
+        self._ensure_bootstrapped()
         if self._deferred_pre_sha is not None:
             pre_sha = self._deferred_pre_sha
             self._deferred_pre_sha = None
@@ -753,12 +816,16 @@ class SQLiteReleaseAdapter:
         """Yield the database path for reading (never publishes on exit).
 
         Production syncs first unless ``sync=False`` (offline reads).
-        Dev mode ignores ``sync`` and yields the sandbox path.
+        Dev mode yields the sandbox path; a deferred dev adapter only seeds it
+        when a sync-enabled read is requested, so offline probes stay side-effect free.
         """
         if self.dev_mode:
+            if sync:
+                self._ensure_bootstrapped()
             yield self.sandbox_path
             return
         if sync:
+            self._ensure_bootstrapped()
             self.sync()
         yield self.db_path
 
@@ -777,12 +844,14 @@ class SQLiteReleaseAdapter:
         automatic save (workflow callers publish once in the guarded publish phase).
         """
         if self.dev_mode:
+            self._ensure_bootstrapped()
             self.sandbox_path.parent.mkdir(parents=True, exist_ok=True)
             yield self.sandbox_path
             if self.sandbox_path.exists():
                 self.files.wal_checkpoint(self.sandbox_path)
             return
         if defer_publish:
+            self._ensure_bootstrapped()
             if not self.git.is_clean():
                 raise DirtyGitRepoError(
                     f"refusing to open write path from {self.code_repo_path}: dirty tree"
@@ -798,6 +867,7 @@ class SQLiteReleaseAdapter:
                 raise
             self.files.wal_checkpoint(self.db_path)
             return
+        self._ensure_bootstrapped()
         if not self.git.is_clean():
             raise DirtyGitRepoError(
                 f"refusing to open write path from {self.code_repo_path}: dirty tree"

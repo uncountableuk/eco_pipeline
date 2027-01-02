@@ -130,6 +130,13 @@ def _table_markdown_label(table: Any, dashboard_base: str | None) -> str:
     return f"`{name}`"
 
 
+def _view_markdown_label(name: str, db_name: str, dashboard_base: str | None) -> str:
+    if dashboard_base and db_name:
+        query = urlencode({"db": db_name, "table": name})
+        return f"[`{name}`]({dashboard_base}/data?{query})"
+    return f"`{name}`"
+
+
 def _database_markdown_label(database: Any, dashboard_base: str | None) -> str:
     name = str(getattr(database, "name", ""))
     db_id = str(getattr(database, "db_id", ""))
@@ -415,6 +422,15 @@ def describe_pipeline(
                     )
             else:
                 lines.append(f"| {db_label} | _No tables_ | - | `{publish}` |")
+            for tableset in getattr(database, "tablesets", {}).values():
+                for view_name, view_sql in getattr(tableset, "views", {}).items():
+                    view_label = _view_markdown_label(
+                        view_name, str(getattr(database, "name", "")), dashboard_base
+                    )
+                    sql_preview = _escape_cell(view_sql)
+                    lines.append(
+                        f"| {db_label} | {view_label} (view) | SQL: `{sql_preview}` | `{publish}` |"
+                    )
     else:
         lines.append("_No databases registered._")
     lines.append("")
@@ -440,22 +456,45 @@ def describe_pipeline(
     lines.append("")
     lines.append("```mermaid")
     lines.append("flowchart LR")
+    topology_nodes: dict[str, str] = {}
+    topology_edges: list[str] = []
     for db in getattr(pipeline, "databases", {}).values():
-        db_id = _mermaid_id(f"db_{getattr(db, 'name', 'db')}")
-        lines.append(f'  {db_id}["Database: {_escape_cell(getattr(db, "name", "db"))}"]')
+        db_node = _mermaid_id(f"db_{getattr(db, 'name', 'db')}")
+        topology_nodes[db_node] = f"Database: {getattr(db, 'name', 'db')}"
         for tableset in getattr(db, "tablesets", {}).values():
-            ts_id = _mermaid_id(f"ts_{getattr(tableset, 'name', 'ts')}")
-            lines.append(f'  {ts_id}["TableSet: {_escape_cell(getattr(tableset, "name", "ts"))}"]')
-            lines.append(f"  {db_id} --> {ts_id}")
+            ts_node = _mermaid_id(f"ts_{getattr(tableset, 'name', 'ts')}")
+            topology_nodes[ts_node] = f"TableSet: {getattr(tableset, 'name', 'ts')}"
+            topology_edges.append(f"  {db_node} --> {ts_node}")
             for table in getattr(tableset, "tables", {}).values():
-                t_id = _mermaid_id(f"tbl_{getattr(table, 'asset_id', 'table')}")
-                lines.append(f'  {t_id}["Table: {_escape_cell(table.name)}"]')
-                lines.append(f"  {ts_id} --> {t_id}")
+                t_node = _mermaid_id(f"tbl_{getattr(table, 'asset_id', 'table')}")
+                topology_nodes[t_node] = f"Table: {table.name}"
+                topology_edges.append(f"  {ts_node} --> {t_node}")
+            for view_name in getattr(tableset, "views", {}):
+                v_node = _mermaid_id(f"view_{getattr(db, 'name', 'db')}_{view_name}")
+                topology_nodes[v_node] = f"View: {view_name}"
+                topology_edges.append(f"  {ts_node} --> {v_node}")
     for folder in folders:
-        f_id = _mermaid_id(f"folder_{_folder_name(folder, effective_dev)}")
-        lines.append(
-            f'  {f_id}["CloudFolder: {_escape_cell(_folder_name(folder, effective_dev))}"]'
-        )
+        f_node = _mermaid_id(f"folder_{_folder_name(folder, effective_dev)}")
+        topology_nodes[f_node] = f"CloudFolder: {_folder_name(folder, effective_dev)}"
+    for workflow in getattr(pipeline, "workflows", {}).values():
+        for step in getattr(workflow, "steps", ()):
+            step_node = _mermaid_id(f"master_step_{workflow.name}_{step.name}")
+            topology_nodes[step_node] = f"Step: {step.name}"
+            for asset in step.inputs.values():
+                asset_node = _mermaid_id(_asset_id(asset))
+                topology_nodes.setdefault(asset_node, _asset_label(asset))
+                topology_edges.append(
+                    f"  {asset_node} -->|{_escape_cell(workflow.name)}| {step_node}"
+                )
+            for asset in step.outputs.values():
+                asset_node = _mermaid_id(_asset_id(asset))
+                topology_nodes.setdefault(asset_node, _asset_label(asset))
+                topology_edges.append(
+                    f"  {step_node} -->|{_escape_cell(workflow.name)}| {asset_node}"
+                )
+    for node_id, node_label in topology_nodes.items():
+        lines.append(f'  {node_id}["{_escape_cell(node_label)}"]')
+    lines.extend(topology_edges)
     lines.append("```")
     lines.append("")
     lines.append("## Workflows")

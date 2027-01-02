@@ -17,6 +17,7 @@ from eco_pipeline.dashboard.blocks import (
     DataTable,
     ExternalLinkBar,
     FileDownloadList,
+    FilterBar,
     ImageCard,
     ImageGallery,
     MarkdownBlock,
@@ -152,10 +153,13 @@ def _render_image_card(
     *,
     pipeline_id: str,
     tab_id: str | None,
+    query_string: str = "",
 ) -> str:
     if tab_id is None:
         return ""
     src = f"/p/{esc(pipeline_id)}/images/{esc(tab_id)}/{esc(card.image_id)}"
+    if query_string:
+        src = f"{src}?{esc(query_string)}"
     alt = card.alt or card.title
     classes = "eco-image-card full-width" if card.full_width else "eco-image-card"
     caption = f"<figcaption>{esc(card.caption)}</figcaption>" if card.caption else ""
@@ -228,8 +232,15 @@ def render_block(
             )
         return f'<div class="eco-grid">{"".join(cards)}</div>'
     if isinstance(block, ImageGallery):
+        query_string = str(getattr(ctx, "query_string", "") or "")
         gallery_cards = "".join(
-            _render_image_card(card, pipeline_id=pipeline_id, tab_id=tab_id) for card in block.cards
+            _render_image_card(
+                card,
+                pipeline_id=pipeline_id,
+                tab_id=tab_id,
+                query_string=query_string,
+            )
+            for card in block.cards
         )
         return f'<div class="eco-images">{gallery_cards}</div>'
     if isinstance(block, MarkdownBlock):
@@ -289,6 +300,33 @@ def render_block(
         return (
             f'<div class="eco-callout {esc(block.kind)}">'
             f"<strong>{esc(block.title)}</strong>{body}</div>"
+        )
+    if isinstance(block, FilterBar):
+        if tab_id is None:
+            return ""
+        field_html: list[str] = []
+        for field in block.fields:
+            getter = getattr(ctx, "query_param", None)
+            raw_value = getter(field.name) if callable(getter) else None
+            value: Any = field.default if raw_value is None else raw_value
+            if field.type == "bool" and isinstance(value, str):
+                value = value.strip().lower() in _TRUTHY
+            field_html.append(
+                render_config_field(
+                    field,
+                    value,
+                    dom_id=f"filter-{tab_id}-{field.name}",
+                )
+            )
+        action = f"/p/{esc(pipeline_id)}/tabs/{esc(tab_id)}"
+        heading = f"<h3>{esc(block.title)}</h3>" if block.title else ""
+        return (
+            f'<form method="get" action="{action}" class="eco-form eco-filter-bar">'
+            f"{heading}"
+            f'<div class="eco-form-grid">{"".join(field_html)}</div>'
+            '<div class="eco-form-actions">'
+            f'<button type="submit" class="eco-btn secondary">{esc(block.submit_label)}</button>'
+            "</div></form>"
         )
     if isinstance(block, ActionForm):
         if tab_id is None:

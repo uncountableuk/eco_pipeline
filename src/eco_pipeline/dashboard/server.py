@@ -13,7 +13,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from eco_pipeline.config import ConfigError, resolve_config_value
 from eco_pipeline.dashboard.blocks import ActionForm, ActionOutcome, Section, UIBlock
-from eco_pipeline.dashboard.context import DashboardContext, iter_pipeline_assets
+from eco_pipeline.dashboard.context import (
+    DashboardContext,
+    iter_pipeline_assets,
+    sheet_preview_path,
+)
 from eco_pipeline.dashboard.html_render import (
     collect_image_ids,
     esc,
@@ -38,6 +42,7 @@ from eco_pipeline.dashboard.views_engine import (
     render_workflows,
 )
 from eco_pipeline.folders import LocalDir, LocalFile
+from eco_pipeline.gsheets import GoogleSheetTab
 from eco_pipeline.pipeline import Pipeline
 from eco_pipeline.rawstore import SystemClock
 
@@ -243,7 +248,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_error(500, str(exc))
             return None
-        ctx = DashboardContext(pipeline, dev_mode=dev_mode)
+        parsed = urlsplit(self.path)
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        ctx = DashboardContext(
+            pipeline,
+            dev_mode=dev_mode,
+            query=query,
+            query_string=parsed.query,
+        )
         return registration, pipeline, dev_mode, ctx
 
     def _default_tab_href(self, pipeline_id: str, pipeline: Pipeline) -> str:
@@ -290,7 +302,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 return f"/p/{target_id}"
             if tab_id in target.dashboard_tabs:
-                return f"/p/{target_id}/tabs/{tab_id}"
+                tail = f"?{query_string}" if query_string else ""
+                return f"/p/{target_id}/tabs/{tab_id}{tail}"
         return f"/p/{target_id}"
 
     def _switcher_items(
@@ -677,11 +690,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         root_id = (query.get("root") or [""])[0]
         rel_path = (query.get("path") or [""])[0]
         asset = iter_pipeline_assets(pipeline).get(root_id)
-        if not isinstance(asset, (LocalFile, LocalDir)):
-            self._send_error(404, "Unknown download asset")
-            return
-        base = asset.resolve(dev_mode=dev_mode)
-        if isinstance(asset, LocalFile):
+        if isinstance(asset, GoogleSheetTab):
+            if not dev_mode:
+                self._send_error(404, "File not found")
+                return
+            base = sheet_preview_path(pipeline, asset, dev_mode=True)
             if not base.is_file():
                 self._send_error(404, "File not found")
                 return
@@ -689,19 +702,32 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._send_error(404, "File not found")
                 return
             candidate = base
+        elif isinstance(asset, (LocalFile, LocalDir)):
+            base = asset.resolve(dev_mode=dev_mode)
+            if isinstance(asset, LocalFile):
+                if not base.is_file():
+                    self._send_error(404, "File not found")
+                    return
+                if rel_path not in ("", base.name):
+                    self._send_error(404, "File not found")
+                    return
+                candidate = base
+            else:
+                if not base.is_dir() or not rel_path:
+                    self._send_error(404, "File not found")
+                    return
+                raw = Path(rel_path)
+                if raw.is_absolute() or ".." in raw.parts:
+                    self._send_error(404, "File not found")
+                    return
+                root_resolved = base.resolve()
+                candidate = (root_resolved / raw).resolve()
+                if not candidate.is_relative_to(root_resolved) or not candidate.is_file():
+                    self._send_error(404, "File not found")
+                    return
         else:
-            if not base.is_dir() or not rel_path:
-                self._send_error(404, "File not found")
-                return
-            raw = Path(rel_path)
-            if raw.is_absolute() or ".." in raw.parts:
-                self._send_error(404, "File not found")
-                return
-            root_resolved = base.resolve()
-            candidate = (root_resolved / raw).resolve()
-            if not candidate.is_relative_to(root_resolved) or not candidate.is_file():
-                self._send_error(404, "File not found")
-                return
+            self._send_error(404, "Unknown download asset")
+            return
         payload = candidate.read_bytes()
         filename = candidate.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
         content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -922,7 +948,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             strict_quarantine=self._form_bool(form, "strict_quarantine"),
         )
         try:
-            self.server.spawner(args)
+            if self.server.spawner is spawn_run_process:
+                self.server.spawner(args, logs_dir=pipeline.log.logs_dir)
+            else:
+                self.server.spawner(args)
         except Exception as exc:
             self._send_error(500, f"Failed to spawn workflow: {exc}")
             return

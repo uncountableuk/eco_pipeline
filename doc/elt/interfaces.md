@@ -394,7 +394,7 @@ tab = pipe.register_dashboard_tab(DashboardTab(
     image_providers={"chart": provider}, action_handlers={"ack": handler},
     default=True,
 ))
-ctx = DashboardContext(pipeline, dev_mode=False)  # pipeline/dev_mode/site_config/
+ctx = DashboardContext(pipeline, dev_mode=False, query=..., query_string=...)  # pipeline/dev_mode/site_config/query_param()/
 # database_path(name)/open_database_ro(name)/list_downloads(asset_id)
 ```
 
