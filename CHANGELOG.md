@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [2027-01-02] - v0.4.1
 
 ### Added
 - Read-only custom-tab filters: `DashboardContext.query_param`/`query`/`query_string` expose URL query parameters, `FilterBar` renders a GET filter form from `ConfigField`s, and active query strings forward to `ImageCard` image URLs.
