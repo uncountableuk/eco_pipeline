@@ -398,7 +398,7 @@ def test_standard_views_empty_pipeline(tmp_path):
     assert "limit" in topology
     assert topology.count("Site rules") == 1
     live = render_live_panel(ctx, pipeline_id="demo", lock_meta=None)
-    assert 'hx-trigger="every 2s"' in live
+    assert 'hx-trigger="every 15s"' in live
     assert "Idle" in live
     assert "No run log records yet." in live
     assert "No active progress." in live

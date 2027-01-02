@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- Read-only custom-tab filters: `DashboardContext.query_param`/`query`/`query_string` expose URL query parameters, `FilterBar` renders a GET filter form from `ConfigField`s, and active query strings forward to `ImageCard` image URLs.
+- Dashboard `Tables & Files` discovery improvements: auto-listed downloads scope to step outputs, dedupe nested `LocalDir`s and skip manifests/temp files (per-asset cap), SQLite browser shows total `COUNT(*)` rows with `?offset=` pagination, schema drawers include registered view SQL/`PRAGMA table_info` columns for views and system tables, and `GoogleSheetTab` outputs surface dev preview CSVs (downloadable) or production Google Sheet links.
+- Live activity panel formats structured RunLog `data` (`step`, `metrics`, `duration_s`, `exc`), child runner `stderr` appends to `<logs_dir>/runner-stderr.log`, spawned children are reaped by a daemon waiter, and idle live panels poll every 15s (busy every 2s).
+- `describe_pipeline` master topology includes workflow step-to-asset lineage, SQL views and `GoogleSheetTab`/`MediaArchive` sinks; database inventory lists registered views.
+- `stage_raw(..., frozen_only=...)` now filters discovered input assets by frozen flag and derives folder assets through `folder.subdir`/`folder.file` (dev_mode-aware); `archive_media` declares `media_index` input lineage and `load_standard_tables` includes `media_index` in outputs.
+- Blank optional `int`/`float`/`date` ConfigField values coerce to `None` (required fields still fail validation), fixing dashboard Run Now/Save Defaults submissions with cleared optional inputs.
+
+### Changed
+- Dashboard/PRODCUTION read-only safety: declarative `Pipeline` registration no longer runs clean-tree git checks; `_ConnectFactory` uses lazy `SQLiteReleaseAdapter.lazy_connect` and read-only probes (`is_consumable`, prerequisite/system-table checks) read local files with `sync=False` instead of creating files or hitting GitHub.
+- `WorkflowRunner._publish_sessions` skips database/shard publish in dev mode and `SQLiteReleaseAdapter.publish()` is a no-op in dev mode, so `--dev` workflows with `publish_to_github=True` complete without `DevModeError` and dev sandboxes can resync from production releases.
+- `doc/elt/dashboard.md` documents query filters, unblocked PRODUCTION inspection, Tables & Files discovery and live-panel behavior.
+
 ## [2027-01-01] - v0.4.0
 
 ### Added
